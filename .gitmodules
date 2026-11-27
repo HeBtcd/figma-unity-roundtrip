@@ -1,0 +1,24 @@
+[submodule "figma-adapter"]
+	path = figma-adapter
+	url = https://github.com/HeBtcd/figma-adapter.git
+[submodule "live-graph"]
+	path = live-graph
+	url = https://github.com/HeBtcd/live-graph.git
+[submodule "figma-headless"]
+	path = figma-headless
+	url = https://github.com/HeBtcd/figma-headless.git
+[submodule "okdiff"]
+	path = okdiff
+	url = https://github.com/HeBtcd/okdiff.git
+[submodule "pantograph"]
+	path = pantograph
+	url = https://github.com/HeBtcd/pantograph.git
+[submodule "simulator"]
+	path = simulator
+	url = https://github.com/HeBtcd/unity-editor-simulator.git
+[submodule "tsx2y"]
+	path = tsx2y
+	url = https://github.com/HeBtcd/tsx2y.git
+[submodule "figma-layers-uitk"]
+	path = figma-layers-uitk
+	url = https://github.com/HeBtcd/figma-layers-uitk.git

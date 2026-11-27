@@ -1,0 +1,129 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { open } from './session.mjs';
+import { docOf } from './compiler/doc.mjs';
+import { relKey } from './compiler/ids.mjs';
+import { viewOf, signOf } from './view.mjs';
+
+export const isInternalPage = p => p.internalOnly === true || p.id === '0:dependencies';
+export const isMasterType = n => n.type === 'SYMBOL' || n.type === 'COMPONENT';
+
+const scopeOf = (node, outer) => {
+  const own = (isMasterType(node) || node.type === 'INSTANCE') && node.component !== undefined
+    ? node.component : null;
+  return own === null ? outer : [...outer, { token: own, addr: node.address, node }];
+};
+
+const namesOf = (node, scope) => {
+  if (scope.length === 0) return [{ key: node.address, at: 'only' }, { key: node.type, at: 'type' }];
+  const out = [{ key: node.address, at: 'own' }];
+  for (const c of scope) {
+    const r = relKey(node.address, c.addr);
+    out.push({ key: r === '' ? c.token : `${c.token}/${r}`, at: 'component', token: c.token });
+    if (c.node.componentSet !== undefined)
+      out.push({ key: r === '' ? c.node.componentSet : `${c.node.componentSet}/${r}`, at: 'component', token: c.node.componentSet });
+  }
+  out.push({ key: node.type, at: 'type' });
+  return out;
+};
+
+export function framesOf(doc) {
+  const out = [];
+  for (const page of doc.pages) {
+    if (isInternalPage(page)) continue;
+    for (const c of page.children ?? []) if (!isMasterType(c)) out.push(c);
+  }
+  return out;
+}
+
+const indexDoc = doc => {
+  const all = [];
+  const byId = new Map();
+  const byName = new Map();
+  const frames = new Set(framesOf(doc).map(f => f.id));
+  const walk = (node, parent, outer, depth, master, frame, internal) => {
+    const scope = scopeOf(node, outer);
+    const inMaster = master || isMasterType(node);
+    const e = { node, parent, children: [], names: namesOf(node, scope), depth, master: inMaster, frame, internal };
+    all.push(e);
+    byId.set(node.id, e);
+    parent?.children.push(e);
+    for (const n of e.names) {
+      if (!byName.has(n.key)) byName.set(n.key, []);
+      byName.get(n.key).push(e);
+    }
+    for (const c of node.children ?? []) walk(c, e, scope, depth + 1, inMaster, frame, internal);
+  };
+  for (const page of doc.pages)
+    for (const top of page.children ?? [])
+      walk(top, null, [], 0, false, frames.has(top.id) ? top.id : null, isInternalPage(page));
+  const index = { all, byId, byName };
+  for (const e of all) Object.defineProperty(e, 'scope', { value: index });
+  return index;
+};
+
+const docMemo = new Map();
+const stamp = p => {
+  try {
+    const s = fs.statSync(p);
+    return `${s.size}:${s.mtimeMs}:${crypto.createHash('sha1').update(fs.readFileSync(p)).digest('hex')}`;
+  } catch { return 'missing'; }
+};
+
+export function workspace({ work, docs = [], fresh = false, adapter = null }) {
+  const adapterKey = adapter?.path ?? (adapter?.resolveDesign || adapter?.fig2design ? 'custom' : 'none');
+  const memoKey = JSON.stringify([work, adapterKey, ...(docs ?? []).map(d => [d, stamp(d)])]);
+  let loaded = fresh ? null : docMemo.get(memoKey);
+  if (!loaded) {
+    loaded = loadDocs(work, docs, adapter);
+    docMemo.clear();
+    docMemo.set(memoKey, loaded);
+  }
+  return loaded;
+}
+
+function loadDocs(work, docs, adapter = null) {
+  const sessions = (docs ?? []).map(source => {
+    const base = path.basename(source).replace(/\.(fig|zip|json)$/i, '');
+    const s = open(source, work, null, { documentId: base, ...(adapter ?? {}) });
+    return { ...s, noIdentity: !s.fileKey };
+  });
+  const entries = sessions.map(session => {
+    const doc = docOf({ ...session.document, documentId: session.documentId, fileKey: session.fileKey });
+    return { session, doc, index: indexDoc(doc) };
+  });
+  const byName = new Map();
+  for (const e of entries)
+    for (const [k, list] of e.index.byName) {
+      if (!byName.has(k)) byName.set(k, []);
+      byName.get(k).push(...list);
+    }
+  const authoritative = new Map();
+  const owners = new Map();
+  const own = (token, x, e) => {
+    const prior = owners.get(token);
+    if (prior && prior !== e) throw new Error(`component ${token} is defined in both ${prior.session.file ?? prior.session.source} and ${e.session.file ?? e.session.source}`);
+    owners.set(token, e);
+    authoritative.set(token, x);
+  };
+  for (const e of entries)
+    for (const x of e.index.all) {
+      if (x.internal) continue;
+      if (isMasterType(x.node) && x.node.component) own(x.node.component, x, e);
+      if (x.node.type === 'COMPONENT_SET')
+        for (const c of x.node.children ?? []) if (c.componentSet !== undefined) { own(c.componentSet, x, e); break; }
+    }
+  return { sessions: entries, byName, authoritative };
+}
+
+const viewMemo = new Map();
+export const projectView = (project, work, packages = [], fresh = false) => {
+  const pkgs = [...(packages ?? [])];
+  const key = JSON.stringify([project, work, pkgs]);
+  const hit = viewMemo.get(key);
+  if (hit && !fresh && hit.sign === signOf(project, pkgs)) return hit.view;
+  const view = viewOf(project, { work, packages: pkgs });
+  viewMemo.set(key, { view, sign: view.sign });
+  return view;
+};

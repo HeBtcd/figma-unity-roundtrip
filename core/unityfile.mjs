@@ -1,0 +1,173 @@
+﻿import { parseUnityYaml, unityRefs } from './compiler/yaml.mjs';
+import { assign } from './compiler/cells.mjs';
+
+export const GID_FILE = '1';
+export const GID_REF = '3';
+
+const GID = /^GlobalObjectId_V1-(\d)-([0-9a-f]{32})-(-?\d+)-(-?\d+)$/;
+export const parseGid = s => {
+  const m = GID.exec(`${s ?? ''}`);
+  return m ? { type: m[1], guid: m[2], object: m[3], prefab: m[4] } : null;
+};
+export const gidOf = (type, guid, object, prefab = '0') =>
+  `GlobalObjectId_V1-${type}-${guid}-${object}-${prefab}`;
+
+const TYPE_ADDR = /^type:(\d+)(?::([0-9a-f]{32}))?$/;
+export const parseType = s => {
+  const m = TYPE_ADDR.exec(`${s ?? ''}`);
+  return m ? { cls: Number(m[1]), script: m[2] ?? null } : null;
+};
+
+const HEADER = /^--- !u!(\d+) &(-?\d+)( stripped)?\s*$/;
+
+export const fileModel = text => {
+  const eol = text.includes('\r\n') ? '\r\n' : '\n';
+  const lines = text.split(/\r?\n/);
+  const blocks = new Map();
+  let cur = null;
+  lines.forEach((line, i) => {
+    const m = HEADER.exec(line);
+    if (!m) return;
+    if (cur) cur.end = i;
+    cur = { cls: Number(m[1]), id: m[2], stripped: !!m[3], start: i, end: lines.length };
+    blocks.set(cur.id, cur);
+  });
+  return { eol, lines, blocks, parsed: new Map() };
+};
+
+export const membersOf = (model, id) => {
+  if (model.parsed.has(id)) return model.parsed.get(id);
+  const b = model.blocks.get(id);
+  if (!b) return undefined;
+  const doc = parseUnityYaml(model.lines.slice(b.start, b.end).join('\n'))[0];
+  const out = doc ? { typeName: doc.typeName, members: unityRefs(doc.members) } : undefined;
+  model.parsed.set(id, out);
+  return out;
+};
+
+const modsOf = members => members?.m_Modification?.m_Modifications ?? [];
+
+const instanceMembers = (model, prefab, object, sourceOf) => {
+  const inst = membersOf(model, prefab)?.members;
+  const guid = inst?.m_SourcePrefab?.guid;
+  const src = guid ? sourceOf(guid) : undefined;
+  const base = src?.objects?.get(`${object}`);
+  if (!base) return undefined;
+  let members = base.members;
+  for (const m of modsOf(inst)) {
+    if (`${m.target?.$ref}` !== `${object}` || m.target?.guid !== guid) continue;
+    const ref = m.objectReference;
+    const v = ref && typeof ref === 'object' && ref.$ref != null && `${ref.$ref}` !== '0' ? ref : m.value;
+    members = assign(members, m.propertyPath, v);
+  }
+  return { typeName: base.typeName, classId: base.classId, members, guid, source: src };
+};
+
+export const objectOf = (model, g, sourceOf) => {
+  if (g.prefab === '0') {
+    const b = model.blocks.get(g.object);
+    const m = membersOf(model, g.object);
+    if (b && m && !b.stripped) return { ...m, classId: b.cls, g };
+    for (const [id, blk] of model.blocks) {
+      if (blk.cls !== 1001 || blk.stripped) continue;
+      const member = `${BigInt.asUintN(64, BigInt(g.object) ^ BigInt(id)) & 0x7fffffffffffffffn}`;
+      const o = instanceMembers(model, id, member, sourceOf);
+      if (o) return { ...o, g: { ...g, object: member, prefab: id } };
+    }
+    return undefined;
+  }
+  const o = instanceMembers(model, g.prefab, g.object, sourceOf);
+  return o && { ...o, g };
+};
+
+export const goOf = (model, g, sourceOf) => {
+  const o = objectOf(model, g, sourceOf);
+  if (!o) return null;
+  if (o.classId === 1) return o.g ?? g;
+  const go = o.members?.m_GameObject?.$ref;
+  return go ? { ...g, object: `${go}` } : null;
+};
+const transformOf = (model, goG, sourceOf) => {
+  const go = objectOf(model, goG, sourceOf);
+  const g = go?.g ?? goG;
+  for (const c of go?.members?.m_Component ?? []) {
+    const id = `${c.component?.$ref ?? ''}`;
+    const o = objectOf(model, { ...g, object: id }, sourceOf);
+    if (o && (o.classId === 224 || o.classId === 4)) return { ...g, object: id };
+  }
+  return null;
+};
+
+const unstrip = (model, id) => {
+  const b = model.blocks.get(`${id}`);
+  if (!b?.stripped) return { object: `${id}`, prefab: '0' };
+  const m = membersOf(model, `${id}`)?.members;
+  return { object: `${m?.m_CorrespondingSourceObject?.$ref}`, prefab: `${m?.m_PrefabInstance?.$ref}` };
+};
+
+export const parentOf = (model, g, sourceOf) => {
+  const go = goOf(model, g, sourceOf);
+  const tr = go && transformOf(model, go, sourceOf);
+  if (!tr) return null;
+  const t = objectOf(model, tr, sourceOf);
+  let father = t?.members?.m_Father?.$ref;
+  let at = { ...tr };
+  if (go.prefab !== '0' && (father == null || father === '0')) {
+    father = membersOf(model, go.prefab)?.members?.m_Modification?.m_TransformParent?.$ref;
+    at = { ...tr, prefab: '0' };
+    if (father == null || father === '0') return null;
+    const u = unstrip(model, father);
+    at = { ...at, ...u };
+  } else {
+    if (father == null || father === '0') return null;
+    at = { ...at, object: `${father}` };
+  }
+  const p = objectOf(model, at, sourceOf);
+  const pgo = p?.members?.m_GameObject?.$ref;
+  return pgo ? { ...at, object: `${pgo}`, prefab: at.prefab ?? '0' } : null;
+};
+
+export const componentOn = (model, g, t, sourceOf) => {
+  const go = goOf(model, g, sourceOf);
+  if (!go) return null;
+  const own = objectOf(model, go, sourceOf);
+  for (const c of own?.members?.m_Component ?? []) {
+    const id = `${c.component?.$ref ?? ''}`;
+    const o = objectOf(model, { ...go, object: id }, sourceOf);
+    if (!o || o.classId !== t.cls) continue;
+    if (t.cls !== 114) return { ...go, object: id };
+    if ((o.members?.m_Script?.guid ?? null) === t.script) return { ...go, object: id };
+  }
+  return null;
+};
+
+export const childrenOf = (model, g, sourceOf) => {
+  const go = goOf(model, g, sourceOf);
+  const tr = go && transformOf(model, go, sourceOf);
+  if (!tr) return null;
+  const t = objectOf(model, tr, sourceOf);
+  const inInstance = tr.prefab !== '0' && tr.prefab !== 0;
+  const out = [];
+  for (const c of t?.members?.m_Children ?? []) {
+    const cid = `${c?.$ref ?? c ?? ''}`;
+    if (!cid || cid === '0') continue;
+    let cg;
+    if (inInstance) cg = { ...tr, object: cid };
+    else {
+      const blk = model.blocks.get(cid);
+      if (blk && !blk.stripped) cg = { ...tr, object: cid, prefab: '0' };
+      else {
+        const m = membersOf(model, cid)?.members;
+        const src = m?.m_CorrespondingSourceObject?.$ref;
+        const pi = m?.m_PrefabInstance?.$ref;
+        if (src == null || pi == null) continue;
+        cg = { ...tr, object: `${src}`, prefab: `${pi}` };
+      }
+    }
+    const cgo = goOf(model, cg, sourceOf);
+    const co = cgo && objectOf(model, cgo, sourceOf);
+    const name = co?.members?.m_Name;
+    if (name != null) out.push({ g: cgo, name: `${name}` });
+  }
+  return out;
+};

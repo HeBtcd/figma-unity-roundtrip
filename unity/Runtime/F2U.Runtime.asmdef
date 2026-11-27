@@ -1,0 +1,10 @@
+{
+  "name": "F2U.Runtime",
+  "rootNamespace": "F2U",
+  "references": [
+    "UnityEngine.UI"
+  ],
+  "includePlatforms": [],
+  "excludePlatforms": [],
+  "autoReferenced": true
+}

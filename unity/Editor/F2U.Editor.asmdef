@@ -1,0 +1,10 @@
+{
+  "name": "F2U.Editor",
+  "rootNamespace": "F2U",
+  "references": [],
+  "includePlatforms": [
+    "Editor"
+  ],
+  "excludePlatforms": [],
+  "autoReferenced": false
+}
