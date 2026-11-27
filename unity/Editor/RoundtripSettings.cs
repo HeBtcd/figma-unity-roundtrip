@@ -1,0 +1,364 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using UnityEditor;
+using UnityEngine;
+using UnityEngine.UIElements;
+
+namespace F2U
+{
+    [FilePath("ProjectSettings/Roundtrip.asset", FilePathAttribute.Location.ProjectFolder)]
+    class RoundtripSettings : ScriptableSingleton<RoundtripSettings>
+    {
+        [SerializeField] string bindings = "Assets/Roundtrip";
+        [SerializeField] string generated = "Assets/Roundtrip/Generated";
+        [SerializeField] string records = "Assets/Roundtrip/Records";
+        [SerializeField] string defaultPairs = InitialDefaultPairs;
+        [SerializeField] List<string> rules = new List<string>();
+        [SerializeField] List<string> off = new List<string>();
+        [SerializeField] string edit;
+        [SerializeField] bool seededDefault;
+
+        const string InitialDefaultPairs = "Assets/Roundtrip/default.json";
+        const string DefaultTemplate = "Packages/com.roundtrip/Templates/default.json";
+
+        internal static void EnsureSeeded()
+        {
+            var s = instance;
+            if (s.seededDefault) return;
+            if (!File.Exists(s.defaultPairs))
+            {
+                EnsureFolder(FolderOf(s.defaultPairs));
+                AssetDatabase.CopyAsset(DefaultTemplate, s.defaultPairs);
+            }
+            if (!s.rules.Contains(s.defaultPairs)) s.rules.Insert(0, s.defaultPairs);
+            s.seededDefault = true;
+            s.Save(true);
+        }
+
+        static string FolderOf(string path)
+        {
+            var at = path.LastIndexOf('/');
+            return at > 0 ? path.Substring(0, at) : null;
+        }
+
+        static void EnsureFolder(string path)
+        {
+            if (string.IsNullOrEmpty(path) || AssetDatabase.IsValidFolder(path)) return;
+            var parent = FolderOf(path);
+            if (parent == null) return;
+            EnsureFolder(parent);
+            if (!AssetDatabase.IsValidFolder(path))
+                AssetDatabase.CreateFolder(parent, path.Substring(parent.Length + 1));
+        }
+
+        public static string Bindings => instance.bindings;
+        public static string Generated => instance.generated;
+        public static string Records => instance.records;
+        public static string DefaultPairs => instance.defaultPairs;
+        public static string DefaultDocPath =>
+            Path.GetFullPath(Path.Combine(Kernel.PackageRootPath, "Templates", "default.zip")).Replace('\\', '/');
+        public static List<string> Rules => instance.rules;
+        public static List<string> Off => instance.off;
+        public static string Edit => instance.edit;
+
+        public static void SetRules(IEnumerable<string> nextRules)
+        {
+            Apply("Set Rules", t =>
+            {
+                var normalized = (nextRules ?? Enumerable.Empty<string>())
+                    .Select(ToProjectPath)
+                    .Where(p => !string.IsNullOrEmpty(p))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+                if (!string.IsNullOrEmpty(t.defaultPairs)
+                    && !normalized.Any(p => SamePath(p, t.defaultPairs)))
+                {
+                    normalized.Insert(0, t.defaultPairs);
+                }
+                t.rules = normalized;
+                t.off.RemoveAll(r => !t.rules.Any(x => SamePath(x, r)));
+            });
+        }
+
+        public static void SetPaths(string bindings, string generated, string records, string defaultPairs)
+        {
+            Apply("Set Paths", t =>
+            {
+                t.bindings = bindings;
+                t.generated = generated;
+                t.records = records;
+                t.defaultPairs = defaultPairs;
+            });
+        }
+
+        public static string ToProjectPath(string path)
+        {
+            var norm = NormalizePath(path);
+            if (string.IsNullOrEmpty(norm)) return null;
+            if (norm.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase)
+                || norm.StartsWith("Packages/", StringComparison.OrdinalIgnoreCase))
+                return norm;
+            try
+            {
+                var dataDir = NormalizePath(Application.dataPath);
+                if (!string.IsNullOrEmpty(dataDir) && norm.StartsWith(dataDir + "/", StringComparison.OrdinalIgnoreCase))
+                    return "Assets" + norm.Substring(dataDir.Length);
+            }
+            catch (UnityException ex)
+            {
+                Debug.LogWarning($"F2U RoundtripSettings.ToProjectPath unavailable off main thread: {ex.Message}");
+            }
+            return norm;
+        }
+
+        public static void AddRule(string path)
+        {
+            var p = ToProjectPath(path);
+            if (string.IsNullOrEmpty(p)) return;
+            Apply("Add Rule", t =>
+            {
+                if (!t.rules.Any(r => SamePath(r, p))) t.rules.Add(p);
+                t.off.RemoveAll(r => SamePath(r, p));
+            });
+        }
+
+        public static void RemoveRule(string path)
+        {
+            if (string.IsNullOrEmpty(path) || SamePath(path, instance.defaultPairs)) return;
+            Apply("Remove Rule", t =>
+            {
+                t.rules.RemoveAll(r => SamePath(r, path));
+                t.off.RemoveAll(r => SamePath(r, path));
+            });
+        }
+
+        public static void MoveRule(int index, int delta)
+        {
+            var target = index + delta;
+            if (index < 0 || index >= instance.rules.Count || target < 0 || target >= instance.rules.Count) return;
+            Apply("Reorder Rules", t =>
+            {
+                var tmp = t.rules[index];
+                t.rules[index] = t.rules[target];
+                t.rules[target] = tmp;
+            });
+        }
+
+        public static void SetRuleEnabled(string path, bool enabled)
+        {
+            if (string.IsNullOrEmpty(path)) return;
+            Apply("Toggle Rule", t =>
+            {
+                if (enabled) t.off.RemoveAll(r => SamePath(r, path));
+                else if (!t.off.Any(r => SamePath(r, path))) t.off.Add(path);
+            });
+        }
+
+        public static string NormalizePath(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return null;
+            var p = path.Replace('\\', '/').Trim();
+            if (p.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase) || p.StartsWith("Packages/", StringComparison.OrdinalIgnoreCase))
+                return p;
+            if (p.IndexOfAny(Path.GetInvalidPathChars()) >= 0) return p;
+            try { return Path.GetFullPath(p).Replace('\\', '/'); }
+            catch (Exception ex) when (ex is ArgumentException || ex is NotSupportedException || ex is PathTooLongException)
+            {
+                Debug.LogWarning($"F2U RoundtripSettings.NormalizePath failed for '{p}': {ex.Message}");
+                return p;
+            }
+        }
+
+        public static bool SamePath(string a, string b)
+        {
+            if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b)) return false;
+            var na = NormalizePath(a);
+            var nb = NormalizePath(b);
+            if (string.Equals(na, nb, StringComparison.OrdinalIgnoreCase)) return true;
+            if (a.IndexOfAny(Path.GetInvalidPathChars()) >= 0 || b.IndexOfAny(Path.GetInvalidPathChars()) >= 0) return false;
+            try
+            {
+                return string.Equals(
+                    Path.GetFullPath(a).Replace('\\', '/'),
+                    Path.GetFullPath(b).Replace('\\', '/'),
+                    StringComparison.OrdinalIgnoreCase);
+            }
+            catch (Exception ex) when (ex is ArgumentException || ex is NotSupportedException || ex is PathTooLongException)
+            {
+                Debug.LogWarning($"F2U RoundtripSettings.SamePath failed for '{a}' vs '{b}': {ex.Message}");
+                return false;
+            }
+        }
+
+        public static string SanitizedBaseName(string docPath)
+        {
+            var name = docPath != null ? Path.GetFileNameWithoutExtension(docPath) : "figma";
+            foreach (var c in Path.GetInvalidFileNameChars()) name = name.Replace(c, '_');
+            return name;
+        }
+
+        public static string WriteTargetOf(string docPath)
+        {
+            if (string.IsNullOrEmpty(docPath)) return null;
+            if (SamePath(docPath, DefaultDocPath)) return instance.defaultPairs;
+            return instance.bindings + "/" + SanitizedBaseName(docPath) + ".json";
+        }
+
+        public static List<string> InheritedRulesFor(string docPath)
+        {
+            var list = new List<string>();
+            if (SamePath(docPath, DefaultDocPath)) return list;
+            var writeTarget = WriteTargetOf(docPath);
+            void AddIf(string p)
+            {
+                if (string.IsNullOrEmpty(p)) return;
+                if (writeTarget != null && SamePath(p, writeTarget)) return;
+                if (!On(p)) return;
+                if (list.Any(x => SamePath(x, p))) return;
+                list.Add(p);
+            }
+            for (var i = instance.rules.Count - 1; i >= 0; i--)
+            {
+                var r = instance.rules[i];
+                if (!SamePath(r, instance.defaultPairs))
+                    AddIf(r);
+            }
+            AddIf(instance.defaultPairs);
+            return list;
+        }
+
+        internal List<string> RuleList => rules;
+        internal List<string> OffList => off;
+        internal string EditPath { get => edit; set => edit = value; }
+
+        public static void Apply(string label, Action<RoundtripSettings> mutate)
+        {
+            EnsureSeeded();
+            var s = instance;
+            Undo.RegisterCompleteObjectUndo(s, label);
+            mutate(s);
+            s.Save(true);
+        }
+
+        [InitializeOnLoadMethod]
+        static void KeepSaved()
+        {
+            Undo.undoRedoPerformed -= Resave;
+            Undo.undoRedoPerformed += Resave;
+        }
+
+        static void Resave()
+        {
+            if (instance.seededDefault) instance.Save(true);
+        }
+
+        public static bool IsRecords(string path) =>
+            path != null && path.Replace('\\', '/').StartsWith(instance.records + "/");
+
+        public static string RecordsFile(string docPath)
+        {
+            return instance.records + "/" + SanitizedBaseName(docPath) + ".json";
+        }
+
+        public static void Set(string bindings, string generated, string records, string defaultPairs, List<string> rules)
+        {
+            instance.bindings = bindings;
+            instance.generated = generated;
+            instance.records = records;
+            instance.defaultPairs = defaultPairs;
+            instance.rules = rules ?? new List<string>();
+            instance.Save(true);
+        }
+
+        internal static bool On(string path) => !Off.Any(r => SamePath(r, path));
+
+        public static string MigrateRoot(string newRoot)
+        {
+            newRoot = newRoot?.Replace('\\', '/').TrimEnd('/');
+            if (string.IsNullOrEmpty(newRoot) || !newRoot.StartsWith("Assets/")) return "Target path must be under Assets/";
+            var s = instance;
+            var oldRoot = s.bindings;
+            if (oldRoot == newRoot) return null;
+            string Swap(string p) =>
+                p != null && (p == oldRoot || p.StartsWith(oldRoot + "/")) ? newRoot + p.Substring(oldRoot.Length) : p;
+            if (AssetDatabase.IsValidFolder(oldRoot))
+            {
+                EnsureFolder(FolderOf(newRoot));
+                var err = AssetDatabase.MoveAsset(oldRoot, newRoot);
+                if (!string.IsNullOrEmpty(err)) return "Move failed: " + err;
+            }
+            Apply("Migrate Root Folder", t =>
+            {
+                t.bindings = newRoot;
+                t.generated = Swap(t.generated);
+                t.records = Swap(t.records);
+                t.defaultPairs = Swap(t.defaultPairs);
+                t.rules = t.rules.Select(Swap).ToList();
+                t.off = t.off.Select(Swap).ToList();
+                t.edit = Swap(t.edit);
+            });
+            var w = Workspace.instance;
+            var moved = false;
+            for (var i = 0; i < w.docs.Count; i++)
+                if (w.docs[i].Contains("/" + oldRoot + "/"))
+                {
+                    w.docs[i] = w.docs[i].Replace("/" + oldRoot + "/", "/" + newRoot + "/");
+                    moved = true;
+                }
+            foreach (var p in w.pending)
+                if (p.path != null && Swap(p.path) is string q && q != p.path) { p.path = q; moved = true; }
+            if (moved) w.Commit();
+            return null;
+        }
+
+        internal static void FollowMove(string from, string to)
+        {
+            string Swap(string p) =>
+                p != null && (p == from || p.StartsWith(from + "/")) ? to + p.Substring(from.Length) : p;
+            var s = instance;
+            if (Swap(s.bindings) == s.bindings && Swap(s.generated) == s.generated && Swap(s.records) == s.records
+                && Swap(s.defaultPairs) == s.defaultPairs && Swap(s.edit) == s.edit
+                && s.rules.All(p => Swap(p) == p) && s.off.All(p => Swap(p) == p)) return;
+            Apply("Asset Renamed", t =>
+            {
+                t.bindings = Swap(t.bindings);
+                t.generated = Swap(t.generated);
+                t.records = Swap(t.records);
+                t.defaultPairs = Swap(t.defaultPairs);
+                t.rules = t.rules.Select(Swap).ToList();
+                t.off = t.off.Select(Swap).ToList();
+                t.edit = Swap(t.edit);
+            });
+        }
+
+        [SettingsProvider]
+        static SettingsProvider Provider() => new SettingsProvider("Project/Roundtrip", SettingsScope.Project)
+        {
+            activateHandler = (_, root) =>
+            {
+                EnsureSeeded();
+                var s = instance;
+                var bindings = new TextField("Bindings Directory") { value = s.bindings };
+                var generated = new TextField("Generated Assets Directory") { value = s.generated };
+                var records = new TextField("Generated Records Directory") { value = s.records };
+                var defaultPairs = new TextField("Default Rule Table") { value = s.defaultPairs };
+                var rules = new TextField("Rule Tables (ordered, comma-separated)")
+                    { value = string.Join(", ", s.rules), multiline = true };
+                void ApplyPaths() => SetPaths(bindings.value, generated.value, records.value, defaultPairs.value);
+                void ApplyRules() => SetRules(rules.value.Split(',').Select(x => x.Trim()).Where(x => x.Length > 0));
+                bindings.RegisterValueChangedCallback(_ => ApplyPaths());
+                generated.RegisterValueChangedCallback(_ => ApplyPaths());
+                records.RegisterValueChangedCallback(_ => ApplyPaths());
+                defaultPairs.RegisterValueChangedCallback(_ => ApplyPaths());
+                rules.RegisterValueChangedCallback(_ => ApplyRules());
+                root.Add(bindings);
+                root.Add(generated);
+                root.Add(records);
+                root.Add(defaultPairs);
+                root.Add(rules);
+            },
+        };
+    }
+}

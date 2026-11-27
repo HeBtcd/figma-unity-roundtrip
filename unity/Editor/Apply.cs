@@ -1,0 +1,556 @@
+using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
+using UnityEditor;
+using UnityEditor.SceneManagement;
+using UnityEngine;
+using Object = UnityEngine.Object;
+
+namespace F2U
+{
+    static class Apply
+    {
+        public static string Gid(Object o)
+        {
+            if (o == null) return null;
+            var go = o as GameObject ?? (o as Component)?.gameObject;
+            if (go != null && EditorSceneManager.IsPreviewScene(go.scene))
+            {
+                var root = go.transform.root.gameObject;
+                var hostPath = PrefabUtility.GetPrefabAssetPathOfNearestInstanceRoot(root);
+                if (!string.IsNullOrEmpty(hostPath))
+                {
+                    var inHost = GidInAsset(o, hostPath);
+                    if (!string.IsNullOrEmpty(inHost)) return inHost;
+                }
+                var src = PrefabUtility.GetCorrespondingObjectFromSource(o);
+                if (src != null) return GlobalObjectId.GetGlobalObjectIdSlow(src).ToString();
+            }
+            var stage = go != null ? PrefabStageUtility.GetPrefabStage(go) : null;
+            if (stage == null) return GlobalObjectId.GetGlobalObjectIdSlow(o).ToString();
+            var id = GlobalObjectId.GetGlobalObjectIdSlow(o);
+            if (id.identifierType == 0) return Unnamed;
+            var guid = AssetDatabase.AssetPathToGUID(stage.assetPath);
+            var file = id.targetPrefabId != 0 ? Fold(id.targetPrefabId, id.targetObjectId) : id.targetObjectId;
+            return $"GlobalObjectId_V1-1-{guid}-{file}-0";
+        }
+
+        public static string GidInAsset(Object o, string hostAssetPath)
+        {
+            if (o == null || string.IsNullOrEmpty(hostAssetPath)) return null;
+            var direct = PrefabUtility.GetCorrespondingObjectFromSourceAtPath(o, hostAssetPath);
+            if (direct != null) return GlobalObjectId.GetGlobalObjectIdSlow(direct).ToString();
+            var go = o as GameObject ?? (o as Component)?.gameObject;
+            if (go == null) return null;
+            var hostRoot = AssetDatabase.LoadAssetAtPath<GameObject>(hostAssetPath);
+            if (hostRoot == null) return null;
+            var counterpart = Counterpart(go.transform.root, go.transform, hostRoot.transform);
+            if (counterpart == null) return null;
+            Object target = null;
+            if (o is GameObject) target = counterpart.gameObject;
+            else if (o is Component comp)
+            {
+                var srcComps = go.GetComponents<Component>();
+                var dstComps = counterpart.GetComponents<Component>();
+                var compType = comp.GetType();
+                var ordinal = 0;
+                for (var i = 0; i < srcComps.Length; i++)
+                {
+                    if (srcComps[i] == comp) break;
+                    if (srcComps[i] != null && srcComps[i].GetType() == compType) ordinal++;
+                }
+                var seen = 0;
+                for (var i = 0; i < dstComps.Length; i++)
+                {
+                    if (dstComps[i] != null && dstComps[i].GetType() == compType)
+                    {
+                        if (seen == ordinal) { target = dstComps[i]; break; }
+                        seen++;
+                    }
+                }
+            }
+            if (target == null) return null;
+            var id = GlobalObjectId.GetGlobalObjectIdSlow(target);
+            if (id.identifierType == 0) return null;
+            if (id.identifierType == 1 && id.targetPrefabId != 0)
+            {
+                var guid = AssetDatabase.AssetPathToGUID(hostAssetPath);
+                return $"GlobalObjectId_V1-1-{guid}-{Fold(id.targetPrefabId, id.targetObjectId)}-0";
+            }
+            return id.ToString();
+        }
+
+        const string Unnamed = "GlobalObjectId_V1-0-00000000000000000000000000000000-0-0";
+
+        public static bool Unsaved(string gid) => gid == Unnamed;
+
+        const string Q = "\"";
+
+        static ulong Fold(ulong a, ulong b) => (a ^ b) & 0x7fffffffffffffffUL;
+
+        static bool Parse(string gid, out int type, out string guid, out ulong file, out ulong prefab)
+        {
+            type = 0; guid = null; file = prefab = 0;
+            var f = gid?.Split('-');
+            if (f == null || f.Length != 5) return false;
+            guid = f[2];
+            return int.TryParse(f[1], out type) && ulong.TryParse(f[3], out file) && ulong.TryParse(f[4], out prefab);
+        }
+
+        static ulong SourceId(Object o)
+        {
+            var s = PrefabUtility.GetCorrespondingObjectFromSource(o);
+            return s != null ? GlobalObjectId.GetGlobalObjectIdSlow(s).targetObjectId : 0;
+        }
+
+        static IEnumerable<Object> Parts(GameObject root) =>
+            root.GetComponentsInChildren<Transform>(true).SelectMany(t => new Object[] { t.gameObject }.Concat(t.GetComponents<Component>().Where(c => c != null)));
+
+        static Object Staged(string gid, Dictionary<string, Dictionary<string, Object>> stages)
+        {
+            if (!Parse(gid, out var type, out var guid, out var file, out var prefab) || type != 1 || prefab != 0) return null;
+            var stage = PrefabStageUtility.GetCurrentPrefabStage();
+            if (stage == null || AssetDatabase.AssetPathToGUID(stage.assetPath) != guid) return null;
+            if (!stages.TryGetValue(guid, out var map))
+            {
+                stages[guid] = map = new Dictionary<string, Object>();
+                foreach (var o in Parts(stage.prefabContentsRoot)) { var g = Gid(o); if (g != Unnamed) map[g] = o; }
+            }
+            return map.TryGetValue(gid, out var found) ? found : null;
+        }
+
+        public static Object Resolve(string gid)
+        {
+            if (string.IsNullOrEmpty(gid) || !GlobalObjectId.TryParse(gid, out var id)) return null;
+            return Staged(gid, new Dictionary<string, Dictionary<string, Object>>()) ?? GlobalObjectId.GlobalObjectIdentifierToObjectSlow(id);
+        }
+
+        public static bool DeadGid(string gid) =>
+            gid != null && gid.StartsWith("GlobalObjectId_V1-") && gid.Contains("-00000000000000000000000000000000-");
+
+        static Dictionary<string, Object> MemberMap(string guid)
+        {
+            var map = new Dictionary<string, Object>();
+            var path = AssetDatabase.GUIDToAssetPath(guid);
+            var root = path != null && path.EndsWith(".prefab") ? AssetDatabase.LoadAssetAtPath<GameObject>(path) : null;
+            if (root == null) return map;
+            foreach (var o in Parts(root))
+            {
+                var id = GlobalObjectId.GetGlobalObjectIdSlow(o);
+                if (id.identifierType != 1 || id.targetPrefabId == 0) continue;
+                map[$"{id.targetObjectId}/{id.targetPrefabId}"] = o;
+                map[$"f{Fold(id.targetPrefabId, id.targetObjectId)}"] = o;
+            }
+            return map;
+        }
+
+        public static Dictionary<string, Object> ResolveAll(IEnumerable<string> gids)
+        {
+            var list = gids.Where(g => g != null).Distinct().ToList();
+            var ids = new List<GlobalObjectId>();
+            var named = new List<string>();
+            var out_ = new Dictionary<string, Object>();
+            var stages = new Dictionary<string, Dictionary<string, Object>>();
+            var maps = new Dictionary<string, Dictionary<string, Object>>();
+            foreach (var g in list)
+            {
+                var staged = Staged(g, stages);
+                if (staged != null) { out_[g] = staged; continue; }
+                if (Parse(g, out var mtype, out var mguid, out var mfile, out var mprefab) && mtype == 1)
+                {
+                    if (!maps.TryGetValue(mguid, out var map)) maps[mguid] = map = MemberMap(mguid);
+                    var key = mprefab != 0 ? $"{mfile}/{mprefab}" : $"f{mfile}";
+                    if (map.TryGetValue(key, out var member)) { out_[g] = member; continue; }
+                    if (mprefab != 0 && map.TryGetValue($"f{Fold(mprefab, mfile)}", out member)) { out_[g] = member; continue; }
+                    if (mprefab != 0) continue;
+                }
+                if (GlobalObjectId.TryParse(g, out var id)) { ids.Add(id); named.Add(g); }
+            }
+            var objects = new Object[ids.Count];
+            if (ids.Count > 0) GlobalObjectId.GlobalObjectIdentifiersToObjectsSlow(ids.ToArray(), objects);
+            var retry = new List<string>();
+            for (var i = 0; i < named.Count; i++)
+            {
+                if (objects[i] != null) { out_[named[i]] = objects[i]; continue; }
+                retry.Add(named[i]);
+            }
+            foreach (var g in retry)
+            {
+                if (!Parse(g, out var type, out var guid, out var file, out var prefab) || type != 1) continue;
+                if (!maps.TryGetValue(guid, out var map)) maps[guid] = map = MemberMap(guid);
+                var key = prefab != 0 ? $"{file}/{prefab}" : $"f{file}";
+                if (map.TryGetValue(key, out var member)) out_[g] = member;
+                else if (prefab != 0 && map.TryGetValue($"f{Fold(prefab, file)}", out member)) out_[g] = member;
+            }
+            return out_;
+        }
+
+        public static Dictionary<string, object> Objects(Dictionary<string, Object> resolved)
+        {
+            var out_ = new Dictionary<string, object>();
+            foreach (var kv in resolved)
+            {
+                var go = kv.Value as GameObject ?? (kv.Value as Component)?.gameObject;
+                var parent = go != null && go.transform.parent != null ? go.transform.parent.gameObject : null;
+                var fact = new Dictionary<string, object> { ["parent"] = Gid(parent) };
+                var outer = go != null ? PrefabUtility.GetOutermostPrefabInstanceRoot(go) : null;
+                var asset = outer != null ? PrefabUtility.GetPrefabAssetPathOfNearestInstanceRoot(outer) : null;
+                if (!string.IsNullOrEmpty(asset)) fact["source"] = AssetDatabase.AssetPathToGUID(asset);
+                if (go != null)
+                    fact["comps"] = go.GetComponents<Component>()
+                        .Where(c => c != null)
+                        .Select(c =>
+                        {
+                            var cid = GlobalObjectId.GetGlobalObjectIdSlow(c);
+                            var objId = cid.identifierType == 1 && cid.targetPrefabId != 0
+                                ? Fold(cid.targetPrefabId, cid.targetObjectId)
+                                : cid.targetObjectId;
+                            return new Dictionary<string, object>
+                            {
+                                ["cls"] = (double)ClassIdOf(c.GetType()),
+                                ["object"] = objId.ToString(CultureInfo.InvariantCulture),
+                                ["script"] = c is MonoBehaviour mb ? AssetDatabase.TryGetGUIDAndLocalFileIdentifier(MonoScript.FromMonoBehaviour(mb), out var sg, out long _) ? sg : null : null,
+                            };
+                        }).Cast<object>().ToList();
+                out_[kv.Key] = fact;
+            }
+            return out_;
+        }
+
+        public static bool Named(string gid) => gid != null && !gid.Contains("-00000000000000000000000000000000-");
+
+        public static object Read(SerializedProperty p)
+        {
+            switch (p.propertyType)
+            {
+                case SerializedPropertyType.Float: return (double)p.floatValue;
+                case SerializedPropertyType.Integer: case SerializedPropertyType.LayerMask: return (double)p.longValue;
+                case SerializedPropertyType.Enum: return (double)p.intValue;
+                case SerializedPropertyType.Boolean: return p.boolValue ? 1.0 : 0.0;
+                case SerializedPropertyType.String: return p.stringValue;
+                case SerializedPropertyType.Color:
+                    var c = p.colorValue;
+                    return new Dictionary<string, object> { ["r"] = (double)c.r, ["g"] = (double)c.g, ["b"] = (double)c.b, ["a"] = (double)c.a };
+                case SerializedPropertyType.ObjectReference:
+                    var o = p.objectReferenceValue;
+                    if (o == null) return new Dictionary<string, object> { ["$ref"] = "0" };
+                    if (AssetDatabase.TryGetGUIDAndLocalFileIdentifier(o, out var guid, out long fid))
+                        return new Dictionary<string, object> { ["$ref"] = fid.ToString(CultureInfo.InvariantCulture), ["guid"] = guid, ["type"] = 3.0 };
+                    return new Dictionary<string, object> { ["$ref"] = Gid(o) };
+            }
+            if (!p.hasChildren) return null;
+            var d = new Dictionary<string, object>();
+            var it = p.Copy();
+            var end = p.GetEndProperty();
+            if (it.NextVisible(true))
+                while (!SerializedProperty.EqualContents(it, end))
+                {
+                    d[it.name] = Read(it);
+                    if (!it.NextVisible(false)) break;
+                }
+            return d;
+        }
+
+        public static bool Write(SerializedProperty p, object v)
+        {
+            switch (p.propertyType)
+            {
+                case SerializedPropertyType.Float: p.floatValue = (float)Num(v); return true;
+                case SerializedPropertyType.Integer: case SerializedPropertyType.LayerMask: p.longValue = (long)System.Math.Round(Num(v)); return true;
+                case SerializedPropertyType.Enum: p.intValue = (int)System.Math.Round(Num(v)); return true;
+                case SerializedPropertyType.Boolean: p.boolValue = v is bool b ? b : Num(v) != 0; return true;
+                case SerializedPropertyType.String: p.stringValue = v as string ?? ""; return true;
+                case SerializedPropertyType.Color:
+                    var c = p.colorValue;
+                    p.colorValue = new Color(Part(v, "r", c.r), Part(v, "g", c.g), Part(v, "b", c.b), Part(v, "a", c.a));
+                    return true;
+                case SerializedPropertyType.ObjectReference:
+                    if (v.At("$ref").Str() is string gid && gid.StartsWith("GlobalObjectId"))
+                    {
+                        var target = Resolve(gid);
+                        p.objectReferenceValue = target;
+                        if (p.objectReferenceValue == null && target is GameObject go)
+                            foreach (var comp in go.GetComponents<Component>())
+                            {
+                                p.objectReferenceValue = comp;
+                                if (p.objectReferenceValue != null) break;
+                            }
+                        return target == null || p.objectReferenceValue != null;
+                    }
+                    p.objectReferenceValue = Asset(v);
+                    return true;
+            }
+            if (!(v is Dictionary<string, object> parts)) return false;
+            var ok = true;
+            foreach (var kv in parts)
+            {
+                var child = p.FindPropertyRelative(kv.Key);
+                ok &= child != null && Write(child, kv.Value);
+            }
+            return ok;
+        }
+
+        static double Num(object v) => v is double d ? d : v is bool b ? (b ? 1 : 0)
+            : double.TryParse(v as string, NumberStyles.Float, CultureInfo.InvariantCulture, out var x) ? x : 0;
+
+        static float Part(object v, string key, float fallback) => v.At(key) is double d ? (float)d : fallback;
+
+        static Object Asset(object v)
+        {
+            var guid = v.At("guid").Str();
+            var id = v.At("$ref") is double n ? ((long)n).ToString(CultureInfo.InvariantCulture) : v.At("$ref").Str();
+            if (string.IsNullOrEmpty(guid) || id == null || id == "0") return null;
+            foreach (var o in AssetDatabase.LoadAllAssetsAtPath(AssetDatabase.GUIDToAssetPath(guid)))
+                if (AssetDatabase.TryGetGUIDAndLocalFileIdentifier(o, out _, out long fid) && fid.ToString(CultureInfo.InvariantCulture) == id) return o;
+            return null;
+        }
+
+        public class Batch
+        {
+            readonly Dictionary<Object, SerializedObject> objects = new Dictionary<Object, SerializedObject>();
+            readonly Dictionary<string, Object> resolved;
+            readonly bool useUndo;
+
+            public Batch(Dictionary<string, Object> resolved = null, bool useUndo = true)
+            {
+                this.resolved = resolved;
+                this.useUndo = useUndo;
+            }
+
+            void Apply(SerializedObject so)
+            {
+                if (useUndo) so.ApplyModifiedProperties();
+                else so.ApplyModifiedPropertiesWithoutUndo();
+            }
+
+            readonly List<(Object o, string path)> touched = new List<(Object, string)>();
+
+            public SerializedProperty Find(string gid, string path)
+            {
+                var o = resolved != null ? (resolved.TryGetValue(gid, out var r) ? r : null) : Resolve(gid);
+                if (o == null) return null;
+                if (EditorUtility.IsPersistent(o) && AssetDatabase.GetAssetPath(o).StartsWith("Packages/")) return null;
+                if (!objects.TryGetValue(o, out var so)) objects[o] = so = new SerializedObject(o);
+                touched.Add((o, path));
+                return so.FindProperty(path);
+            }
+
+            public void Flush(Object o)
+            {
+                if (o != null && objects.TryGetValue(o, out var so)) Apply(so);
+            }
+
+            public void Done()
+            {
+                foreach (var so in objects.Values) Apply(so);
+                objects.Clear();
+                foreach (var (o, path) in touched)
+                {
+                    if (o == null || !PrefabUtility.IsPartOfPrefabInstance(o)) continue;
+                    var src = PrefabUtility.GetCorrespondingObjectFromSource(o);
+                    if (src == null) continue;
+                    var p = new SerializedObject(o).FindProperty(path);
+                    var sp = new SerializedObject(src).FindProperty(path);
+                    if (p != null && sp != null && p.prefabOverride && SerializedProperty.DataEquals(p, sp))
+                        PrefabUtility.RevertPropertyOverride(p, useUndo ? InteractionMode.UserAction : InteractionMode.AutomatedAction);
+                }
+                touched.Clear();
+            }
+        }
+
+        public static bool Revert(string gid, string path, Dictionary<string, Object> resolved = null)
+        {
+            var o = resolved != null && resolved.TryGetValue(gid, out var r) ? r : Resolve(gid);
+            if (o == null) return false;
+            if (!PrefabUtility.IsPartOfPrefabInstance(o)) return true;
+            var p = new SerializedObject(o).FindProperty(path);
+            if (p == null) return false;
+            if (p.prefabOverride) PrefabUtility.RevertPropertyOverride(p, InteractionMode.UserAction);
+            return true;
+        }
+
+        public static bool Driven(Object o, string property) => RoundtripCompanions.IsLocked(o, property);
+
+        static int ClassIdOf(System.Type t)
+        {
+            if (t == typeof(GameObject)) return 1;
+            if (t == typeof(Transform)) return 4;
+            if (t == typeof(RectTransform)) return 224;
+            if (t == typeof(Canvas)) return 223;
+            if (t == typeof(CanvasRenderer)) return 222;
+            if (t == typeof(CanvasGroup)) return 225;
+            return typeof(MonoBehaviour).IsAssignableFrom(t) ? 114 : 0;
+        }
+
+        static readonly Dictionary<int, System.Type> Builtin = new Dictionary<int, System.Type>
+        {
+            [222] = typeof(CanvasRenderer),
+            [223] = typeof(Canvas),
+            [224] = typeof(RectTransform),
+            [225] = typeof(CanvasGroup),
+        };
+
+        public static IEnumerable<System.Type> BuiltinTypes => Builtin.Values.Where(t => t != typeof(RectTransform));
+
+        public static string TypeAddr(System.Type t, string script = null)
+        {
+            if (t == null) return null;
+            if (typeof(MonoBehaviour).IsAssignableFrom(t)) return script != null ? "type:114:" + script : null;
+            var cls = ClassIdOf(t);
+            return cls != 0 ? "type:" + cls : null;
+        }
+
+        public static string TypeAddr(Object o)
+        {
+            if (o is GameObject) return "type:1";
+            var c = o as Component;
+            if (c == null) return null;
+            if (c is MonoBehaviour mb)
+            {
+                var script = MonoScript.FromMonoBehaviour(mb);
+                var guid = script != null ? AssetDatabase.AssetPathToGUID(AssetDatabase.GetAssetPath(script)) : null;
+                return string.IsNullOrEmpty(guid) ? null : "type:114:" + guid;
+            }
+            return TypeAddr(c.GetType());
+        }
+
+        public static string TypeName(string addr) => TypeOf(addr)?.Name ?? addr;
+
+        public static System.Type TypeOf(string addr)
+        {
+            var a = addr?.Split(':');
+            if (a == null || a.Length < 2 || a[0] != "type" || !int.TryParse(a[1], out var cls)) return null;
+            if (cls == 1) return typeof(GameObject);
+            if (cls == 4) return typeof(Transform);
+            if (cls == 114 && a.Length == 3)
+            {
+                var script = AssetDatabase.LoadAssetAtPath<MonoScript>(AssetDatabase.GUIDToAssetPath(a[2]));
+                return script != null ? script.GetClass() : null;
+            }
+            return Builtin.TryGetValue(cls, out var t) ? t : null;
+        }
+
+        static Transform Counterpart(Transform srcRoot, Transform srcPart, Transform copyRoot)
+        {
+            var path = new List<int>();
+            for (var t = srcPart; t != srcRoot; t = t.parent)
+            {
+                if (t == null) return null;
+                path.Add(t.GetSiblingIndex());
+            }
+            var c = copyRoot;
+            for (var i = path.Count - 1; i >= 0; i--)
+            {
+                if (path[i] >= c.childCount) return null;
+                c = c.GetChild(path[i]);
+            }
+            return c;
+        }
+
+        public static string Add(Dictionary<string, object> answer, string records, Transform holder, out List<GameObject> made, out List<string> kernels, out string problem)
+        {
+            made = new List<GameObject>();
+            kernels = new List<string>();
+            problem = null;
+            var byKernel = new Dictionary<string, GameObject>();
+            foreach (var entry in answer.At("added").Arr())
+            {
+                var parentGid = entry.At("parent").Str();
+                var parent = byKernel.TryGetValue(parentGid, out var m) ? m : Resolve(parentGid) as GameObject ?? holder.gameObject;
+                GameObject go;
+                var template = entry.At("template").Str();
+                var copy = entry.At("copy").Str();
+                if (copy != null)
+                {
+                    var src = Resolve(copy) as GameObject;
+                    if (src == null) { problem = "copy"; continue; }
+                    go = Object.Instantiate(src, parent.transform, false);
+                    go.name = entry.At("name").Str() ?? src.name;
+                    foreach (var member in entry.At("members").Arr())
+                    {
+                        var part = Resolve(member.At("source").Str()) as GameObject;
+                        var mine = part != null ? Counterpart(src.transform, part.transform, go.transform) : null;
+                        if (mine == null) continue;
+                        made.Add(mine.gameObject);
+                        kernels.Add(member.At("unity").Str());
+                    }
+                }
+                else if (template != null)
+                {
+                    var src = AssetDatabase.LoadAssetAtPath<GameObject>(AssetDatabase.GUIDToAssetPath(template));
+                    if (src == null) { problem = "template"; continue; }
+                    go = (GameObject)PrefabUtility.InstantiatePrefab(src, parent.transform);
+                }
+                else
+                {
+                    go = new GameObject(entry.At("name").Str() ?? "node", typeof(RectTransform));
+                    go.transform.SetParent(parent.transform, false);
+                    foreach (var addr in entry.At("components").Arr().Select(x => x.Str()))
+                    {
+                        var t = TypeOf(addr);
+                        if (t == null || t == typeof(RectTransform) || t == typeof(Transform) || t == typeof(GameObject)) continue;
+                        try { go.AddComponent(t); } catch { problem = "component"; }
+                    }
+                }
+                var kernelId = entry.At("unity").Str();
+                byKernel[kernelId] = go;
+                made.Add(go);
+                kernels.Add(kernelId);
+            }
+            return records;
+        }
+
+        public const string Holder = "GlobalObjectId_V1-2-00000000000000000000000000000000-0-0";
+
+        public static List<(string gid, Object part)> Placeholders(List<GameObject> made, List<string> kernels)
+            => made.Select((go, i) => (kernels[i], (Object)go)).Where(p => p.Item2 != null && p.Item1 != null).ToList();
+
+        public static string ToAsset(string text, List<(string gid, Object part)> places, string path)
+        {
+            foreach (var (gid, part) in places)
+            {
+                if (part == null) continue;
+                var inAsset = PrefabUtility.GetCorrespondingObjectFromSourceAtPath(part, path);
+                if (inAsset == null) continue;
+                text = text.Replace(Q + gid + Q, Q + Gid(inAsset) + Q);
+            }
+            return text;
+        }
+
+        public static string ToScene(string text, List<(string gid, Object part)> places)
+        {
+            foreach (var (gid, part) in places)
+                if (part != null) text = text.Replace(Q + gid + Q, Q + Gid(part) + Q);
+            return text;
+        }
+
+        public static string AssetGid(GameObject member)
+        {
+            var source = PrefabUtility.GetCorrespondingObjectFromSource(member);
+            return source == null ? null : Gid(source);
+        }
+
+        public static string Move(string text, string from, string to, GameObject made)
+        {
+            if (!Parse(from, out var ft, out var fg, out var ff, out _) || ft != 1 || made == null) return MoveInstance(text, from, to);
+            if (text == null || !Parse(to, out var tt, out var tg, out var tf, out _) || tt != 1 || tg != fg) return text;
+            var root = SourceId(made);
+            ulong was = Fold(ff, root), now = Fold(tf, root);
+            foreach (var x in Parts(made).Select(SourceId).Where(x => x != 0).Distinct())
+                text = text.Replace(Q + "GlobalObjectId_V1-1-" + fg + "-" + Fold(was, x) + "-0" + Q, Q + "GlobalObjectId_V1-1-" + fg + "-" + Fold(now, x) + "-0" + Q);
+            return text;
+        }
+
+        public static string MoveInstance(string text, string from, string to)
+        {
+            if (text == null || from == null || to == null || from == to) return text;
+            text = text.Replace("\"" + from + "\"", "\"" + to + "\"");
+            var f = from.Split('-');
+            var t = to.Split('-');
+            if (f.Length != 5 || t.Length != 5 || f[1] != "2" || f[4] == "0" || f[2] != t[2]) return text;
+            return System.Text.RegularExpressions.Regex.Replace(text,
+                "\"(" + System.Text.RegularExpressions.Regex.Escape(f[0] + "-2-" + f[2] + "-") + "\\d+-)" + f[4] + "\"",
+                m => "\"" + m.Groups[1].Value + t[4] + "\"");
+        }
+    }
+}

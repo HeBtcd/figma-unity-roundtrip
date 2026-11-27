@@ -1,0 +1,6 @@
+.work/
+node_modules/
+bin/
+obj/
+gate-out/
+Temp/
