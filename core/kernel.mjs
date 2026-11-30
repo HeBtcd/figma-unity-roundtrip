@@ -92,54 +92,6 @@ const defines = (ctx, e, n) => {
   return !!def && memberOfDef(def, n.key) === e;
 };
 
-const pathOf = (root, e) => {
-  const steps = [];
-  let x = e;
-  while (x && x !== root) {
-    const sibs = x.parent?.children ?? [];
-    const same = sibs.filter(s => s.node?.name === x.node?.name);
-    steps.unshift({ name: x.node?.name, ord: Math.max(0, same.indexOf(x)) });
-    x = x.parent;
-  }
-  return x === root ? steps : null;
-};
-
-const structuralIn = (ctx, rootUnity, path) => {
-  if (!path?.length) return null;
-  const g0 = parseGid(rootUnity);
-  if (!g0 || g0.type !== GID_FILE) return null;
-  const f = ctx.unityFile(g0.guid)?.model;
-  if (!f) return null;
-  const emit = g => (g.prefab && g.prefab !== '0'
-    ? gidOf(GID_FILE, g0.guid, `${fold([g.prefab, g.object])}`, '0')
-    : gidOf(g0.type, g0.guid, `${g.object}`, '0'));
-  let cur = { ...g0 };
-  let strict = true;
-  for (const step of path) {
-    if (step.name == null) { strict = false; break; }
-    const kids = (childrenOf(f, cur, ctx.sourceOf) ?? []).filter(k => k.name === step.name);
-    const pick = kids[step.ord] ?? null;
-    if (!pick) { strict = false; break; }
-    cur = pick.g;
-  }
-  if (strict) return emit(cur);
-  const rootGo = goOf(f, g0, ctx.sourceOf);
-  if (!rootGo || rootGo.prefab === '0') return null;
-  const last = path[path.length - 1];
-  if (last.name == null) return null;
-  const found = [];
-  const visit = (g, d) => {
-    if (d > 12 || found.length > 64) return;
-    for (const k of childrenOf(f, g, ctx.sourceOf) ?? []) {
-      if (k.name === last.name) found.push(k);
-      visit(k.g, d + 1);
-    }
-  };
-  visit(rootGo, 0);
-  const pick = found.length === 1 && last.ord === 0 ? found[0] : null;
-  return pick ? emit(pick.g) : null;
-};
-
 // Recursion follows master-member and scope-root edges. It stops only on a cycle (a node already
 // on the active path), never at a depth. An answer computed while a cycle was cut short depends on
 // where the query started, so it is not memoized (finding #1).
@@ -172,17 +124,6 @@ const corrOf = (ctx, e, cutBefore) => {
       if (!memberUnity) continue;
       const cb = corr(ctx, b);
       const hit = cb ? correspond(ctx, memberUnity, cb.unity) : null;
-      if (hit) { out = { unity: hit, pair: null }; break; }
-    }
-  if (!out)
-    for (const n of e.names) {
-      if (n.at !== 'component') continue;
-      const token = n.token ?? tokenOf(n.key);
-      const root = scopeRoot(e, token);
-      if (!root || root === e) continue;
-      const cr = corr(ctx, root);
-      if (!cr) continue;
-      const hit = structuralIn(ctx, cr.unity, pathOf(root, e));
       if (hit) { out = { unity: hit, pair: null }; break; }
     }
   if ((ctx.cut ?? 0) === cutBefore) ctx.memo.set(e, out);

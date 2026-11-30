@@ -85,9 +85,8 @@ This ordering governs authority and dependency direction—it does not suppress 
 
 ### 4.2 Kernel Process Model
 
-- **Line-delimited JSON RPC.** `core/cli.mjs --serve` accepts one JSON request object per stdin line and emits one JSON response line (`{ok:true,...}` or `{ok:false,error}`). Single-shot mode (without `--serve`) reads all stdin as one request and writes one JSON response.
-- **Timeouts and serialization.** `Kernel.cs` serializes requests through a `SemaphoreSlim` (`Turn`), enforces a 30 s async write timeout (`WriteTimeoutSeconds = 30`) and 120 s read timeout, and kills/restarts the server on timeout or crash. `RenderIr` runs `render/figma-render.mjs` per call with a 30 s timeout and mtime+frameId caching.
-- **Hot reload.** The persistent kernel server automatically restarts whenever the newest mtime of any `*.mjs` under `core/` or the configured `figma-adapter` bundle changes.
+- **One process per command.** `core/cli.mjs` reads all stdin as one JSON request and writes one JSON response (`{ok:true,...}` or `{ok:false,error}`). The editor starts a fresh process for every command (`Kernel.ServeOnce`); there is no persistent server.
+- **Timeouts and serialization.** `Kernel.cs` serializes requests through a `SemaphoreSlim` (`Turn`), enforces a 30 s async write timeout (`WriteTimeoutSeconds = 30`) and 120 s read timeout, and kills the process on timeout. `RenderIr` runs `render/figma-render.mjs` per call with a 30 s timeout and mtime+frameId caching.
 - **Single-workspace memo.** `core/model.mjs` keeps a single-entry workspace memo keyed by work directory and document stamps; refreshing or switching inputs rebuilds the workspace.
 - **Sanitized error paths.** `ENOENT` errors reduce to `missing file: <basename>` by default; setting `F2U_DEBUG` returns full stack traces.
 
@@ -175,7 +174,7 @@ This ordering governs authority and dependency direction—it does not suppress 
 
 ## 7. Known Edge Cases and Open Areas
 
-- **Structural fallback by terminal name.** When no explicit component-member binding exists, `structuralIn()` falls back to matching child hierarchies by node name and sibling ordinal (and unique terminal name inside prefab instances). Duplicate or renamed child names can produce false pairings; explicit component-member bindings are recommended for complex prefabs.
+- **No pairing by name.** Instance members pair only through explicit rows, records, or prefab correspondence of an explicitly paired master member. Matching by node name or sibling order (`structuralIn`) was removed by owner decision; onboarding heuristics belong in a separate tool that proposes rows.
 - **Multi-writer variant aliasing.** Multiple Figma variant keys targeting the same shared Unity prefab root or property can contend during sync unless explicitly scoped or separated into distinct prefabs.
 - **Fixed-raster vs scaled-vector artwork.** Decorative assets authored as fixed-width Unity sprites conflict with per-variant Figma width scaling; teams should explicitly omit or bind such sub-elements per project convention.
 - **External rule-file edits while Editor is open.** Saving from in-memory Roundtrip UI state can overwrite external edits to a rule JSON file; reload before editing in the Unity window.

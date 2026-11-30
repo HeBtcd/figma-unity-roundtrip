@@ -70,25 +70,6 @@ const answer = (req, opts = {}) => {
   }
 };
 
-const serve = opts => {
-  let buffer = '';
-  process.stdin.setEncoding('utf8');
-  process.stdin.on('data', d => {
-    buffer += d;
-    let at;
-    while ((at = buffer.indexOf('\n')) >= 0) {
-      const line = buffer.slice(0, at).trim();
-      buffer = buffer.slice(at + 1);
-      if (!line) continue;
-      let out;
-      try { out = answer(JSON.parse(line), opts); }
-      catch (e) { out = { ok: false, error: `bad json: ${e.message}` }; }
-      process.stdout.write(`${JSON.stringify(out)}\n`);
-    }
-  });
-  process.stdin.on('end', () => process.exit(0));
-};
-
 const main = async () => {
   let opts;
   try {
@@ -97,7 +78,6 @@ const main = async () => {
     process.stdout.write(`${JSON.stringify({ ok: false, error: String(e?.message ?? e) })}\n`);
     process.exit(1);
   }
-  if (process.argv.includes('--serve')) return serve(opts);
   let input = '';
   process.stdin.setEncoding('utf8');
   process.stdin.on('data', d => { input += d; });
