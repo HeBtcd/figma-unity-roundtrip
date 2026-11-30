@@ -1,5 +1,6 @@
 // Guardrails for AGENTS.md: keep core/ mechanism-only and pin the contract agents rely on.
-// Static checks fail when core/ grows new special-case vocabulary. This file is a guard: widen an
+// Static checks fail when core/ or a stage folder grows new special-case vocabulary, or when an
+// import crosses a stage boundary the wrong way. This file is a guard: widen an
 // allowlist only in a guard-only commit (AGENTS.md "Hard constraints").
 // Tests marked `todo` encode known bugs: fix the code, then drop `todo` in a guard-only commit.
 import test from 'node:test';
@@ -9,17 +10,20 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { corr, landings } from './kernel.mjs';
-import { DECLARATIONS, domainOf } from './figma.mjs';
-import { parseGid, parseType } from './unityfile.mjs';
-import { dispatch } from './cli.mjs';
+import { corr, landings } from '../shell/kernel.mjs';
+import { DECLARATIONS, domainOf } from '../frontend/figma/figma.mjs';
+import { parseGid, parseType } from '../backend/unity/unityfile.mjs';
+import { dispatch } from '../shell/cli.mjs';
 
-const CORE = path.dirname(fileURLToPath(import.meta.url));
-const SOURCES = [
-  ...fs.readdirSync(CORE),
-  ...fs.readdirSync(path.join(CORE, 'compiler')).map(f => `compiler/${f}`),
-].filter(f => f.endsWith('.mjs') && !f.endsWith('.test.mjs')).sort();
-const source = f => fs.readFileSync(path.join(CORE, f), 'utf8');
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+// Stage folders (AGENTS.md five-map table). Every file in them is scanned, wherever it lives.
+const STAGES = ['core', 'core/compiler', 'frontend/figma', 'backend/unity', 'shell'];
+const SOURCES = STAGES.flatMap(d => (fs.existsSync(path.join(ROOT, d)) ? fs.readdirSync(path.join(ROOT, d)) : [])
+  .filter(f => f.endsWith('.mjs') && !f.endsWith('.test.mjs')).map(f => `${d}/${f}`)).sort();
+// The kernel files carry no domain vocabulary at all and import nothing but each other.
+const KERNEL = ['core/reconcile.mjs', 'core/rows.mjs'];
+const source = f => fs.readFileSync(path.join(ROOT, f), 'utf8');
+const base = f => path.posix.basename(f);
 const found = (text, re) => [...new Set([...text.matchAll(re)].map(m => m[1]))].sort();
 const extra = (have, allowed) => have.filter(x => !allowed.includes(x));
 
@@ -27,16 +31,17 @@ const extra = (have, allowed) => have.filter(x => !allowed.includes(x));
 
 const STRUCTURAL_TYPES = ['CANVAS', 'COMPONENT', 'COMPONENT_SET', 'INSTANCE', 'SYMBOL'];
 const ERRNO = ['EACCES', 'ENOENT', 'EPERM', 'EROFS'];
+// Keyed by file name, so a file keeps (and never widens) its allowance when it moves.
 const CAPS_BY_FILE = {
   'figma.mjs': ['TEXT'], // grandfathered: text cells are read only on TEXT nodes
   'value.mjs': ['BOTTOM', 'CENTER', 'HEIGHT', 'IMAGE', 'JUSTIFIED', 'LEFT', 'NONE', 'RIGHT', 'TOP', 'TRUNCATE', 'WIDTH_AND_HEIGHT'], // Figma enum vocabulary
-  'compiler/yaml.mjs': ['FALSE', 'NULL', 'TRUE'],
+  'yaml.mjs': ['FALSE', 'NULL', 'TRUE'],
 };
 
 test('GUARD vocabulary: no new uppercase literals (Figma node types, enums) in core/', () => {
   for (const f of SOURCES) {
     const caps = found(source(f), /['"]([A-Z][A-Z_]{2,})['"]/g);
-    assert.deepEqual(extra(caps, [...STRUCTURAL_TYPES, ...ERRNO, ...(CAPS_BY_FILE[f] ?? [])]), [],
+    assert.deepEqual(extra(caps, KERNEL.includes(f) ? [] : [...STRUCTURAL_TYPES, ...ERRNO, ...(CAPS_BY_FILE[base(f)] ?? [])]), [],
       `${f}: new uppercase literal. Branching on a Figma type belongs in a rule row (AGENTS.md "Where a new mapping goes").`);
   }
 });
@@ -49,7 +54,7 @@ const ENGINE_MEMBERS = [
 
 test('GUARD vocabulary: no Unity property paths beyond engine serialization members', () => {
   for (const f of SOURCES)
-    assert.deepEqual(extra(found(source(f), /\b(m_[A-Za-z0-9_]+)/g), ENGINE_MEMBERS), [],
+    assert.deepEqual(extra(found(source(f), /\b(m_[A-Za-z0-9_]+)/g), KERNEL.includes(f) ? [] : ENGINE_MEMBERS), [],
       `${f}: Unity property paths are policy and belong in rule tables.`);
 });
 
@@ -61,19 +66,33 @@ test('GUARD vocabulary: no GUIDs except the all-zero sentinel', () => {
 
 test('GUARD vocabulary: only engine-mechanic type: targets (type:1 anchor, type:224 baseline)', () => {
   for (const f of SOURCES)
-    assert.deepEqual(extra(found(source(f), /['"`](type:\d+[^'"`]*)['"`]/g), ['type:1', 'type:224']), [],
+    assert.deepEqual(extra(found(source(f), /['"`](type:\d+[^'"`]*)['"`]/g), KERNEL.includes(f) ? [] : ['type:1', 'type:224']), [],
       `${f}: type targets belong in rule tables.`);
 });
 
-test('GUARD boundary: core/ imports only node: built-ins and its own files', () => {
+// Imports flow one way (Ax1): the kernel files import nothing but each other; core/ imports only
+// core/; frontend/ (λ) and backend/ (ρ, μ) import only themselves and core/, never each other or
+// shell/; shell/ composes everything. Only node: built-ins come from outside the repo.
+const MAY_IMPORT = {
+  'core/': ['core/'],
+  'frontend/': ['frontend/', 'core/'],
+  'backend/': ['backend/', 'core/'],
+  'shell/': ['shell/', 'frontend/', 'backend/', 'core/'],
+};
+
+test('GUARD boundary: imports respect the stage order, and only cli.mjs loads code dynamically', () => {
+  assert.ok(SOURCES.length > 10 && SOURCES.some(f => f.startsWith('shell/')), 'vacuous: no stage sources found');
   for (const f of SOURCES) {
     const text = source(f);
+    const allowed = MAY_IMPORT[Object.keys(MAY_IMPORT).find(p => f.startsWith(p))];
     for (const spec of found(text, /\bfrom\s+['"]([^'"]+)['"]/g)) {
       if (spec.startsWith('node:')) continue;
-      const abs = path.resolve(path.dirname(path.join(CORE, f)), spec);
-      assert.ok(spec.startsWith('.') && abs.startsWith(CORE + path.sep), `${f} imports ${spec} from outside core/`);
+      assert.ok(spec.startsWith('.'), `${f} imports package ${spec}`);
+      const rel = path.relative(ROOT, path.resolve(path.dirname(path.join(ROOT, f)), spec)).split(path.sep).join('/');
+      if (KERNEL.includes(f)) assert.ok(KERNEL.includes(rel), `${f} imports ${rel}: the kernel imports only kernel files`);
+      else assert.ok(allowed.some(p => rel.startsWith(p)), `${f} imports ${rel}: stage boundary`);
     }
-    if (f !== 'cli.mjs') assert.ok(!/\bimport\s*\(/.test(text), `${f}: dynamic import is reserved for the adapter in cli.mjs`);
+    if (base(f) !== 'cli.mjs') assert.ok(!/\bimport\s*\(/.test(text), `${f}: dynamic import is reserved for the adapter in cli.mjs`);
   }
 });
 

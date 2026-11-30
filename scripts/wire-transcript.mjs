@@ -7,7 +7,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { dispatch } from '../core/cli.mjs';
+import { dispatch } from '../shell/cli.mjs';
 
 const out = process.argv[2];
 const engine = process.argv[3] ?? 'legacy';
