@@ -1,0 +1,470 @@
+// Laws of the reconciliation kernel κ (AGENTS.md "Reconciliation algebra", Ax2–Ax9).
+// Domain-free: every world here is generated from opaque labels. Each law names its axiom,
+// runs on seeded random worlds, and counts the cases that make it non-vacuous.
+// This file is a guard: change it only in a guard-only commit (AGENTS.md "Hard constraints").
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { reconcile, canon } from './reconcile.mjs';
+
+const TRIALS = 300;
+
+// ---- seeded generation ---------------------------------------------------------------------
+
+const rng = seed => () => { seed |= 0; seed = (seed + 0x6d2b79f5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+const int = (r, n) => Math.floor(r() * n);
+const pick = (r, xs) => xs[int(r, xs.length)];
+const chance = (r, p) => r() < p;
+const shuffle = (r, xs) => { const a = [...xs]; for (let i = a.length - 1; i > 0; i--) { const j = int(r, i + 1); [a[i], a[j]] = [a[j], a[i]]; } return a; };
+const forAll = (name, seed, body) => { for (let i = 0; i < TRIALS; i++) { try { body(rng(seed * 7919 + i), i); } catch (e) { e.message = `${name}, trial ${i} (seed ${seed}): ${e.message}`; throw e; } } };
+
+const ATTRS = ['a1', 'a2', 'a3'];
+const TATTRS = ['b1', 'b2'];
+const PARTS = ['pa', 'pb'];
+const TYPES = ['A', 'B', 'C'];
+
+// A brownfield world. Target: master trees (assets), a scene holding copies of masters and
+// hand-built nodes. Source: masters mirroring the target masters, a scene with instances
+// (derived members) and plain nodes. Derivation is realistic: masters hold no instances, and
+// each master member appears once per instance.
+function world(r) {
+  const T = [], S = [];
+  const tNode = (id, parent, order, from = null) => { const n = { id, parent, order, from, parts: {} }; T.push(n); return n; };
+  const withParts = n => { for (const p of PARTS) if (chance(r, 0.4)) n.parts[p] = `${n.id}#${p}`; return n; };
+  const masters = [];
+  for (let i = 0, nm = 1 + int(r, 3); i < nm; i++) {
+    const members = [withParts(tNode(`tm${i}`, null, 0))];
+    for (let j = 0, nk = 1 + int(r, 3); j < nk; j++) members.push(withParts(tNode(`tm${i}.${j}`, pick(r, members).id, j + 1)));
+    masters.push(members);
+  }
+  tNode('tscene', null, 0);
+  const tInstances = masters.map(() => []);
+  let order = 1;
+  for (let i = 0; i < masters.length; i++) for (let k = 0, n = int(r, 3); k < n; k++) {
+    const id = `ti${i}.${k}`;
+    const map = new Map();
+    for (const m of masters[i]) {
+      const cid = m.id === `tm${i}` ? id : `${id}/${m.id}`;
+      map.set(m.id, cid);
+      const c = tNode(cid, m.parent === null ? 'tscene' : map.get(m.parent), m.parent === null ? order++ : m.order, m.id);
+      for (const p of Object.keys(m.parts)) c.parts[p] = `${cid}#${p}`;
+    }
+    tInstances[i].push(id);
+  }
+  for (let k = 0, n = 1 + int(r, 3); k < n; k++) withParts(tNode(`tx${k}`, chance(r, 0.3) && k ? `tx${k - 1}` : 'tscene', order++));
+  if (tInstances.flat().length && chance(r, 0.3)) tNode('tadd', `${pick(r, tInstances.flat())}`, 99); // artist-added child
+
+  const sNode = (id, parent, order, from = null) => { const n = { id, parent, order, from, names: [{ key: `k:${id}`, reach: 'spec' }], facts: {} }; S.push(n); return n; };
+  const rows = [[], [], []];
+  const pairRow = (s, t) => rows[0].push([`k:${s}`, '', `=${t}`, '']);
+  for (let i = 0; i < masters.length; i++) {
+    const map = new Map();
+    for (const m of masters[i]) {
+      const id = m.id.replace(/^tm/, 'sm');
+      map.set(m.id, id);
+      sNode(id, m.parent === null ? null : map.get(m.parent), m.order);
+      if (m.parent === null || chance(r, 0.85)) pairRow(id, m.parent !== null && chance(r, 0.2) ? pick(r, masters[i].slice(1)).id : m.id); // some members mismatched
+    }
+    if (chance(r, 0.3)) sNode(`sm${i}.x`, `sm${i}`, 9); // a master member with no target counterpart
+  }
+  sNode('sscene', null, 0);
+  pairRow('sscene', 'tscene');
+  order = 1;
+  for (let i = 0; i < masters.length; i++) for (let k = 0, n = int(r, 4); k < n; k++) {
+    const id = `si${i}.${k}`;
+    const members = S.filter(n => n.id === `sm${i}` || n.id.startsWith(`sm${i}.`));
+    const map = new Map();
+    for (const m of members) {
+      const cid = m.id === `sm${i}` ? id : `${id}/${m.id}`;
+      map.set(m.id, cid);
+      const c = sNode(cid, m.parent === null ? 'sscene' : map.get(m.parent), m.parent === null ? order++ : m.order, m.id);
+      c.names.push({ key: `c:${m.id}`, reach: 'gen' });
+    }
+    if (tInstances[i].length && chance(r, 0.5)) pairRow(id, pick(r, tInstances[i]));
+  }
+  const plain = ['sscene'];
+  for (let k = 0, n = 1 + int(r, 4); k < n; k++) {
+    const id = `sx${k}`;
+    sNode(id, pick(r, plain), order++);
+    plain.push(id);
+    if (chance(r, 0.5)) pairRow(id, pick(r, T.filter(t => t.id.startsWith('tx'))).id);
+  }
+  for (const s of S) s.names.push({ key: `ty:${pick(r, TYPES)}`, reach: 'gen' });
+
+  const sIds = S.map(s => s.id);
+  const tIds = T.flatMap(t => [t.id, ...Object.values(t.parts)]);
+  const value = () => pick(r, ['v1', 'v2', 7, 8, { $ref: pick(r, sIds) }, ['v1', { $ref: pick(r, sIds) }]]);
+  for (const s of S) for (const a of ATTRS) {
+    const x = r();
+    if (x < 0.45) s.facts[a] = { set: value() };
+    else if (x < 0.6) s.facts[a] = { unset: true };
+  }
+  const keys = [...new Set(S.flatMap(s => s.names.map(n => n.key)))];
+  for (let n = 0, m = 6 + int(r, 10); n < m; n++)
+    rows[int(r, 3)].push([pick(r, keys), pick(r, ATTRS), pick(r, ['.', '.', './pa', './pb', `=${pick(r, tIds)}`]), pick(r, TATTRS)]);
+  for (let n = 0, m = int(r, 3); n < m; n++) rows[int(r, 3)].push([`k:${pick(r, sIds)}`, '', 'none', '']);
+
+  const records = [];
+  for (let n = 0, m = int(r, 3); n < m; n++) records.push([pick(r, sIds), chance(r, 0.3) ? 'tgone' : pick(r, T).id]);
+  const claims = [];
+  for (let n = 0, m = int(r, 4); n < m; n++) claims.push([pick(r, tIds), pick(r, TATTRS)]);
+
+  return { S: { nodes: S }, T: { nodes: T, complete: true }, rules: rows, own: { records, claims } };
+}
+
+const run = w => reconcile(w.S, w.T, w.rules, w.own);
+const clone = x => JSON.parse(JSON.stringify(x));
+
+// ---- identity backend: μ and apply over an in-memory target ---------------------------------
+// The target is { nodes, values, records }. Minted ids are '+seed'; a copied member of x is 'x~member'.
+// An implied create binds only to a copied member: a node whose derivation lies inside its
+// parent's derivation. Nodes added under a copy (even copies themselves) are not members.
+
+const backendOf = w => ({ nodes: new Map(w.T.nodes.map(n => [n.id, clone(n)])), values: new Map(), records: clone(w.own.records) });
+const targetIR = B => ({ nodes: [...B.nodes.values()].map(clone), complete: true });
+const subtree = (nodes, id, enter = () => true) => { const out = []; const stack = [id]; while (stack.length) { const x = stack.pop(); for (const n of nodes.values()) if (n.parent === x && enter(n)) { out.push(n.id); stack.push(n.id); } } return out; };
+const member = (nodes, n) => {
+  const pf = nodes.get(n.parent)?.from;
+  if (!n.from || !pf) return false;
+  for (let x = nodes.get(n.from)?.parent; x != null; x = nodes.get(x)?.parent) if (x === pf) return true;
+  return false;
+};
+const resolverOf = (nodes, ids) => {
+  const node = ref => (ref.node !== undefined ? ref.node : ids.get(ref.seed));
+  const at = ref => (ref.part !== undefined ? nodes.get(node(ref))?.parts[ref.part] : node(ref));
+  const value = v => Array.isArray(v) ? v.map(value)
+    : v && typeof v === 'object' ? (Object.keys(v).length === 1 && v.$ref ? { $ref: { node: at(v.$ref) } } : Object.fromEntries(Object.entries(v).map(([k, x]) => [k, value(x)])))
+      : v;
+  return { node, at, value };
+};
+
+function apply(B, plan) {
+  const nodes = new Map([...B.nodes].map(([k, n]) => [k, clone(n)]));
+  const values = new Map(B.values);
+  const records = clone(B.records);
+  const ids = new Map();
+  const { node, at, value } = resolverOf(nodes, ids);
+  const addParts = (id, parts) => { for (const p of parts) nodes.get(id).parts[p] ??= `${id}#${p}`; };
+  const copy = (src, id, parent, order) => {
+    const inside = subtree(nodes, src);
+    const map = new Map([[src, id]]);
+    const make = (from, nid, par, ord) => nodes.set(nid, { id: nid, parent: par, order: ord, from, parts: Object.fromEntries(Object.keys(nodes.get(from).parts).map(p => [p, `${nid}#${p}`])) });
+    make(src, id, parent, order);
+    for (const d of inside) { const n = nodes.get(d); map.set(d, `${id}~${d}`); make(d, `${id}~${d}`, map.get(n.parent), n.order); }
+  };
+  let pending = [...plan.creates];
+  while (pending.length) {
+    const later = [];
+    for (const c of pending) {
+      const parent = node(c.parent);
+      if (parent === undefined || (c.after && node(c.after) === undefined)) { later.push(c); continue; }
+      if (c.implied) {
+        const hits = subtree(nodes, parent, n => member(nodes, n)).filter(d => nodes.get(d).from === c.from);
+        assert.equal(hits.length, 1, `implied create ${c.seed} must find exactly one copied counterpart, found ${hits.length}`);
+        ids.set(c.seed, hits[0]);
+        addParts(hits[0], c.parts);
+      } else {
+        const id = `+${c.seed}`;
+        const order = c.after ? nodes.get(node(c.after)).order + 0.5 : -1;
+        if (c.from) copy(c.from, id, parent, order); else nodes.set(id, { id, parent, order, from: null, parts: {} });
+        addParts(id, c.parts);
+        ids.set(c.seed, id);
+        records.push([c.seed, id]);
+      }
+    }
+    assert.ok(later.length < pending.length, 'creates reference parents that are never created');
+    pending = later;
+  }
+  for (const p of plan.puts) values.set(canon([at(p.target), p.attr]), value(p.v));
+  for (const c of plan.clears) values.delete(canon([at(c.target), c.attr]));
+  return { nodes, values, records, ids };
+}
+
+// μ's change count under the canonicaliser c = canon (Ax8): what applying the plan would change.
+const changes = (B, plan) => {
+  const { at, value } = resolverOf(B.nodes, new Map());
+  return plan.creates.length
+    + plan.puts.filter(p => B.values.get(canon([at(p.target), p.attr])) === undefined || canon(B.values.get(canon([at(p.target), p.attr]))) !== canon(value(p.v))).length
+    + plan.clears.filter(c => B.values.has(canon([at(c.target), c.attr]))).length;
+};
+
+// The writes a plan asserts, resolved to concrete target slots.
+const asserted = (B, ids, plan) => {
+  const { at, value } = resolverOf(B.nodes, ids);
+  return [...plan.puts.map(p => canon(['put', at(p.target), p.attr, value(p.v)])), ...plan.clears.map(c => canon(['clear', at(c.target), c.attr]))].sort();
+};
+
+const step = (w, B) => {
+  const out = reconcile(w.S, targetIR(B), w.rules, { records: B.records, claims: w.own.claims });
+  return { out, B: apply(B, out.plan) };
+};
+
+// ---- relabelling (Ax2) ---------------------------------------------------------------------
+
+const SORTS = ['S', 'T', 'K', 'A', 'B', 'P', 'V'];
+function labelsOf(w) {
+  const L = Object.fromEntries(SORTS.map(s => [s, new Set()]));
+  const val = v => Array.isArray(v) ? v.forEach(val) : v && typeof v === 'object' ? (v.$ref !== undefined ? L.S.add(v.$ref) : Object.values(v).forEach(val)) : L.V.add(v);
+  for (const n of w.S.nodes) { L.S.add(n.id); n.names.forEach(x => L.K.add(x.key)); for (const [a, f] of Object.entries(n.facts)) { L.A.add(a); if ('set' in f) val(f.set); } }
+  for (const n of w.T.nodes) { L.T.add(n.id); for (const [p, id] of Object.entries(n.parts)) { L.P.add(p); L.T.add(id); } }
+  for (const row of w.rules.flat()) {
+    L.K.add(row[0]);
+    if (row[1]) L.A.add(row[1]);
+    if (row[3]) L.B.add(row[3]);
+    if (row[2].startsWith('=')) L.T.add(row[2].slice(1)); else if (row[2].startsWith('./')) L.P.add(row[2].slice(2));
+  }
+  for (const [s, t] of w.own.records) { L.S.add(s); L.T.add(t); }
+  for (const [t, b] of w.own.claims) { L.T.add(t); L.B.add(b); }
+  return L;
+}
+const permutationOf = (r, L) => Object.fromEntries(SORTS.map(s => {
+  const xs = [...L[s]];
+  const ys = shuffle(r, xs);
+  const m = new Map(xs.map((x, i) => [x, ys[i]]));
+  return [s, x => { assert.ok(m.has(x), `label ${JSON.stringify(x)} of sort ${s} appeared from nowhere`); return m.get(x); }];
+}));
+
+const relabelWorld = (w, h) => {
+  const val = v => Array.isArray(v) ? v.map(val) : v && typeof v === 'object' ? (v.$ref !== undefined ? { $ref: h.S(v.$ref) } : Object.fromEntries(Object.entries(v).map(([k, x]) => [k, val(x)]))) : h.V(v);
+  const target = t => (t === '.' || t === 'none' ? t : t.startsWith('./') ? `./${h.P(t.slice(2))}` : `=${h.T(t.slice(1))}`);
+  return {
+    S: { nodes: w.S.nodes.map(n => ({ id: h.S(n.id), parent: n.parent === null ? null : h.S(n.parent), order: n.order, from: n.from === null ? null : h.S(n.from),
+      names: n.names.map(x => ({ key: h.K(x.key), reach: x.reach })),
+      facts: Object.fromEntries(Object.entries(n.facts).map(([a, f]) => [h.A(a), 'set' in f ? { set: val(f.set) } : f])) })) },
+    T: { complete: w.T.complete, nodes: w.T.nodes.map(n => ({ id: h.T(n.id), parent: n.parent === null ? null : h.T(n.parent), order: n.order, from: n.from === null ? null : h.T(n.from),
+      parts: Object.fromEntries(Object.entries(n.parts).map(([p, id]) => [h.P(p), h.T(id)])) })) },
+    rules: w.rules.map(t => t.map(([k, a, tg, b]) => [h.K(k), a && h.A(a), target(tg), b && h.B(b)])),
+    own: { records: w.own.records.map(([s, t]) => [h.S(s), h.T(t)]), claims: w.own.claims.map(([t, b]) => [h.T(t), h.B(b)]) },
+  };
+};
+
+const relabelOut = (out, h) => {
+  const ref = x => (x === null ? null : x.node !== undefined ? { node: h.T(x.node) } : x.part !== undefined ? { seed: h.S(x.seed), part: h.P(x.part) } : { seed: h.S(x.seed) });
+  const val = v => Array.isArray(v) ? v.map(val) : v && typeof v === 'object' ? (v.$ref !== undefined ? { $ref: ref(v.$ref) } : Object.fromEntries(Object.entries(v).map(([k, x]) => [k, val(x)]))) : h.V(v);
+  const fault = f => {
+    const g = { ...f };
+    if (f.source !== undefined) g.source = h.S(f.source);
+    if (f.target !== undefined) g.target = h.T(f.target);
+    if (f.targets) g.targets = f.targets.map(h.T);
+    if (f.master !== undefined) g.master = h.T(f.master);
+    if (f.node !== undefined) g.node = f.side === 'source' ? h.S(f.node) : h.T(f.node);
+    if (f.attr !== undefined) g.attr = h.A(f.attr);
+    if (f.part !== undefined) g.part = h.P(f.part);
+    if (f.refs) g.refs = f.refs.map(h.S);
+    if (f.slot) g.slot = { target: ref(f.slot.target), attr: h.B(f.slot.attr) };
+    return g;
+  };
+  return {
+    plan: {
+      pairs: out.plan.pairs.map(([s, t, via]) => [h.S(s), h.T(t), via]),
+      creates: out.plan.creates.map(c => ({ ...c, seed: h.S(c.seed), parent: ref(c.parent), after: ref(c.after), from: c.from === null ? null : h.T(c.from), parts: c.parts.map(h.P) })),
+      puts: out.plan.puts.map(p => ({ target: ref(p.target), attr: h.B(p.attr), v: val(p.v), by: p.by.map(([s, a]) => [h.S(s), h.A(a)]) })),
+      clears: out.plan.clears.map(c => ({ target: ref(c.target), attr: h.B(c.attr), by: c.by.map(([s, a]) => [h.S(s), h.A(a)]) })),
+    },
+    faults: out.faults.map(fault),
+    needs: out.needs.map(h.T),
+  };
+};
+
+// Outputs compared as canonical sets: the kernel may order by labels for presentation only.
+const asSets = out => canon({
+  plan: Object.fromEntries(Object.entries(out.plan).map(([k, xs]) => [k, xs.map(x => canon(x.by ? { ...x, by: x.by.map(canon).sort() } : x.parts ? { ...x, parts: [...x.parts].sort() } : x)).sort()])),
+  faults: out.faults.map(f => canon(f.targets ? { ...f, targets: [...f.targets].sort() } : f.refs ? { ...f, refs: [...f.refs].sort() } : f)).sort(),
+  needs: [...out.needs].sort(),
+});
+
+// ---- laws ----------------------------------------------------------------------------------
+
+test('LAW Ax3 totality: κ returns a plan and faults for any input, never throws', () => {
+  const junk = r => pick(r, [null, undefined, 0, 'x', [], {}, { nodes: 5 }, [[1, 2]], { nodes: [null, { id: 3 }] }]);
+  forAll('totality', 1, r => {
+    const w = world(r);
+    const S = w.S.nodes, T = w.T.nodes;
+    for (let n = 0, m = 1 + int(r, 6); n < m; n++) switch (int(r, 10)) {
+      case 0: S.push(clone(pick(r, S))); break; // duplicate id
+      case 1: { const a = pick(r, S), b = pick(r, S); a.parent = b.id; b.parent = a.id; break; } // parent cycle
+      case 2: { const a = pick(r, S), b = pick(r, S); a.from = b.id; b.from = a.id; break; } // derivation cycle
+      case 3: pick(r, S).from = 'nowhere'; break;
+      case 4: pick(r, T).parent = 'nowhere'; break;
+      case 5: { const a = pick(r, T), b = pick(r, T); a.from = b.id; b.from = a.id; break; }
+      case 6: w.rules[int(r, 3)].push(pick(r, [[1, 2, 3, 4], ['k', 'a'], ['', '', '=x', ''], ['k', '', '.', 'b'], null, 'row'])); break;
+      case 7: pick(r, S).facts = pick(r, [null, 5, { a1: 3 }, { a1: { set: undefined } }]); break;
+      case 8: w.own.records.push(pick(r, [null, ['x'], [1, 2], ['nobody', 'tm0']])); break;
+      default: w.T.complete = chance(r, 0.5);
+    }
+    const args = chance(r, 0.1) ? [junk(r), junk(r), junk(r), junk(r)] : [w.S, w.T, w.rules, w.own];
+    const out = reconcile(...args);
+    for (const k of ['pairs', 'creates', 'puts', 'clears']) assert.ok(Array.isArray(out.plan[k]));
+    assert.ok(Array.isArray(out.faults) && Array.isArray(out.needs));
+  });
+});
+
+test('LAW Ax2 naturality: relabelling every opaque label commutes with κ', () => {
+  let nonEmpty = 0;
+  forAll('naturality', 2, r => {
+    const w = world(r);
+    const h = permutationOf(r, labelsOf(w));
+    const out = run(w);
+    if (out.plan.puts.length && out.plan.creates.length) nonEmpty++;
+    assert.equal(asSets(run(relabelWorld(w, h))), asSets(relabelOut(out, h)));
+  });
+  assert.ok(nonEmpty > TRIALS / 4, `only ${nonEmpty} trials produced puts and creates`);
+});
+
+test('LAW Ax7 order: permuting rows within a table, nodes, facts, records and claims leaves κ unchanged', () => {
+  forAll('order', 3, r => {
+    const w = world(r);
+    const v = clone(w);
+    v.S.nodes = shuffle(r, v.S.nodes).map(n => ({ ...n, facts: Object.fromEntries(shuffle(r, Object.entries(n.facts))) }));
+    v.T.nodes = shuffle(r, v.T.nodes).map(n => ({ ...n, parts: Object.fromEntries(shuffle(r, Object.entries(n.parts))) }));
+    v.rules = v.rules.map(t => shuffle(r, t));
+    v.own = { records: shuffle(r, v.own.records), claims: shuffle(r, v.own.claims) };
+    assert.equal(canon(run(v)), canon(run(w)));
+  });
+});
+
+test('LAW Ax7 precedence: an earlier table outranks a later one, and equal rank with different values is a conflict', () => {
+  const S = { nodes: [{ id: 'r', parent: null, order: 0, names: [{ key: 'kr', reach: 'spec' }], facts: {} },
+    { id: 's', parent: 'r', order: 0, names: [{ key: 'k', reach: 'spec' }], facts: { a: { set: 1 }, b: { set: 2 } } }] };
+  const T = { nodes: [{ id: 'tr', parent: null, order: 0, parts: {} }, { id: 't', parent: 'tr', order: 0, parts: {} }], complete: true };
+  const pair = [['kr', '', '=tr', ''], ['k', '', '=t', '']];
+  const own = { records: [], claims: [] };
+  const ranked = reconcile(S, T, [[...pair, ['k', 'a', '.', 'x']], [['k', 'b', '.', 'x']]], own);
+  assert.deepEqual(ranked.plan.puts.map(p => p.v), [1]);
+  const tied = reconcile(S, T, [[...pair, ['k', 'a', '.', 'x'], ['k', 'b', '.', 'x']]], own);
+  assert.deepEqual(tied.plan.puts, []);
+  assert.deepEqual(tied.faults, [{ kind: 'conflict', slot: { target: { node: 't' }, attr: 'x' } }]);
+});
+
+test('LAW Ax6 no clobbering: rules matched through generic names never touch a target the system does not own', () => {
+  let blocked = 0, landed = 0;
+  const specOnly = w => ({ ...w, rules: w.rules.map(t => t.filter(([k, a]) => a === '' || k.startsWith('k:'))) });
+  const onNodes = out => canon({
+    puts: out.plan.puts.filter(p => p.target.node !== undefined),
+    clears: out.plan.clears.filter(c => c.target.node !== undefined),
+    conflicts: out.faults.filter(f => f.slot?.target.node !== undefined),
+  });
+  forAll('no clobbering', 4, r => {
+    const w = world(r);
+    w.own.records = [];
+    const full = run(w), spec = run(specOnly(w));
+    assert.equal(onNodes(full), onNodes(spec), 'with no records, generic rows changed a write on an existing target');
+    if (canon(full.plan) !== canon(spec.plan)) blocked++;
+    // After one apply, created targets are owned: generic rows must now land on them.
+    const once = step(w, backendOf(w)).B;
+    const again = reconcile(w.S, targetIR(once), w.rules, { records: once.records, claims: w.own.claims });
+    const againSpec = reconcile(w.S, targetIR(once), specOnly(w).rules, { records: once.records, claims: w.own.claims });
+    if (onNodes(again) !== onNodes(againSpec)) landed++;
+  });
+  assert.ok(blocked > 10 && landed > 10, `vacuous: generic rows mattered in ${blocked} trials, landed on owned targets in ${landed}`);
+});
+
+test('LAW Ax6 claims: a claimed slot is never written or cleared', () => {
+  let bit = 0;
+  forAll('claims', 5, r => {
+    const w = world(r);
+    const tIds = w.T.nodes.flatMap(t => [t.id, ...Object.values(t.parts)]);
+    const unclaimed = run({ ...w, own: { ...w.own, claims: [] } });
+    const writes = out => [...out.plan.puts, ...out.plan.clears].filter(x => x.target.node !== undefined);
+    w.own.claims = writes(unclaimed).filter(() => chance(r, 0.5)).map(x => [x.target.node, x.attr]);
+    if (!w.own.claims.length) w.own.claims = [[pick(r, tIds), pick(r, TATTRS)]];
+    const claimed = new Set(w.own.claims.map(canon));
+    const out = run(w);
+    for (const x of writes(out)) assert.ok(!claimed.has(canon([x.target.node, x.attr])), `wrote claimed slot ${x.target.node}.${x.attr}`);
+    if (writes(unclaimed).some(x => claimed.has(canon([x.target.node, x.attr])))) bit++;
+  });
+  assert.ok(bit > TRIALS / 4, `vacuous: claims blocked a write in only ${bit} trials`);
+});
+
+test('LAW Ax8 fixpoint: after one apply through the identity backend, κ plans no change', () => {
+  let created = 0, implied = 0;
+  forAll('fixpoint', 6, r => {
+    const w = world(r);
+    const first = step(w, backendOf(w));
+    if (first.out.plan.creates.length) created++;
+    if (first.out.plan.creates.some(c => c.implied)) implied++;
+    const second = step(w, first.B);
+    assert.deepEqual(second.out.plan.creates, [], 'second run still creates');
+    assert.equal(changes(first.B, second.out.plan), 0, 'second run still changes values');
+    assert.deepEqual(asserted(first.B, new Map(), second.out.plan), asserted(first.B, first.B.ids, first.out.plan), 'second run forgot or changed writes the first run made');
+    const third = step(w, second.B);
+    assert.equal(canon(third.out), canon(second.out), 'κ is not idempotent after convergence');
+  });
+  assert.ok(created > TRIALS / 2 && implied > 10, `vacuous: ${created} trials created, ${implied} implied`);
+});
+
+test('LAW Ax4+Ax6 rebind: an explicit row beats a record, and generic rules stop landing on the old target', () => {
+  let rebound = 0, wasWritten = 0;
+  forAll('rebind', 7, r => {
+    const w = world(r);
+    const B = step(w, backendOf(w)).B;
+    const minted = B.records.filter(([, t]) => t.startsWith('+'));
+    if (!minted.length) return;
+    const [s, old] = pick(r, minted);
+    const inOld = id => id === old || id.startsWith(`${old}~`) || id.startsWith(`${old}#`);
+    const writesInOld = out => canon([...out.plan.puts, ...out.plan.clears].filter(x => inOld(x.target.node ?? '')));
+    const specOnly = rules => rules.map(t => t.filter(([k, a]) => a === '' || k.startsWith('k:')));
+    const own = { records: B.records, claims: w.own.claims };
+    if (writesInOld(reconcile(w.S, targetIR(B), w.rules, own)) !== writesInOld(reconcile(w.S, targetIR(B), specOnly(w.rules), own))) wasWritten++;
+    const fresh = pick(r, w.T.nodes).id;
+    const rules = [[[`k:${s}`, '', `=${fresh}`, ''], ...w.rules[0]], ...w.rules.slice(1)];
+    const out = reconcile(w.S, targetIR(B), rules, own);
+    assert.ok(out.plan.pairs.some(([x, t, via]) => x === s && t === fresh && via === 'rule'), `${s} did not rebind to ${fresh}`);
+    assert.ok(out.faults.some(f => f.kind === 'stale' && f.source === s && f.target === old), 'the superseded record is not reported stale');
+    assert.equal(writesInOld(out), writesInOld(reconcile(w.S, targetIR(B), specOnly(rules), own)), 'a generic rule still lands on the old target after rebind');
+    rebound++;
+  });
+  assert.ok(rebound > TRIALS / 2 && wasWritten > 10, `vacuous: ${rebound} rebinds, ${wasWritten} where generic rules landed on the old target before`);
+});
+
+test('LAW Ax7 retraction: turning a set fact into unset clears every slot it won', () => {
+  let flipped = 0;
+  forAll('retraction', 8, r => {
+    const w = world(r);
+    const out = run(w);
+    const won = out.plan.puts.filter(p => p.by.some(([s]) => w.S.nodes.find(n => n.id === s)));
+    if (!won.length) return;
+    const [s, a] = pick(r, pick(r, won).by);
+    const v = clone(w);
+    v.S.nodes.find(n => n.id === s).facts[a] = { unset: true };
+    const after = run(v);
+    const mine = x => x.by.some(([s2, a2]) => s2 === s && a2 === a);
+    for (const p of out.plan.puts.filter(mine)) {
+      const slot = canon([p.target, p.attr]);
+      const cleared = after.plan.clears.some(c => canon([c.target, c.attr]) === slot && mine(c));
+      const conflict = after.faults.some(f => f.slot && canon([f.slot.target, f.slot.attr]) === slot);
+      assert.ok(cleared || conflict, `slot ${slot} kept its old value after ${s}.${a} became unset`);
+      assert.ok(!after.plan.puts.some(q => canon([q.target, q.attr]) === slot && mine(q)), `${s}.${a} still puts ${slot}`);
+    }
+    flipped++;
+  });
+  assert.ok(flipped > TRIALS / 2, `vacuous: only ${flipped} trials flipped a winning fact`);
+});
+
+test('LAW Ax5 coverage: every node is paired, created, excluded, or blocked by a reported fault', () => {
+  const BLOCKING = new Set(['conflict', 'ambiguous', 'unplaced']);
+  forAll('coverage', 9, r => {
+    const w = world(r);
+    const out = run(w);
+    const byId = new Map(w.S.nodes.map(n => [n.id, n]));
+    const none = new Set(w.rules.flat().filter(row => row[2] === 'none').map(row => row[0]));
+    const paired = new Set(out.plan.pairs.map(([s]) => s));
+    const created = new Set(out.plan.creates.map(c => c.seed));
+    const blocked = new Set(out.faults.filter(f => BLOCKING.has(f.kind) && f.source !== undefined).map(f => f.source));
+    const chain = id => { const xs = []; for (let x = id; x != null; x = byId.get(x).parent) xs.push(x); return xs; };
+    for (const n of w.S.nodes) {
+      if (paired.has(n.id) || created.has(n.id)) continue;
+      const up = chain(n.id);
+      if (up.some(x => byId.get(x).names.some(k => k.reach === 'spec' && none.has(k.key)))) continue;
+      assert.ok(up.some(x => blocked.has(x)), `${n.id} was silently dropped`);
+    }
+  });
+});
+
+test('LAW Ax9 serialisation: κ reads and writes plain data, so a JSON round trip changes nothing', () => {
+  forAll('serialisation', 10, r => {
+    const w = world(r);
+    const out = run(w);
+    assert.equal(canon(run(clone(w))), canon(out));
+    assert.equal(canon(clone(out)), canon(out));
+  });
+});

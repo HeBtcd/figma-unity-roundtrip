@@ -1,0 +1,90 @@
+# AGENTS.md
+
+Read this before changing anything in this repo. It is the contract every change is checked against. `spec/SPEC.md` describes today's wire protocol; where the two disagree, this file states the target and SPEC states what currently runs.
+
+## The problem, without the domain
+
+The repo reconciles a source description (A: Figma) onto an existing target (B: Unity Prefabs) that people also edit by hand. The mapping between the two is data that artists and agents edit. Nothing the system did not create, or was not told to touch, is overwritten.
+
+Every part of the repo is one of five maps:
+
+| Map | Job | Knows the domain? | Lives in |
+|---|---|---|---|
+| λ frontend lowering | A → SourceIR: flatten overrides and inheritance into `set`/`unset` facts and `from` (derivation) edges; give every node a stable id and ordered names | A only | `figma-adapter/`, and today also `core/figma.mjs`, `model.mjs`, `session.mjs`, `identity.mjs`, `compiler/doc.mjs` |
+| ρ target adapter | B → TargetIR: nodes, parents, order, `from` edges, parts | B only | today `core/unityfile.mjs`, `view.mjs`, `compiler/yaml.mjs`, `compiler/cells.mjs`, and the editor's `Apply.cs` |
+| κ kernel | (SourceIR, TargetIR, Rules, Ownership) → Plan + Faults | **nothing** | `core/reconcile.mjs` (target); `core/kernel.mjs` (legacy, being migrated) |
+| μ backend lowering | Plan → target edits: coordinate frames, value codecs, validation, diff | B only | `unity/Editor/` (`Land.cs`, companions); today also `frameOf`/`composed` in `kernel.mjs` |
+| apply | perform the edits | B only | `unity/Editor/` |
+
+## The reconciliation algebra
+
+`core/reconcile.mjs` states the signature in its header. The axioms:
+
+- **Ax1 Stratification.** `apply ∘ μ ∘ κ ∘ (λ × ρ)`. Data flows one way; domain types appear only in λ, ρ, μ and apply.
+- **Ax2 Zero domain.** κ treats every key, attribute, part name and value as an opaque label. It may compare them for equality, read rule-table order and name order, and look inside `{ $ref }`. Nothing else. *Law: relabelling commutes with κ.*
+- **Ax3 Totality.** Parsers and κ are total. Bad input becomes a fault, never an exception. Recursion follows the parent and derivation relations, never a depth limit. A partial target yields `needs`. *Law: totality on corrupted worlds.*
+- **Ax4 Pairing.** Explicit rule > record > derivation. Derivation pairs a node to the unique unbound target under its parent's counterpart that derives in one step from its master's counterpart, and only when it is the only such source among its siblings. Ties are faults (`conflict`, `ambiguous`), never guesses. Nothing pairs by name or shape.
+- **Ax5 Coverage.** Every node that is not excluded is paired, created, or blocked by a reported fault. Creates are seeded by source id. A `none` row excludes only at the node's own (specific) name. *Law: coverage.*
+- **Ax6 Ownership.** The system owns targets whose record still matches the current pairing, plus their copied members. Rules matched through a generic name (type, shared component key) write only owned targets. Claims are never written. *Laws: no clobbering, claims, rebind.*
+- **Ax7 Resolution.** Per slot: best rank wins (name position, then table index). Different values at equal rank are a `conflict`. `unset` clears. *Laws: order, precedence, retraction.*
+- **Ax8 Convergence.** μ compares values through a canonicaliser in source terms, never as raw target bytes. One apply reaches the fixpoint: the next run creates nothing, changes nothing, and still asserts every write. *Law: fixpoint through the identity backend.*
+- **Ax9 Parity.** Humans, the GUI and agents use the same commands over the same plain-data files. *Law: serialisation.*
+- **Ax10 External root of trust.** No command, agent or code change can weaken the checks. Guard changes go through the owner (see "Hard constraints").
+
+The laws are in `core/reconcile.laws.test.mjs`. Each runs on seeded random brownfield worlds and asserts it is not vacuous.
+
+## Where a new mapping goes
+
+Try these in order and stop at the first that works:
+
+1. **A rule row** in `unity/Templates/default.json` or a project table.
+2. **The backend (μ):** a Unity companion (`IRoundtripCompanion` in `unity/Editor/`) or codec, when a Unity component needs its own value encoding, coordinate handling or validation.
+3. **The frontend (λ):** `figma-adapter/`, when Figma does not export a fact you need. It emits the fact as data on the node.
+4. **The kernel (κ):** only for a mechanism that is meaningful with every label replaced by a random string. Add it to `core/reconcile.mjs` as vocabulary, keep every law green, and add a law for it.
+
+If you are about to write a Figma node type, a Unity class id, a script GUID, a property path, a coordinate formula or a value conversion into `core/reconcile.mjs`, stop: it belongs in steps 1–3. The naturality law will fail anyway.
+
+## Never in `core/`
+
+- Project component or script GUIDs, or Unity property paths beyond the engine serialization members listed in `core/guardrails.test.mjs` (legacy files only; `reconcile.mjs` has none).
+- Branches on Figma node types beyond the grandfathered entries in the guardrail allowlist.
+- Pairing heuristics that guess a counterpart from names, sibling order or shape.
+- Writing Unity assets, rasterizing, rendering, network access, or parsing Figma binaries.
+- State that outlives one command. The editor runs one process per command.
+- Imports from outside `core/` other than `node:` built-ins. The adapter is loaded only by path in `cli.mjs`.
+
+## Verifying a change
+
+- `npm test` on Node 22: legacy tests, guardrails and the kernel laws.
+- `npm run check:editor` (needs .NET 8+): compiles the engine-free editor sources at C# 9 and replays a real `sync` needs → objects transcript through them.
+- `npm run check:adapter` (needs `npm install --no-save esbuild@0.28.2` in `figma-adapter/`): the committed adapter bundle must equal a fresh build of its sources.
+- To see what a mapping does, send one JSON request to the CLI and read the answer: `node core/cli.mjs < request.json`. `sync` returns `leaves` (planned writes), `facts` and `needs`. `add` plans a generation. **Do not use `preview` to verify anything**: no editor code calls it and its output has drifted from `sync`.
+
+## Hard constraints
+
+These paths are guards: `AGENTS.md`, `CLAUDE.md`, `package.json`, `.github/`, `scripts/`, `core/guardrails.test.mjs`, `core/reconcile.laws.test.mjs` and `unity/Check~/` (the list is `GUARDS` in `scripts/check-guard-commits.mjs`).
+
+- A commit changes guards or code, never both. CI (`guard-commits`) fails a pull request that has a mixed commit.
+- The owner reviews every guard-only commit. Do not merge one yourself.
+- Never weaken a law, an allowlist or a check to make code pass. Fix the code.
+- Tests marked `todo` encode known bugs. Fix the code, then drop `todo` in a guard-only commit. Never delete them.
+- Accepted residual risk: a guard weakened in one pull request and exploited in a later one is caught only by the owner's review of the guard-only commit.
+
+## Every `core/` change
+
+- Run `npm test`. Add a test; name it `SPEC <id>: …` if it enforces a SPEC invariant.
+- Update `spec/SPEC.md` in the same change when behaviour, row semantics, identity or the request/answer shape changes.
+
+## Owner decisions (settled)
+
+- Records are ownership facts only. They live in their own files, not in rule tables, and never outrank an explicit rule.
+- `structuralIn` (name and sibling-order pairing) leaves `core/`. Onboarding heuristics belong in a separate tool that proposes rows for a person to accept.
+- Vector → sprite rasterization is a separate asset pipeline. `core/` sees only opaque asset references.
+- Rule targets use an opaque `family:address` grammar. Only the Unity family has a backend; any other family is a fault until one exists.
+- Convergence is judged by a canonicaliser in μ, never by raw byte equality.
+
+## Open owner decisions (do not change behaviour until decided)
+
+- **Hierarchy mismatch inside an instance.** If a master member has no target counterpart, its derived members are created as plain nodes under the paired instance (fault `underived`). The alternative is an "elide" rule that skips the node and attaches its children to the nearest paired ancestor.
+- **Sibling instances of one master** with no rule or record are `ambiguous` and are neither paired nor created. Pairing them needs rows or records; there is deliberately no ordinal fallback.
+- **Reordering existing nodes.** Creates carry `after`; moving nodes that are already paired is not planned yet.

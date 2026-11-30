@@ -1,0 +1,163 @@
+// Guardrails for AGENTS.md: keep core/ mechanism-only and pin the contract agents rely on.
+// Static checks fail when core/ grows new special-case vocabulary. This file is a guard: widen an
+// allowlist only in a guard-only commit (AGENTS.md "Hard constraints").
+// Tests marked `todo` encode known bugs: fix the code, then drop `todo` in a guard-only commit.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { corr, landings } from './kernel.mjs';
+import { DECLARATIONS, domainOf } from './figma.mjs';
+import { parseGid, parseType } from './unityfile.mjs';
+
+const CORE = path.dirname(fileURLToPath(import.meta.url));
+const SOURCES = [
+  ...fs.readdirSync(CORE),
+  ...fs.readdirSync(path.join(CORE, 'compiler')).map(f => `compiler/${f}`),
+].filter(f => f.endsWith('.mjs') && !f.endsWith('.test.mjs')).sort();
+const source = f => fs.readFileSync(path.join(CORE, f), 'utf8');
+const found = (text, re) => [...new Set([...text.matchAll(re)].map(m => m[1]))].sort();
+const extra = (have, allowed) => have.filter(x => !allowed.includes(x));
+
+// --- static: vocabulary ratchets -------------------------------------------------
+
+const STRUCTURAL_TYPES = ['CANVAS', 'COMPONENT', 'COMPONENT_SET', 'INSTANCE', 'SYMBOL'];
+const ERRNO = ['EACCES', 'ENOENT', 'EPERM', 'EROFS'];
+const CAPS_BY_FILE = {
+  'figma.mjs': ['TEXT'], // grandfathered: text cells are read only on TEXT nodes
+  'value.mjs': ['BOTTOM', 'CENTER', 'HEIGHT', 'IMAGE', 'JUSTIFIED', 'LEFT', 'NONE', 'RIGHT', 'TOP', 'TRUNCATE', 'WIDTH_AND_HEIGHT'], // Figma enum vocabulary
+  'compiler/yaml.mjs': ['FALSE', 'NULL', 'TRUE'],
+};
+
+test('GUARD vocabulary: no new uppercase literals (Figma node types, enums) in core/', () => {
+  for (const f of SOURCES) {
+    const caps = found(source(f), /['"]([A-Z][A-Z_]{2,})['"]/g);
+    assert.deepEqual(extra(caps, [...STRUCTURAL_TYPES, ...ERRNO, ...(CAPS_BY_FILE[f] ?? [])]), [],
+      `${f}: new uppercase literal. Branching on a Figma type belongs in a rule row (AGENTS.md "Where a new mapping goes").`);
+  }
+});
+
+// Unity serialization members core/ must read to walk files, prefab instances, and hierarchy.
+const ENGINE_MEMBERS = [
+  'm_Children', 'm_Component', 'm_CorrespondingSourceObject', 'm_Father', 'm_GameObject', 'm_Modification',
+  'm_Modifications', 'm_Name', 'm_PrefabInstance', 'm_Script', 'm_SourcePrefab', 'm_TransformParent',
+];
+
+test('GUARD vocabulary: no Unity property paths beyond engine serialization members', () => {
+  for (const f of SOURCES)
+    assert.deepEqual(extra(found(source(f), /\b(m_[A-Za-z0-9_]+)/g), ENGINE_MEMBERS), [],
+      `${f}: Unity property paths are policy and belong in rule tables.`);
+});
+
+test('GUARD vocabulary: no GUIDs except the all-zero sentinel', () => {
+  for (const f of SOURCES)
+    assert.deepEqual(extra(found(source(f), /\b([0-9a-fA-F]{32})\b/g), ['0'.repeat(32)]), [],
+      `${f}: component and script GUIDs belong in rule tables.`);
+});
+
+test('GUARD vocabulary: only engine-mechanic type: targets (type:1 anchor, type:224 baseline)', () => {
+  for (const f of SOURCES)
+    assert.deepEqual(extra(found(source(f), /['"`](type:\d+[^'"`]*)['"`]/g), ['type:1', 'type:224']), [],
+      `${f}: type targets belong in rule tables.`);
+});
+
+test('GUARD boundary: core/ imports only node: built-ins and its own files', () => {
+  for (const f of SOURCES) {
+    const text = source(f);
+    for (const spec of found(text, /\bfrom\s+['"]([^'"]+)['"]/g)) {
+      if (spec.startsWith('node:')) continue;
+      const abs = path.resolve(path.dirname(path.join(CORE, f)), spec);
+      assert.ok(spec.startsWith('.') && abs.startsWith(CORE + path.sep), `${f} imports ${spec} from outside core/`);
+    }
+    if (f !== 'cli.mjs') assert.ok(!/\bimport\s*\(/.test(text), `${f}: dynamic import is reserved for the adapter in cli.mjs`);
+  }
+});
+
+// --- dynamic: contract properties ------------------------------------------------
+
+const HEX = '0123456789abcdef0123456789abcdef';
+const PREFAB_GUID = 'f'.repeat(32);
+const row = (r, table = 0) => Object.assign([...r], { table });
+const ctxFor = (rows, { generated = [], held = {} } = {}) => {
+  const byKey = new Map();
+  for (const r of rows) { if (!byKey.has(r[0])) byKey.set(r[0], []); byKey.get(r[0]).push(r); }
+  return {
+    rows, byKey, made: new Map(), objectsOf: new Map(), held, unseen: new Set(),
+    generated: new Set(generated), memo: new Map(), ws: { authoritative: new Map() },
+    view: () => ({ pathOf: g => (g === PREFAB_GUID ? 'Assets/Fake.prefab' : '') }),
+    unityFile: () => null, sourceOf: () => undefined,
+  };
+};
+const rng = seed => () => { seed |= 0; seed = (seed + 0x6d2b79f5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+const pick = (r, xs) => xs[Math.floor(r() * xs.length)];
+const textNode = id => ({
+  id, type: 'TEXT', name: `n${id}`, visible: true, opacity: 1,
+  transform: { m00: 1, m01: 0, m02: 3, m10: 0, m11: 1, m12: 4 }, size: { x: 10, y: 20 },
+  fillPaints: [{ type: 'SOLID', color: { r: 1, g: 0, b: 0, a: 1 } }], fontSize: 12,
+  textAlignHorizontal: 'LEFT', textAlignVertical: 'TOP', textAutoResize: 'NONE', textData: { characters: 'hi' }, children: [],
+});
+const comps = { comps: [{ cls: 224, object: '101' }, { cls: 114, object: '102', script: HEX }] };
+const TYPE_TARGETS = ['type:1', 'type:224', `type:114:${HEX}`];
+const typeLeaves = (ctx, e) => landings(ctx, e).filter(l => l.value !== undefined && l.declared[0] === 'TEXT');
+
+test('GUARD SPEC I-K1 property: type rows never write objects outside generation ownership, and only content into generated Prefab internals', () => {
+  const r = rng(20261201);
+  for (let trial = 0; trial < 200; trial++) {
+    const fields = Object.keys(DECLARATIONS);
+    const typeRows = [row(['TEXT', 'name', 'type:1', 'm_Name']),
+      ...Array.from({ length: 6 }, () => row(['TEXT', pick(r, fields), pick(r, TYPE_TARGETS), 'm_X']))];
+
+    // Plain object bound by an artist (brownfield) vs the same object generated by the tool.
+    const obj = `GlobalObjectId_V1-2-${HEX}-100-0`;
+    const plain = { node: textNode('1:2'), parent: null, children: [], names: [{ key: 'doc;1:2', at: 'only' }, { key: 'TEXT', at: 'type' }] };
+    const bound = [row(['doc;1:2', '', obj, '']), ...typeRows];
+    assert.deepEqual(typeLeaves(ctxFor(bound, { held: { [obj]: comps } }), plain), [], 'brownfield object received a type-row write');
+    assert.ok(typeLeaves(ctxFor(bound, { generated: [obj], held: { [obj]: comps } }), plain).length > 0, 'generated object got no type-row writes (property is vacuous)');
+
+    // Member of a generated Prefab instance: only content-domain type rows may land.
+    const inst = `GlobalObjectId_V1-2-${HEX}-200-0`, member = `GlobalObjectId_V1-2-${HEX}-201-0`;
+    const root = { node: { id: '2:1', type: 'INSTANCE', name: 'Inst', children: [] }, parent: null, children: [],
+      names: [{ key: 'doc;2:1', at: 'own' }, { key: 'TOK', at: 'component', token: 'TOK' }, { key: 'INSTANCE', at: 'type' }] };
+    const kid = { node: textNode('2:2'), parent: root, children: [],
+      names: [{ key: 'doc;2:2', at: 'own' }, { key: 'TOK/9:9', at: 'component', token: 'TOK' }, { key: 'TEXT', at: 'type' }] };
+    root.children.push(kid);
+    const ctx = ctxFor([
+      row(['doc;2:1', '', inst, '']), row(['TOK', '', `GlobalObjectId_V1-1-${PREFAB_GUID}-1-0`, '']),
+      row(['doc;2:2', '', member, '']), ...typeRows,
+    ], { generated: [inst], held: { [member]: comps } });
+    for (const l of typeLeaves(ctx, kid))
+      assert.equal(domainOf(l.declared[1]), 'content', `non-content field ${l.declared[1]} leaked into a Prefab internal`);
+  }
+});
+
+test('GUARD G10: every emitted write target parses as a gid or type: address', { todo: 'finding #2: rowsOf does not parse targets' }, () => {
+  const r = rng(7);
+  const targets = [`GlobalObjectId_V1-2-${HEX}-5-0`, 'type:224', 'none', 'GlobalObjectID_V1-typo', 'type224', ''];
+  for (let trial = 0; trial < 100; trial++) {
+    const rows = Array.from({ length: 4 }, () => row(['doc;1:2', pick(r, ['name', 'size.x', 'visible']), pick(r, targets) || 'x', 'm_X']));
+    const e = { node: textNode('1:2'), parent: null, children: [], names: [{ key: 'doc;1:2', at: 'only' }, { key: 'TEXT', at: 'type' }] };
+    for (const l of landings(ctxFor(rows), e).filter(l => l.value !== undefined))
+      assert.ok(parseGid(l.pair[2]) || parseType(l.pair[2]), `unparsed target emitted: ${l.pair[2]}`);
+  }
+});
+
+test('GUARD G9: a counterpart does not depend on which queries ran first', { todo: 'finding #1: corr caches depth-limited misses' }, () => {
+  const anchor = `GlobalObjectId_V1-2-${HEX}-10-555`, memberGid = `GlobalObjectId_V1-1-${PREFAB_GUID}-777-0`;
+  const build = () => {
+    const ctx = ctxFor([row(['doc;1:1', '', anchor, '']), row(['TOK/3:4', '', memberGid, ''])], { held: { [anchor]: { source: PREFAB_GUID } } });
+    const b = { node: { id: '1:1', name: 'B' }, parent: null, children: [],
+      names: [{ key: 'doc;1:1', at: 'own' }, { key: 'TOK', at: 'component', token: 'TOK' }, { key: 'INSTANCE', at: 'type' }] };
+    const e = { node: { id: '1:2', name: 'E' }, parent: b, children: [],
+      names: [{ key: 'doc;1:2', at: 'own' }, { key: 'TOK/3:4', at: 'component', token: 'TOK' }, { key: 'TEXT', at: 'type' }] };
+    b.children.push(e);
+    return { ctx, e };
+  };
+  const fresh = build();
+  const want = corr(fresh.ctx, fresh.e)?.unity;
+  assert.ok(want, 'fixture should pair');
+  const deep = build();
+  corr(deep.ctx, deep.e, 8); // what a nested lookup at the recursion limit does
+  assert.equal(corr(deep.ctx, deep.e)?.unity, want);
+});

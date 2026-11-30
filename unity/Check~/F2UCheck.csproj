@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Engine-free editor check. Compiles the editor sources that need no UnityEngine at the C#
+       level Unity accepts, then replays a kernel transcript through them.
+       Unity ignores folders ending in '~', so this never enters a Unity project.
+       Run (from the repo root): npm run check:editor -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <RollForward>Major</RollForward>
+    <LangVersion>9.0</LangVersion>
+    <Nullable>disable</Nullable>
+    <AssemblyName>F2UCheck</AssemblyName>
+    <RootNamespace>F2U</RootNamespace>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../Editor/AssemblyInfo.cs" />
+    <Compile Include="../Editor/Json.cs" />
+    <Compile Include="../Editor/Model.cs" />
+    <Compile Include="../Editor/EditorFold.cs" />
+    <Compile Include="Program.cs" />
+  </ItemGroup>
+</Project>
