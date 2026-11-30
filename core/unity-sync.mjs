@@ -1,0 +1,255 @@
+// `sync` through κ (core/reconcile.mjs): apply ∘ μ ∘ κ ∘ (λ × ρ) for Figma → Unity.
+// Opt-in while it is compared with the legacy path: request `engine: 'reconcile'` or F2U_ENGINE=reconcile.
+//
+// λ  Figma entries → SourceIR. Node id = address key. Names keep the lattice order; a name is
+//    specific ('spec') when it is the node's own key or a component key the node defines, else
+//    generic ('gen'). Instance members derive (`from`) from their master's member; a master that
+//    is not in a loaded document becomes a virtual node named by its component key.
+//    Role-qualified keys carry SPEC I-K1 as data instead of a kernel branch:
+//      - a type name T on a prefab-instance root is 'instance:T', on anything inside one 'member:T';
+//      - a component key K matched generically (an instance's member) is 'of:K'.
+//    Rule rows are lowered to κ rows on those keys: type rows reach 'instance:T' for placement and
+//    content fields and 'member:T' for content fields only; a gid row on K becomes '=gid' on K and
+//    './src:gid' on 'of:K' (the instance's own copy of that object).
+// ρ  Unity → TargetIR. Prefab files reachable from rows, records and held objects are walked in
+//    full (with nested-instance members and their `from` edges); scene objects come from held
+//    facts, and scene prefab instances are expanded from their source prefab. Parts are components,
+//    keyed 'type:<cls>[:<script>]' and 'src:<corresponding source gid>'. The graph is partial:
+//    unknown objects become needs.
+// μ  κ puts → the legacy leaf wire format { pair, declared, at, value, box? }, values encoded by
+//    valueAt (codecs, coordinate frames) in kernel.mjs.
+import { reconcile } from './reconcile.mjs';
+import { cellsOf, domainOf } from './figma.mjs';
+import { isMasterType } from './model.mjs';
+import { parseGid, gidOf, GID_FILE, parseType, objectOf, childrenOf, parentOf } from './unityfile.mjs';
+import { fold } from './compiler/ids.mjs';
+import { prefabInstanceRoot, isObject, defines, whole, valueAt, memberOfDef, NONE } from './kernel.mjs';
+
+const SELF = '@self';
+const roleKey = (role, key) => (role ? `${role}:${key}` : key);
+
+// ---- λ -------------------------------------------------------------------------------------
+
+function sourceOf(ctx) {
+  const entries = ctx.ws.sessions.flatMap(s => s.index.all.filter(e => !e.internal));
+  const idOf = e => e.names[0].key;
+  const byId = new Map(entries.map(e => [idOf(e), e]));
+  const rootMemo = new Map();
+  const instRoot = e => { if (!rootMemo.has(e)) rootMemo.set(e, prefabInstanceRoot(ctx, e)); return rootMemo.get(e); };
+  const roleOf = e => { for (let p = e.parent; p; p = p.parent) if (instRoot(p)) return 'member'; return instRoot(e) ? 'instance' : null; };
+  const scopeRoot = e => { for (let x = e; x; x = x.parent) if (x.node.component !== undefined && (isMasterType(x.node) || x.node.type === 'INSTANCE')) return x; return null; };
+  const nameFor = (e, token) => e.names.find(n => n.at === 'component' && (n.token ?? n.key.split('/')[0]) === token) ?? null;
+  const innerName = e => { const x = scopeRoot(e); return x ? nameFor(e, x.node.component) : null; };
+
+  const virtual = new Map();
+  const masterOf = (e, n) => {
+    const token = n.token ?? n.key.split('/')[0];
+    const def = ctx.ws.authoritative.get(token);
+    const m = def && memberOfDef(def, n.key);
+    if (m && m !== e && !m.internal && byId.has(idOf(m))) return idOf(m);
+    const id = `master:${n.key}`;
+    if (!virtual.has(id)) {
+      const up = n.key.includes('/') && e.parent ? nameFor(e.parent, token) : null;
+      virtual.set(id, { id, parent: null, order: virtual.size, names: [{ key: n.key, reach: 'spec' }], facts: {} });
+      const parent = up ? masterOf(e.parent, up) : null;
+      virtual.get(id).parent = parent && virtual.has(parent) ? parent : null;
+    }
+    return id;
+  };
+
+  const nodes = [];
+  const rootsSeen = new Map();
+  for (const e of entries) {
+    const n = innerName(e);
+    const from = n && !defines(ctx, e, n) ? masterOf(e, n) : null;
+    const role = roleOf(e);
+    const names = e.names.map(x => {
+      const spec = x.at === 'own' || x.at === 'only' || (x.at === 'component' && defines(ctx, e, x));
+      const key = x.at === 'type' ? roleKey(role, x.key) : x.at === 'component' && !spec ? `of:${x.key}` : x.key;
+      return { key, reach: spec ? 'spec' : 'gen' };
+    });
+    const facts = Object.fromEntries(cellsOf(e.node).map(c => [c.path, { set: c.v }]));
+    facts[SELF] = { set: { $ref: idOf(e) } };
+    const order = e.parent ? e.parent.children.indexOf(e) : (rootsSeen.set(e, rootsSeen.size), rootsSeen.get(e));
+    nodes.push({ id: idOf(e), parent: e.parent ? idOf(e.parent) : null, order, from, names, facts });
+  }
+  const typeKeys = new Set(entries.flatMap(e => e.names.filter(x => x.at === 'type').map(x => x.key)));
+  return { nodes: [...nodes, ...virtual.values()], byId, idOf, typeKeys };
+}
+
+// Unity rows → κ rows. Each κ row remembers the Unity row it came from (μ reports it as `declared`).
+function rulesOf(ctx, typeKeys) {
+  const tables = [];
+  const lowered = [];
+  const records = [];
+  const emit = (r, k) => { (tables[r.table] ??= []).push(k); lowered.push({ k, row: r, table: r.table }); };
+  for (const r of ctx.rows) {
+    if (r.table === ctx.recordTable) { records.push(r); continue; }
+    const [key, field, target, prop] = r;
+    if (whole(r)) {
+      if (target === NONE) emit(r, [key, '', 'none', '']);
+      else if (isObject(ctx, target)) emit(r, [key, '', `=${target}`, '']);
+      else if (parseType(target) && parseType(target).cls !== 1) emit(r, [key, '', `./${target}`, '']);
+      continue;
+    }
+    const attr = field === '' ? SELF : field;
+    const type = parseType(target);
+    const at = type ? (type.cls === 1 ? '.' : `./${target}`) : `=${target}`;
+    emit(r, [key, attr, at, prop]);
+    if (!type) emit(r, [`of:${key}`, attr, `./src:${target}`, prop]);
+    else emit(r, [`of:${key}`, attr, at, prop]);
+    if (typeKeys.has(key)) {
+      const d = domainOf(field);
+      if (d === 'placement' || d === 'content') emit(r, [`instance:${key}`, attr, at, prop]);
+      if (d === 'content') emit(r, [`member:${key}`, attr, at, prop]);
+    }
+  }
+  for (let i = 0; i < tables.length; i++) tables[i] ??= [];
+  return { tables, lowered, records };
+}
+
+// ---- ρ -------------------------------------------------------------------------------------
+
+function targetOf(ctx, seeds) {
+  const nodes = new Map();
+  const files = new Set();
+  const typeKey = (cls, script) => (cls === 114 ? `type:${cls}:${script}` : `type:${cls}`);
+  const add = n => { if (!nodes.has(n.id)) nodes.set(n.id, n); return nodes.get(n.id); };
+
+  const loadFile = guid => {
+    if (files.has(guid)) return;
+    files.add(guid);
+    const f = ctx.unityFile(guid)?.model;
+    if (!f) return;
+    const sources = new Set();
+    const emit = g => (g.prefab && g.prefab !== '0'
+      ? gidOf(GID_FILE, guid, `${fold([g.prefab, g.object])}`, '0')
+      : gidOf(GID_FILE, guid, `${g.object}`, '0'));
+    const visit = (g, parent, order) => {
+      const o = objectOf(f, g, ctx.sourceOf);
+      if (!o) return;
+      const inInstance = g.prefab && g.prefab !== '0';
+      const srcOf = obj => (inInstance && o.guid ? gidOf(GID_FILE, o.guid, `${obj}`, '0') : null);
+      if (inInstance && o.guid) sources.add(o.guid);
+      const id = emit(g);
+      const parts = {};
+      for (const c of o.members?.m_Component ?? []) {
+        const cid = `${c.component?.$ref ?? ''}`;
+        const co = cid && objectOf(f, { ...g, object: cid }, ctx.sourceOf);
+        if (!co) continue;
+        const cg = emit({ ...g, object: cid });
+        parts[typeKey(co.classId, co.members?.m_Script?.guid ?? null)] ??= cg;
+        parts[`src:${srcOf(cid) ?? cg}`] = cg;
+      }
+      parts[`src:${srcOf(g.object) ?? id}`] = id;
+      add({ id, parent, order, from: srcOf(g.object), parts });
+      (childrenOf(f, g, ctx.sourceOf) ?? []).forEach((k, i) => visit({ ...k.g, type: GID_FILE, guid }, id, i));
+    };
+    let order = 0;
+    for (const [id, b] of f.blocks) {
+      if (b.cls !== 1 || b.stripped) continue;
+      const g = { type: GID_FILE, guid, object: id, prefab: '0' };
+      if (!parentOf(f, g, ctx.sourceOf)) visit(g, null, order++);
+    }
+    for (const s of sources) loadFile(s);
+  };
+
+  // A scene prefab instance: its members are the source prefab's objects, renamed into the scene.
+  const expandInstance = (g, h) => {
+    loadFile(h.source);
+    const sceneId = (obj, prefab) => gidOf(g.type, g.guid, obj, prefab);
+    const srcNodes = [...nodes.values()].filter(n => parseGid(n.id)?.guid === h.source);
+    const rootSrc = gidOf(GID_FILE, h.source, g.object, '0');
+    if (!nodes.has(rootSrc)) return false;
+    const rename = id => { const p = parseGid(id); return p && p.guid === h.source ? sceneId(p.object, g.prefab) : null; };
+    const under = new Set([rootSrc]);
+    for (let grew = true; grew;) { grew = false; for (const n of srcNodes) if (!under.has(n.id) && under.has(n.parent)) { under.add(n.id); grew = true; } }
+    for (const n of srcNodes) {
+      if (!under.has(n.id)) continue;
+      const parts = {};
+      for (const [k, v] of Object.entries(n.parts)) parts[k.startsWith('src:') ? `src:${v}` : k] = rename(v);
+      add({ id: rename(n.id), parent: n.id === rootSrc ? h.parent ?? null : rename(n.parent), order: n.order, from: n.id, parts });
+    }
+    return true;
+  };
+
+  for (const s of seeds) {
+    const g = parseGid(s);
+    if (!g) continue;
+    if (g.type === GID_FILE) { loadFile(g.guid); continue; }
+    const h = ctx.held[s];
+    if (!h) { ctx.unseen.add(s); continue; }
+    if (g.prefab !== '0' && h.source && expandInstance(g, h)) continue;
+    const parts = {};
+    for (const c of h.comps ?? []) parts[typeKey(c.cls, c.script ?? null)] ??= gidOf(g.type, g.guid, c.object, g.prefab ?? '0');
+    add({ id: s, parent: h.parent ?? null, order: 0, from: g.prefab !== '0' && h.source ? gidOf(GID_FILE, h.source, g.object, '0') : null, parts });
+  }
+  for (const n of nodes.values()) {
+    if (n.parent != null && !nodes.has(n.parent)) n.parent = null;
+    if (n.from != null && !nodes.has(n.from)) n.from = null;
+  }
+  return nodes;
+}
+
+// ---- κ, then μ --------------------------------------------------------------------------------
+
+export function syncReconcile(ctx) {
+  const S = sourceOf(ctx);
+  const R = rulesOf(ctx, S.typeKeys);
+  const specOwner = new Map();
+  for (const n of S.nodes) for (const x of n.names) if (x.reach === 'spec' && !specOwner.has(x.key)) specOwner.set(x.key, n.id);
+  // Ownership: record rows, plus `made` (the generated gids the editor reads from records files)
+  // for every node a specific pair row binds to one of them.
+  const made = new Set(ctx.req.made ?? []);
+  const records = [
+    ...R.records.map(r => [specOwner.get(r[0]), r[2]]),
+    ...R.lowered.filter(l => l.k[1] === '' && l.k[2][0] === '=' && made.has(l.k[2].slice(1)) && specOwner.has(l.k[0]))
+      .map(l => [specOwner.get(l.k[0]), l.k[2].slice(1)]),
+  ].filter(([s]) => s);
+  const seeds = new Set([
+    ...ctx.rows.filter(r => !parseType(r[2]) && parseGid(r[2])).map(r => r[2]),
+    ...(ctx.req.made ?? []), ...Object.keys(ctx.held),
+  ]);
+  const T = targetOf(ctx, seeds);
+  const out = reconcile({ nodes: S.nodes }, { nodes: [...T.values()], complete: false }, R.tables, { records, claims: [] });
+
+  const counterpart = new Map(out.plan.pairs.map(([s, t]) => [s, t]));
+  const namesOf = new Map(S.nodes.map(n => [n.id, n.names]));
+  const byKey = new Map();
+  for (const l of R.lowered) { if (!byKey.has(l.k[0])) byKey.set(l.k[0], []); byKey.get(l.k[0]).push(l); }
+  const resolve = (k, self) => (k[2] === '.' ? self : k[2].startsWith('./') ? T.get(self)?.parts[k[2].slice(2)] ?? null : k[2].slice(1));
+  // The Unity row that won this slot: best rank among the node's rows that land on it.
+  const declaredOf = (sid, attr, tattr, target) => {
+    let best = null;
+    (namesOf.get(sid) ?? []).forEach((name, i) => {
+      for (const l of byKey.get(name.key) ?? []) {
+        if (l.k[1] !== attr || l.k[3] !== tattr || resolve(l.k, counterpart.get(sid)) !== target) continue;
+        if (!best || i < best.i || (i === best.i && l.table < best.table)) best = { i, table: l.table, row: l.row };
+      }
+    });
+    return best?.row ?? null;
+  };
+
+  const leaves = [];
+  const facts = {};
+  for (const p of out.plan.puts) {
+    const target = p.target.node;
+    if (target === undefined) continue;
+    const [sid, attr] = p.by[0];
+    const e = S.byId.get(sid);
+    const declared = e && declaredOf(sid, attr, p.attr, target);
+    if (!declared) continue;
+    const leaf = { pair: [declared[0], declared[1], target, declared[3]], declared, at: sid };
+    if (attr === SELF) leaf.value = { $ref: counterpart.get(sid) };
+    else Object.assign(leaf, valueAt(ctx, e, attr, target));
+    if (leaf.value === undefined) continue;
+    leaves.push(leaf);
+    facts[sid] ??= Object.fromEntries(cellsOf(e.node).map(x => [x.path, x.v]));
+  }
+  return {
+    leaves, facts,
+    needs: [...new Set([...ctx.unseen, ...out.needs, ...leaves.map(l => l.pair[2])])],
+    faults: [...(ctx.faults ?? []), ...out.faults],
+    pairs: out.plan.pairs,
+  };
+}

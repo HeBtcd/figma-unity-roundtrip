@@ -21,7 +21,7 @@ const rowsOf = (pairs, records) => {
     }
     out.push(Object.assign([r.key, r.field, targetText(r.target), r.property], { table: r.table }));
   }
-  return { rows: out, faults };
+  return { rows: out, faults, recordTable: tables.length };
 };
 
 const upper = rows => {
@@ -31,7 +31,7 @@ const upper = rows => {
 };
 
 export const contextOf = (req, opts = {}) => {
-  const { rows, faults } = rowsOf(req.pairs, req.records);
+  const { rows, faults, recordTable } = rowsOf(req.pairs, req.records);
   const ws = workspace({ work: req.work, docs: req.docs ?? [], fresh: req.refresh === true, adapter: opts?.adapter ?? null });
   let view = projectView(req.project, req.work, req.packages, req.refresh === true);
   const byKey = new Map();
@@ -55,14 +55,14 @@ export const contextOf = (req, opts = {}) => {
       objectsOf.get(r[2]).push(r[0]);
     }
   return {
-    req, ws, rows, faults, byKey, unityFile, view: () => view, sourceOf: guid => view.prefabs.get(guid),
+    req, ws, rows, faults, recordTable, byKey, unityFile, view: () => view, sourceOf: guid => view.prefabs.get(guid),
     held: req.objects ?? {}, unseen: new Set(), generated: new Set(req.made ?? []), memo: new Map(), objectsOf, made: new Map(),
   };
 };
 
-const whole = r => r[1] === '' && r[3] === '';
+export const whole = r => r[1] === '' && r[3] === '';
 
-const isObject = (ctx, u) => {
+export const isObject = (ctx, u) => {
   const g = parseGid(u);
   if (!g) return false;
   if (g.type === '2') return true;
@@ -71,7 +71,7 @@ const isObject = (ctx, u) => {
 
 const rowsAt = (ctx, key) => [...(ctx.made.has(key) ? [[key, '', ctx.made.get(key), '']] : []), ...(ctx.byKey.get(key) ?? [])];
 
-const tokenOf = key => key.split('/')[0];
+export const tokenOf = key => key.split('/')[0];
 
 export const memberOfDef = (def, key) => {
   if (!key.includes('/')) return def;
@@ -85,7 +85,7 @@ const scopeRoot = (e, token) => {
   return e;
 };
 
-const defines = (ctx, e, n) => {
+export const defines = (ctx, e, n) => {
   if (n.at === 'own' || n.at === 'only') return true;
   if (n.at !== 'component') return false;
   const def = ctx.ws.authoritative.get(n.token ?? tokenOf(n.key));
@@ -230,7 +230,7 @@ const composed = (ctx, e, target, cells) => {
   return out;
 };
 
-const prefabInstanceRoot = (ctx, e) => {
+export const prefabInstanceRoot = (ctx, e) => {
   const d = decide(ctx, e);
   if (d.kind !== 'object') return false;
   const g = parseGid(d.unity);
@@ -283,18 +283,25 @@ export const landings = (ctx, e) => {
       }
       if (target) row.pair = [r[0], r[1], target, r[3]];
       if (target && field === '') { if (c) row.value = { $ref: c.unity }; }
-      else if (target && cells.has(field)) {
-        const own = field.startsWith('transform.') ? composed(ctx, e, target, cells) : cells;
-        const v = valueOf(kindOf(field), own.get(field), {
-          cells: own, asset: refOf(ctx, e.node.component), component: e.node.component,
-          font: k => refOf(ctx, k), image: hash => refOf(ctx, `image:${hash}`),
-        });
-        if (v.missing === undefined) row.value = v.v;
-        const box = /^(transform|size)\./.test(field) ? frameOf(ctx, e, target).x?.node.size : null;
-        if (box) row.box = [box.x, box.y];
-      }
+      else if (target) Object.assign(row, valueAt(ctx, e, field, target, cells));
       out.push(row);
     }
+  return out;
+};
+
+// μ for one field: the Unity value of a Figma cell landing on `target`, in the target's frame.
+// → {} when the node has no such cell; { value?, box? } otherwise (no value when it cannot be encoded).
+export const valueAt = (ctx, e, field, target, cells = new Map(cellsOf(e.node).map(x => [x.path, x.v]))) => {
+  if (!cells.has(field)) return {};
+  const out = {};
+  const own = field.startsWith('transform.') ? composed(ctx, e, target, cells) : cells;
+  const v = valueOf(kindOf(field), own.get(field), {
+    cells: own, asset: refOf(ctx, e.node.component), component: e.node.component,
+    font: k => refOf(ctx, k), image: hash => refOf(ctx, `image:${hash}`),
+  });
+  if (v.missing === undefined) out.value = v.v;
+  const box = /^(transform|size)\./.test(field) ? frameOf(ctx, e, target).x?.node.size : null;
+  if (box) out.box = [box.x, box.y];
   return out;
 };
 

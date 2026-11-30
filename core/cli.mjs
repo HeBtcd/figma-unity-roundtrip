@@ -4,6 +4,10 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { contextOf, docsOf, tree, fields, componentsAt, sync, generate, preview } from './kernel.mjs';
 import { DECLARATIONS } from './figma.mjs';
+import { syncReconcile } from './unity-sync.mjs';
+
+// Which sync runs: the legacy kernel, or κ (core/reconcile.mjs) through unity-sync.mjs.
+const engineOf = req => req.engine ?? process.env.F2U_ENGINE ?? 'legacy';
 
 const adapterArgOf = argv => {
   const i = argv.indexOf('--adapter');
@@ -51,7 +55,7 @@ const COMMANDS = {
       components: componentsAt(ctx, e),
     };
   },
-  sync: (req, opts) => sync(contextOf(req, opts)),
+  sync: (req, opts) => { const ctx = contextOf(req, opts); return engineOf(req) === 'reconcile' ? syncReconcile(ctx) : sync(ctx); },
   add: (req, opts) => { const ctx = contextOf(req, opts); return generate(ctx, docAt(ctx, req), nodeAt(ctx, req), req.into); },
   preview: (req, opts) => { const ctx = contextOf(req, opts); return preview(ctx, docAt(ctx, req), nodeAt(ctx, req)); },
 };
