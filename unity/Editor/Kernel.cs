@@ -135,7 +135,7 @@ namespace F2U
 
         public static Dictionary<string, object> Request(Workspace workspace)
         {
-            workspace.KernelRequests(out var pairs, out var made);
+            workspace.KernelRequests(out var pairs, out var records, out var made);
             return new Dictionary<string, object>
             {
                 ["project"] = ProjectRoot,
@@ -143,6 +143,7 @@ namespace F2U
                 ["packages"] = new List<object> { PackageRootPath },
                 ["docs"] = workspace.KernelDocs(),
                 ["pairs"] = pairs,
+                ["records"] = records,
                 ["made"] = made,
             };
         }

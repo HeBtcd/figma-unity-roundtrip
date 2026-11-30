@@ -4,13 +4,24 @@ import { cellsOf, kindOf, domainOf } from './figma.mjs';
 import { valueOf } from './value.mjs';
 import { FAMILIES, DEFAULT_FAMILY, targetText, parseGid, gidOf, GID_FILE, GID_REF, parseType, fileModel, objectOf, goOf, membersOf, parentOf, componentOn, childrenOf } from './unityfile.mjs';
 import { fold, mintFileId } from './compiler/ids.mjs';
-import { parseRows } from './rows.mjs';
+import { parseRows, tablesOf } from './rows.mjs';
 
 // Rows are parsed once at the boundary (core/rows.mjs): a row the Unity backend cannot address
 // becomes a fault and never reaches a write.
-const rowsOf = pairs => {
-  const { rows, faults } = parseRows(pairs, FAMILIES, DEFAULT_FAMILY);
-  return { rows: rows.map(r => Object.assign([r.key, r.field, targetText(r.target), r.property], { table: r.table })), faults };
+// Records ([key, '', gid, ''], request `records`) are ownership facts, not rules: they rank below
+// every rule table, so an explicit row always outranks a record (owner decision; SPEC I-E12).
+const rowsOf = (pairs, records) => {
+  const tables = tablesOf(pairs);
+  const { rows, faults } = parseRows([...tables, Array.isArray(records) ? records : []], FAMILIES, DEFAULT_FAMILY);
+  const out = [];
+  for (const r of rows) {
+    if (r.table === tables.length && (r.field !== '' || r.property !== '' || r.target.family !== 'unity')) {
+      faults.push({ kind: 'bad-record', row: r.raw, reason: 'a record is [key, "", gid, ""]' });
+      continue;
+    }
+    out.push(Object.assign([r.key, r.field, targetText(r.target), r.property], { table: r.table }));
+  }
+  return { rows: out, faults, recordTable: tables.length };
 };
 
 const upper = rows => {
@@ -20,7 +31,7 @@ const upper = rows => {
 };
 
 export const contextOf = (req, opts = {}) => {
-  const { rows, faults } = rowsOf(req.pairs);
+  const { rows, faults, recordTable } = rowsOf(req.pairs, req.records);
   const ws = workspace({ work: req.work, docs: req.docs ?? [], fresh: req.refresh === true, adapter: opts?.adapter ?? null });
   let view = projectView(req.project, req.work, req.packages, req.refresh === true);
   const byKey = new Map();
@@ -44,14 +55,14 @@ export const contextOf = (req, opts = {}) => {
       objectsOf.get(r[2]).push(r[0]);
     }
   return {
-    req, ws, rows, faults, byKey, unityFile, view: () => view, sourceOf: guid => view.prefabs.get(guid),
+    req, ws, rows, faults, recordTable, byKey, unityFile, view: () => view, sourceOf: guid => view.prefabs.get(guid),
     held: req.objects ?? {}, unseen: new Set(), generated: new Set(req.made ?? []), memo: new Map(), objectsOf, made: new Map(),
   };
 };
 
-const whole = r => r[1] === '' && r[3] === '';
+export const whole = r => r[1] === '' && r[3] === '';
 
-const isObject = (ctx, u) => {
+export const isObject = (ctx, u) => {
   const g = parseGid(u);
   if (!g) return false;
   if (g.type === '2') return true;
@@ -60,7 +71,7 @@ const isObject = (ctx, u) => {
 
 const rowsAt = (ctx, key) => [...(ctx.made.has(key) ? [[key, '', ctx.made.get(key), '']] : []), ...(ctx.byKey.get(key) ?? [])];
 
-const tokenOf = key => key.split('/')[0];
+export const tokenOf = key => key.split('/')[0];
 
 export const memberOfDef = (def, key) => {
   if (!key.includes('/')) return def;
@@ -74,70 +85,32 @@ const scopeRoot = (e, token) => {
   return e;
 };
 
-const defines = (ctx, e, n) => {
+export const defines = (ctx, e, n) => {
   if (n.at === 'own' || n.at === 'only') return true;
   if (n.at !== 'component') return false;
   const def = ctx.ws.authoritative.get(n.token ?? tokenOf(n.key));
   return !!def && memberOfDef(def, n.key) === e;
 };
 
-const pathOf = (root, e) => {
-  const steps = [];
-  let x = e;
-  while (x && x !== root) {
-    const sibs = x.parent?.children ?? [];
-    const same = sibs.filter(s => s.node?.name === x.node?.name);
-    steps.unshift({ name: x.node?.name, ord: Math.max(0, same.indexOf(x)) });
-    x = x.parent;
-  }
-  return x === root ? steps : null;
-};
-
-const structuralIn = (ctx, rootUnity, path) => {
-  if (!path?.length) return null;
-  const g0 = parseGid(rootUnity);
-  if (!g0 || g0.type !== GID_FILE) return null;
-  const f = ctx.unityFile(g0.guid)?.model;
-  if (!f) return null;
-  const emit = g => (g.prefab && g.prefab !== '0'
-    ? gidOf(GID_FILE, g0.guid, `${fold([g.prefab, g.object])}`, '0')
-    : gidOf(g0.type, g0.guid, `${g.object}`, '0'));
-  let cur = { ...g0 };
-  let strict = true;
-  for (const step of path) {
-    if (step.name == null) { strict = false; break; }
-    const kids = (childrenOf(f, cur, ctx.sourceOf) ?? []).filter(k => k.name === step.name);
-    const pick = kids[step.ord] ?? null;
-    if (!pick) { strict = false; break; }
-    cur = pick.g;
-  }
-  if (strict) return emit(cur);
-  const rootGo = goOf(f, g0, ctx.sourceOf);
-  if (!rootGo || rootGo.prefab === '0') return null;
-  const last = path[path.length - 1];
-  if (last.name == null) return null;
-  const found = [];
-  const visit = (g, d) => {
-    if (d > 12 || found.length > 64) return;
-    for (const k of childrenOf(f, g, ctx.sourceOf) ?? []) {
-      if (k.name === last.name) found.push(k);
-      visit(k.g, d + 1);
-    }
-  };
-  visit(rootGo, 0);
-  const pick = found.length === 1 && last.ord === 0 ? found[0] : null;
-  return pick ? emit(pick.g) : null;
-};
-
-export const corr = (ctx, e, depth = 0) => {
+// Recursion follows master-member and scope-root edges. It stops only on a cycle (a node already
+// on the active path), never at a depth. An answer computed while a cycle was cut short depends on
+// where the query started, so it is not memoized (finding #1).
+export const corr = (ctx, e) => {
   if (ctx.memo.has(e)) return ctx.memo.get(e);
+  const active = (ctx.active ??= new Set());
+  if (active.has(e)) { ctx.cut = (ctx.cut ?? 0) + 1; return null; }
+  active.add(e);
+  const cutBefore = ctx.cut ?? 0;
+  try { return corrOf(ctx, e, cutBefore); } finally { active.delete(e); }
+};
+const corrOf = (ctx, e, cutBefore) => {
   let out = null;
   for (const n of e.names) {
     if (!defines(ctx, e, n)) continue;
     const r = rowsAt(ctx, n.key).find(r => whole(r) && isObject(ctx, r[2]));
     if (r) { out = { unity: r[2], pair: r }; break; }
   }
-  if (!out && depth < 8)
+  if (!out)
     for (const n of e.names) {
       if (n.at !== 'component' || !n.key.includes('/')) continue;
       const token = n.token ?? tokenOf(n.key);
@@ -146,30 +119,20 @@ export const corr = (ctx, e, depth = 0) => {
       const def = ctx.ws.authoritative.get(token);
       const m = def && memberOfDef(def, n.key);
       const memberUnity = m && m !== e
-        ? corr(ctx, m, depth + 1)?.unity ?? null
+        ? corr(ctx, m)?.unity ?? null
         : !m ? rowsAt(ctx, n.key).find(r => whole(r) && isObject(ctx, r[2]))?.[2] ?? null : null;
       if (!memberUnity) continue;
-      const cb = corr(ctx, b, depth + 1);
+      const cb = corr(ctx, b);
       const hit = cb ? correspond(ctx, memberUnity, cb.unity) : null;
       if (hit) { out = { unity: hit, pair: null }; break; }
     }
-  if (!out && depth < 8)
-    for (const n of e.names) {
-      if (n.at !== 'component') continue;
-      const token = n.token ?? tokenOf(n.key);
-      const root = scopeRoot(e, token);
-      if (!root || root === e) continue;
-      const cr = corr(ctx, root, depth + 1);
-      if (!cr) continue;
-      const hit = structuralIn(ctx, cr.unity, pathOf(root, e));
-      if (hit) { out = { unity: hit, pair: null }; break; }
-    }
-  ctx.memo.set(e, out);
+  if ((ctx.cut ?? 0) === cutBefore) ctx.memo.set(e, out);
   return out;
 };
 
-const memberIn = (ctx, guid, anchor, want, wantFid, depth = 0) => {
-  const f = depth < 8 ? ctx.unityFile(guid)?.model : null;
+// Nested prefab sources are followed until a file repeats on the path (a corrupt cycle).
+const memberIn = (ctx, guid, anchor, want, wantFid, seen = new Set()) => {
+  const f = seen.has(guid) ? null : ctx.unityFile(guid)?.model;
   if (!f) return null;
   for (const [id, b] of f.blocks) {
     if (b.cls !== 1001 || b.stripped) continue;
@@ -177,7 +140,7 @@ const memberIn = (ctx, guid, anchor, want, wantFid, depth = 0) => {
     const member = `${BigInt.asUintN(64, BigInt(anchor) ^ BigInt(id)) & 0x7fffffffffffffffn}`;
     if (!src || !ctx.sourceOf(src)?.objects?.has(member)) continue;
     if (src === want) return fold([id, wantFid]);
-    const inner = memberIn(ctx, src, member, want, wantFid, depth + 1);
+    const inner = memberIn(ctx, src, member, want, wantFid, new Set([...seen, guid]));
     if (inner != null) return fold([id, inner]);
   }
   return null;
@@ -267,7 +230,7 @@ const composed = (ctx, e, target, cells) => {
   return out;
 };
 
-const prefabInstanceRoot = (ctx, e) => {
+export const prefabInstanceRoot = (ctx, e) => {
   const d = decide(ctx, e);
   if (d.kind !== 'object') return false;
   const g = parseGid(d.unity);
@@ -320,18 +283,25 @@ export const landings = (ctx, e) => {
       }
       if (target) row.pair = [r[0], r[1], target, r[3]];
       if (target && field === '') { if (c) row.value = { $ref: c.unity }; }
-      else if (target && cells.has(field)) {
-        const own = field.startsWith('transform.') ? composed(ctx, e, target, cells) : cells;
-        const v = valueOf(kindOf(field), own.get(field), {
-          cells: own, asset: refOf(ctx, e.node.component), component: e.node.component,
-          font: k => refOf(ctx, k), image: hash => refOf(ctx, `image:${hash}`),
-        });
-        if (v.missing === undefined) row.value = v.v;
-        const box = /^(transform|size)\./.test(field) ? frameOf(ctx, e, target).x?.node.size : null;
-        if (box) row.box = [box.x, box.y];
-      }
+      else if (target) Object.assign(row, valueAt(ctx, e, field, target, cells));
       out.push(row);
     }
+  return out;
+};
+
+// μ for one field: the Unity value of a Figma cell landing on `target`, in the target's frame.
+// → {} when the node has no such cell; { value?, box? } otherwise (no value when it cannot be encoded).
+export const valueAt = (ctx, e, field, target, cells = new Map(cellsOf(e.node).map(x => [x.path, x.v]))) => {
+  if (!cells.has(field)) return {};
+  const out = {};
+  const own = field.startsWith('transform.') ? composed(ctx, e, target, cells) : cells;
+  const v = valueOf(kindOf(field), own.get(field), {
+    cells: own, asset: refOf(ctx, e.node.component), component: e.node.component,
+    font: k => refOf(ctx, k), image: hash => refOf(ctx, `image:${hash}`),
+  });
+  if (v.missing === undefined) out.value = v.v;
+  const box = /^(transform|size)\./.test(field) ? frameOf(ctx, e, target).x?.node.size : null;
+  if (box) out.box = [box.x, box.y];
   return out;
 };
 

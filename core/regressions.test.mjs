@@ -102,94 +102,6 @@ test('REGRESSION yaml.multiline_quoted_string_truncated: parseMap folds multi-li
   assert.equal(doc.members.m_next, 42);
 });
 
-test('REGRESSION kernel.structural_in: resolves 25+ level nested nodes and respects intermediate parent path', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'f2u-reg-'));
-  try {
-    const proj = path.join(dir, 'proj');
-    const work = path.join(dir, 'work');
-    fs.mkdirSync(path.join(proj, 'Assets'), { recursive: true });
-    fs.mkdirSync(work, { recursive: true });
-
-    const depth = 26;
-    let figCur = {
-      id: '50:0', type: 'COMPONENT', name: 'DeepComp', componentKey: 'deep_comp_key',
-      visible: true, size: { x: 100, y: 100 }, transform: { m00: 1, m01: 0, m02: 0, m10: 0, m11: 1, m12: 0 },
-      children: [],
-    };
-    const compDeep = figCur;
-    const deepLines = ['%YAML 1.1', '%TAG !u! tag:unity3d.com,2011:'];
-    for (let i = 0; i <= depth; i++) {
-      if (i > 0) {
-        const kid = { id: `50:${i}`, type: i === depth ? 'TEXT' : 'FRAME', name: i === depth ? 'DeepLeaf' : `L${i}`, children: [] };
-        figCur.children.push(kid);
-        figCur = kid;
-      }
-      const goId = 1000 + i * 2;
-      const rtId = 1001 + i * 2;
-      const name = i === 0 ? 'DeepComp' : i === depth ? 'DeepLeaf' : `L${i}`;
-      const father = i === 0 ? 0 : 1001 + (i - 1) * 2;
-      const childLine = i < depth ? `  m_Children:\n  - {fileID: ${1001 + (i + 1) * 2}}` : '  m_Children: []';
-      deepLines.push(
-        `--- !u!1 &${goId}`,
-        'GameObject:',
-        `  m_Name: ${name}`,
-        '  m_Component:',
-        `  - component: {fileID: ${rtId}}`,
-        `--- !u!224 &${rtId}`,
-        'RectTransform:',
-        `  m_GameObject: {fileID: ${goId}}`,
-        `  m_Father: {fileID: ${father}}`,
-        childLine,
-      );
-    }
-    fs.writeFileSync(path.join(proj, 'Assets', 'Deep.prefab'), `${deepLines.join('\n')}\n`);
-    fs.writeFileSync(path.join(proj, 'Assets', 'Deep.prefab.meta'), `fileFormatVersion: 2\nguid: ${HEX_A}\n`);
-
-    const dupLines = [
-      '%YAML 1.1',
-      '%TAG !u! tag:unity3d.com,2011:',
-      '--- !u!1 &100', 'GameObject:', '  m_Name: DupRoot', '  m_Component:', '  - component: {fileID: 101}',
-      '--- !u!224 &101', 'RectTransform:', '  m_GameObject: {fileID: 100}', '  m_Father: {fileID: 0}', '  m_Children:', '  - {fileID: 201}', '  - {fileID: 301}',
-      '--- !u!1 &200', 'GameObject:', '  m_Name: BranchA', '  m_Component:', '  - component: {fileID: 201}',
-      '--- !u!224 &201', 'RectTransform:', '  m_GameObject: {fileID: 200}', '  m_Father: {fileID: 101}', '  m_Children: []',
-      '--- !u!1 &300', 'GameObject:', '  m_Name: BranchB', '  m_Component:', '  - component: {fileID: 301}',
-      '--- !u!224 &301', 'RectTransform:', '  m_GameObject: {fileID: 300}', '  m_Father: {fileID: 101}', '  m_Children:', '  - {fileID: 401}',
-      '--- !u!1 &400', 'GameObject:', '  m_Name: Label', '  m_Component:', '  - component: {fileID: 401}',
-      '--- !u!224 &401', 'RectTransform:', '  m_GameObject: {fileID: 400}', '  m_Father: {fileID: 301}', '  m_Children: []',
-    ];
-    fs.writeFileSync(path.join(proj, 'Assets', 'Dup.prefab'), `${dupLines.join('\n')}\n`);
-    fs.writeFileSync(path.join(proj, 'Assets', 'Dup.prefab.meta'), `fileFormatVersion: 2\nguid: ${HEX_B}\n`);
-
-    const compDup = {
-      id: '60:0', type: 'COMPONENT', name: 'DupComp', componentKey: 'dup_comp_key',
-      children: [
-        { id: '60:1', type: 'FRAME', name: 'BranchA', children: [{ id: '60:2', type: 'TEXT', name: 'Label', children: [] }] },
-        { id: '60:3', type: 'FRAME', name: 'BranchB', children: [{ id: '60:4', type: 'TEXT', name: 'Label', children: [] }] },
-      ],
-    };
-    const docPath = path.join(dir, 'design.json');
-    fs.writeFileSync(docPath, JSON.stringify({
-      _origin: { fileKey: 'REG1' },
-      document: { id: '0:0', type: 'DOCUMENT', name: 'Reg', children: [{ id: '0:1', type: 'CANVAS', name: 'P1', children: [compDeep, compDup] }] },
-      components: { '50:0': { key: 'deep_comp_key', name: 'DeepComp' }, '60:0': { key: 'dup_comp_key', name: 'DupComp' } },
-    }));
-
-    const ctx = contextOf({
-      project: proj, work, docs: [docPath], refresh: true,
-      pairs: [
-        ['deep_comp_key', '', `GlobalObjectId_V1-1-${HEX_A}-1000-0`, ''],
-        ['dup_comp_key', '', `GlobalObjectId_V1-1-${HEX_B}-100-0`, ''],
-      ],
-    });
-    const session = ctx.ws.sessions[0];
-    assert.equal(corr(ctx, session.index.byId.get(`50:${depth}`))?.unity, `GlobalObjectId_V1-1-${HEX_A}-${1000 + depth * 2}-0`);
-    assert.equal(corr(ctx, session.index.byId.get('60:2')), null);
-    assert.equal(corr(ctx, session.index.byId.get('60:4'))?.unity, `GlobalObjectId_V1-1-${HEX_B}-400-0`);
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-});
-
 test('REGRESSION value.closed_enum_unhandled_crash: closed enums return miss() instead of throwing', () => {
   assert.deepEqual(valueOf('align.h', 'BOGUS_ALIGN', {}), { missing: 'textAlignHorizontal BOGUS_ALIGN' });
   assert.deepEqual(valueOf('align.v', 'BOGUS_V', {}), { missing: 'textAlignVertical BOGUS_V' });
@@ -326,6 +238,8 @@ test('REGRESSION kernel.member_property_correspond: explicit component member pr
   }
 });
 
+// The member is paired by an explicit component-member row: pairing by terminal name (structuralIn)
+// was removed by owner decision, so names alone never pair (duplicate or not).
 test('REGRESSION kernel.prefab_member_content_domain: native TEXT content penetrates nested PrefabInstance without leaking layout/image or guessing duplicate names', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'f2u-prefab-member-'));
   try {
@@ -482,6 +396,7 @@ test('REGRESSION kernel.prefab_member_content_domain: native TEXT content penetr
           ['DOC1;10:2', '', dupRootAnchor, ''],
           ['btn_key_unpaired_text', '', `GlobalObjectId_V1-1-${srcGuid}-1021-0`, ''],
           ['btn_key_dup', '', `GlobalObjectId_V1-1-${dupSrcGuid}-1021-0`, ''],
+          ['btn_key_unpaired_text/3:1', '', `GlobalObjectId_V1-1-${srcGuid}-2710-0`, ''],
         ],
         defaultRules,
       ],

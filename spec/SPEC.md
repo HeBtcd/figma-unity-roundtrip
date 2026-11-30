@@ -64,7 +64,7 @@ This ordering governs authority and dependency direction—it does not suppress 
 - **I-E9 `Packages/` immutability.** Objects under `Packages/` are never modified.
 - **I-E10 Inline resolution faults.** Every visible leaf resolution fault is rendered inline directly beneath its field row; tooltips may assist overflow but are never the sole fault channel.
 - **I-E11 Explicit gestures only.** Passive loading, rendering, or inspecting a document produces zero rule, record, or scene mutations.
-- **I-E12 Records files are not rule tables.** Generation records files cannot enter the rule chain (`Tables()`/`PairsRequest`) and are rejected as rule write targets.
+- **I-E12 Records files are not rule tables.** Generation records files cannot enter the rule chain (`Tables()`/`PairsRequest`) and are rejected as rule write targets. The editor sends their live rows in the request's `records` field; the kernel ranks them below every rule table, so an explicit row always outranks a record. A record that is not `[key, "", gid, ""]` is a `bad-record` fault.
 
 ## 4. Platform and Engine Constraints
 
@@ -85,9 +85,8 @@ This ordering governs authority and dependency direction—it does not suppress 
 
 ### 4.2 Kernel Process Model
 
-- **Line-delimited JSON RPC.** `core/cli.mjs --serve` accepts one JSON request object per stdin line and emits one JSON response line (`{ok:true,...}` or `{ok:false,error}`). Single-shot mode (without `--serve`) reads all stdin as one request and writes one JSON response.
-- **Timeouts and serialization.** `Kernel.cs` serializes requests through a `SemaphoreSlim` (`Turn`), enforces a 30 s async write timeout (`WriteTimeoutSeconds = 30`) and 120 s read timeout, and kills/restarts the server on timeout or crash. `RenderIr` runs `render/figma-render.mjs` per call with a 30 s timeout and mtime+frameId caching.
-- **Hot reload.** The persistent kernel server automatically restarts whenever the newest mtime of any `*.mjs` under `core/` or the configured `figma-adapter` bundle changes.
+- **One process per command.** `core/cli.mjs` reads all stdin as one JSON request and writes one JSON response (`{ok:true,...}` or `{ok:false,error}`). The editor starts a fresh process for every command (`Kernel.ServeOnce`); there is no persistent server.
+- **Timeouts and serialization.** `Kernel.cs` serializes requests through a `SemaphoreSlim` (`Turn`), enforces a 30 s async write timeout (`WriteTimeoutSeconds = 30`) and 120 s read timeout, and kills the process on timeout. `RenderIr` runs `render/figma-render.mjs` per call with a 30 s timeout and mtime+frameId caching.
 - **Single-workspace memo.** `core/model.mjs` keeps a single-entry workspace memo keyed by work directory and document stamps; refreshing or switching inputs rebuilds the workspace.
 - **Sanitized error paths.** `ENOENT` errors reduce to `missing file: <basename>` by default; setting `F2U_DEBUG` returns full stack traces.
 
@@ -139,7 +138,8 @@ This ordering governs authority and dependency direction—it does not suppress 
 
 ### 5.4 Kernel/Editor RPC and Sync Loop
 
-- **Request envelope:** `{ project, work, packages, docs, pairs, made, command }` where `work = <project>/Library/Roundtrip` and `command` is one of `status`, `tree`, `fields`, `sync`, `add`, or `preview`.
+- **Request envelope:** `{ project, work, packages, docs, pairs, records, made, command }` where `work = <project>/Library/Roundtrip` and `command` is one of `status`, `tree`, `fields`, `sync`, `add`, or `preview`.
+- **`sync` response shape:** `{ ok, leaves, facts, needs, faults }`. `faults` lists every rule row or record the kernel refused (`bad-row` with a `reason`, `bad-record`); a refused row never produces a leaf.
 - **`fields` response shape:** `fields` answers exactly `{ ok, key, names, fields, components }` for one node — the node's first (most specific) name key, the ordered name lattice, per-cell entries with pair landings and reference rows, and the component decision. Raw node facts are not serialized as a flat map on this answer; per-node `facts` maps are carried exclusively by `sync` answers, keyed by the node's first name key.
 - **Multi-pass sync:** Sync runs up to 3 passes (pass 0 reuses cache; subsequent passes refresh). Each pass runs up to 3 `needs`/`objects` resolution rounds, where the editor returns parent gid, outermost prefab source GUID, and component `{cls, object, script}` lists for requested gids. Sync terminates early once post-write readback matches pre-write state for every leaf. Setting `F2U_SYNC_TRACE` logs sync progress to `Library/roundtrip-sync-progress.jsonl`.
 - **Prefab override encoding:** `PropertyModification` encodes bools as `"1"`/`"0"`, floats/doubles using invariant-culture `"R"`, vectors/colors/quaternions/rects per scalar component, and object references via `objectReference` with empty string value.
@@ -174,7 +174,7 @@ This ordering governs authority and dependency direction—it does not suppress 
 
 ## 7. Known Edge Cases and Open Areas
 
-- **Structural fallback by terminal name.** When no explicit component-member binding exists, `structuralIn()` falls back to matching child hierarchies by node name and sibling ordinal (and unique terminal name inside prefab instances). Duplicate or renamed child names can produce false pairings; explicit component-member bindings are recommended for complex prefabs.
+- **No pairing by name.** Instance members pair only through explicit rows, records, or prefab correspondence of an explicitly paired master member. Matching by node name or sibling order (`structuralIn`) was removed by owner decision; onboarding heuristics belong in a separate tool that proposes rows.
 - **Multi-writer variant aliasing.** Multiple Figma variant keys targeting the same shared Unity prefab root or property can contend during sync unless explicitly scoped or separated into distinct prefabs.
 - **Fixed-raster vs scaled-vector artwork.** Decorative assets authored as fixed-width Unity sprites conflict with per-variant Figma width scaling; teams should explicitly omit or bind such sub-elements per project convention.
 - **External rule-file edits while Editor is open.** Saving from in-memory Roundtrip UI state can overwrite external edits to a rule JSON file; reload before editing in the Unity window.

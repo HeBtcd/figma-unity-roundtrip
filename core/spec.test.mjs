@@ -367,3 +367,27 @@ test('SPEC 5.4: fields answer carries key/names/fields/components and no flat no
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('SPEC I-E12: records rank below every rule table, so an explicit row outranks a record', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'f2u-records-'));
+  try {
+    const project = path.join(dir, 'proj'), work = path.join(dir, 'work'), doc = path.join(dir, 'design.json');
+    fs.mkdirSync(path.join(project, 'Assets'), { recursive: true });
+    fs.mkdirSync(work, { recursive: true });
+    const at = { m00: 1, m01: 0, m02: 0, m10: 0, m11: 1, m12: 0 };
+    fs.writeFileSync(doc, JSON.stringify({ _origin: { fileKey: 'REC' }, document: { id: '0:0', type: 'DOCUMENT', name: 'Doc', children: [
+      { id: '0:1', type: 'CANVAS', name: 'Page', children: [
+        { id: '7:2', type: 'TEXT', name: 'Label', visible: true, size: { x: 10, y: 20 }, transform: at, textData: { characters: 'hi' }, children: [] }] }] } }));
+    const A = `GlobalObjectId_V1-2-${HEX}-100-0`, B = `GlobalObjectId_V1-2-${HEX}-200-0`;
+    const objects = { [A]: { comps: [] }, [B]: { comps: [] } };
+    const nameRow = ['TEXT', 'name', 'type:1', 'm_Name'];
+    const landed = (pairs, records) => {
+      const ans = dispatch({ command: 'sync', project, work, docs: [doc], pairs, records, made: [A, B], objects });
+      assert.equal(ans.ok, true, ans.error);
+      return { at: ans.leaves.filter(l => l.pair[3] === 'm_Name').map(l => l.pair[2]), faults: ans.faults };
+    };
+    assert.deepEqual(landed([[['REC;7:2', '', A, ''], nameRow]], [['REC;7:2', '', B, '']]).at, [A], 'a record outranked an explicit row');
+    assert.deepEqual(landed([[nameRow]], [['REC;7:2', '', B, '']]).at, [B], 'a record alone no longer pairs');
+    assert.deepEqual(landed([[nameRow]], [['REC;7:2', 'name', B, 'm_Name']]).faults.map(f => f.kind), ['bad-record']);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
