@@ -2,7 +2,7 @@
 // Records a kernel wire transcript for the engine-free editor check (unity/Check~).
 // Drives `sync` through the same needs → objects rounds the editor runs (RoundtripActions.Sync),
 // answering object requests from a fake object store, and writes every answer line verbatim.
-// Usage: node scripts/wire-transcript.mjs <out.json>
+// Usage: node scripts/wire-transcript.mjs <out.json> [engine]   (engine: legacy | reconcile)
 // This file is a guard: change it only in a guard-only commit (AGENTS.md "Hard constraints").
 import fs from 'node:fs';
 import os from 'node:os';
@@ -10,7 +10,8 @@ import path from 'node:path';
 import { dispatch } from '../core/cli.mjs';
 
 const out = process.argv[2];
-if (!out) { console.error('usage: node scripts/wire-transcript.mjs <out.json>'); process.exit(2); }
+const engine = process.argv[3] ?? 'legacy';
+if (!out) { console.error('usage: node scripts/wire-transcript.mjs <out.json> [engine]'); process.exit(2); }
 
 const GUID = '0123456789abcdef0123456789abcdef';
 const GO = `GlobalObjectId_V1-2-${GUID}-100-0`;
@@ -30,7 +31,7 @@ try {
     ['WIRE;7:2', 'name', GO, 'm_Name'],
     ['WIRE;7:2', 'textData.characters', `type:114:${GUID}`, 'm_text'],
   ]];
-  const request = extra => ({ command: 'sync', project, work, docs: [doc], pairs, ...extra });
+  const request = extra => ({ command: 'sync', project, work, docs: [doc], pairs, engine, ...extra });
 
   const transcript = [];
   const ask = req => { const line = JSON.stringify(dispatch(req)); transcript.push({ answer: line }); return JSON.parse(line); };
@@ -45,7 +46,7 @@ try {
 
   fs.mkdirSync(path.dirname(path.resolve(out)), { recursive: true });
   fs.writeFileSync(out, JSON.stringify(transcript, null, 1));
-  console.log(`wire transcript: ${transcript.length} answers → ${out}`);
+  console.log(`wire transcript (${engine}): ${transcript.length} answers → ${out}`);
 } finally {
   fs.rmSync(dir, { recursive: true, force: true });
 }
