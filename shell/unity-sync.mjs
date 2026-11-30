@@ -112,7 +112,7 @@ function rulesOf(ctx, typeKeys) {
 
 function targetOf(ctx, seeds) {
   const nodes = new Map();
-  const files = new Set();
+  const files = new Set(), loaded = new Set();
   const typeKey = (cls, script) => (cls === 114 && script ? `type:${cls}:${script}` : `type:${cls}`);
   const add = n => { if (!nodes.has(n.id)) nodes.set(n.id, n); return nodes.get(n.id); };
 
@@ -121,6 +121,7 @@ function targetOf(ctx, seeds) {
     files.add(guid);
     const f = ctx.unityFile(guid)?.model;
     if (!f) return;
+    loaded.add(guid);
     const sources = new Set();
     const emit = g => (g.prefab && g.prefab !== '0'
       ? gidOf(GID_FILE, guid, `${fold([g.prefab, g.object])}`, '0')
@@ -211,7 +212,7 @@ function targetOf(ctx, seeds) {
     if (n.parent != null && !nodes.has(n.parent)) n.parent = null;
     if (n.from != null && !nodes.has(n.from)) n.from = null;
   }
-  return nodes;
+  return { nodes, loaded };
 }
 
 // ---- κ, then μ --------------------------------------------------------------------------------
@@ -233,7 +234,7 @@ export function syncReconcile(ctx) {
     ...ctx.rows.filter(r => !parseType(r[2]) && parseGid(r[2])).map(r => r[2]),
     ...(ctx.req.made ?? []), ...Object.keys(ctx.held),
   ]);
-  const T = targetOf(ctx, seeds);
+  const { nodes: T, loaded } = targetOf(ctx, seeds);
   const out = reconcile({ nodes: S.nodes }, { nodes: [...T.values()], complete: false }, R.tables, { records, claims: [] });
 
   const counterpart = new Map(out.plan.pairs.map(([s, t]) => [s, t]));
@@ -271,10 +272,14 @@ export function syncReconcile(ctx) {
     leaves.push(leaf);
     facts[sid] ??= Object.fromEntries(cellsOf(e.node).map(x => [x.path, x.v]));
   }
+  // A target that cannot exist is a fault, not a need: its prefab file was read and lacks it, or
+  // the editor already answered that it does not exist.
+  const gone = id => { const g = parseGid(id); return g?.type === GID_FILE ? loaded.has(g.guid) : id in ctx.held && ctx.held[id] == null; };
+  const absent = out.needs.filter(gone), asked = out.needs.filter(id => !gone(id));
   return {
     leaves, facts,
-    needs: [...new Set([...ctx.unseen, ...out.needs, ...leaves.map(l => l.pair[2])])],
-    faults: [...(ctx.faults ?? []), ...out.faults, ...[...waiting].sort().map(source => ({ kind: 'awaits-create', source }))],
+    needs: [...new Set([...ctx.unseen, ...asked, ...leaves.map(l => l.pair[2])])],
+    faults: [...(ctx.faults ?? []), ...out.faults, ...absent.map(target => ({ kind: 'missing-target', target })), ...[...waiting].sort().map(source => ({ kind: 'awaits-create', source }))],
     pairs: out.plan.pairs,
   };
 }

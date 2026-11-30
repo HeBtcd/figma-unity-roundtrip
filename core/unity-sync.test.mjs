@@ -233,3 +233,18 @@ test('κ sync regression (fuzz F1): a reference row on a node without a counterp
     for (const l of k.leaves) assert.ok(!(l.value && typeof l.value === 'object' && '$ref' in l.value && l.value.$ref == null), JSON.stringify(l));
   } finally { w.done(); }
 });
+
+test('κ sync regression (fuzz #13): a target its prefab file lacks is a missing-target fault, not a need asked for ever', () => {
+  const SRC = Hx(0x5c);
+  const w = world({ fileKey: 'M1',
+    files: { 'Src.prefab': [SRC, goY({ id: 1021, name: 'Root', rt: 1022 })] },
+    page: [nodeD('7:1', 'FRAME', 'Panel', { children: [textD('7:2', 'hi')] })] });
+  try {
+    const ghost = gidX(1, SRC, 214);
+    const pairs = [[['M1;7:2', 'name', ghost, 'm_Name']]];
+    const k = w.run('reconcile', pairs);
+    assert.ok(!k.needs.includes(ghost), 'κ still asks for an object the file does not have');
+    assert.deepEqual(k.faults.filter(f => f.kind === 'missing-target').map(f => f.target), [ghost]);
+    assert.ok(!k.leaves.some(l => l.pair[2] === ghost));
+  } finally { w.done(); }
+});
