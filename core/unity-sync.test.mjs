@@ -1,8 +1,8 @@
 import fs from 'node:fs'; import os from 'node:os'; import path from 'node:path';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { dispatch } from './cli.mjs';
-import { fold } from './compiler/ids.mjs';
+import { dispatch } from '../shell/cli.mjs';
+import { fold } from '../backend/unity/ids.mjs';
 const SRC = 'a'.repeat(32), HOST = 'b'.repeat(32), TMP = 'f4688fdb7df04437aeb418b961361dc5';
 const fixture = () => {
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'f2u-ksync-'));

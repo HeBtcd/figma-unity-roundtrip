@@ -6,7 +6,7 @@ import { open } from "./session.mjs";
 const [source, outDirectory, documentId] = process.argv.slice(2);
 
 try {
-  if (!source) throw new Error("usage: node core/export.mjs <source> <outDirectory> [documentId]");
+  if (!source) throw new Error("usage: node frontend/figma/export.mjs <source> <outDirectory> [documentId]");
   const doc = open(path.resolve(source), path.resolve(outDirectory ?? path.join(process.cwd(), "out")), null, { documentId: documentId ?? null });
   const documentJson = path.join(doc.outDirectory, "document.json");
   const payload = {

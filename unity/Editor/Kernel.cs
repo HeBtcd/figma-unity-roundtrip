@@ -117,7 +117,7 @@ namespace F2U
             {
                 var overridePath = EditorPrefs.GetString(CliKey, "");
                 if (!string.IsNullOrEmpty(overridePath)) return overridePath.Replace('\\', '/');
-                return cli ??= Path.GetFullPath(Path.Combine(PackageRoot(), "..", "core", "cli.mjs")).Replace('\\', '/');
+                return cli ??= Path.GetFullPath(Path.Combine(PackageRoot(), "..", "shell", "cli.mjs")).Replace('\\', '/');
             }
         }
 

@@ -4,14 +4,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { decide, skipOf, generate, landings, NONE } from './kernel.mjs';
-import { parseGid, parseType, fileModel, objectOf } from './unityfile.mjs';
-import { parseUnityYaml } from './compiler/yaml.mjs';
-import { fold, mintFileId, relKey } from './compiler/ids.mjs';
-import { valueOf } from './value.mjs';
-import { designJsonOf, open } from './session.mjs';
-import { projectView } from './model.mjs';
-import { loadAdapter, dispatch } from './cli.mjs';
+import { decide, skipOf, generate, landings, NONE } from '../shell/kernel.mjs';
+import { parseGid, parseType, fileModel, objectOf } from '../backend/unity/unityfile.mjs';
+import { parseUnityYaml } from '../backend/unity/yaml.mjs';
+import { fold, mintFileId, relKey } from '../backend/unity/ids.mjs';
+import { valueOf } from '../backend/unity/value.mjs';
+import { designJsonOf, open } from '../frontend/figma/session.mjs';
+import { projectView } from '../shell/model.mjs';
+import { loadAdapter, dispatch } from '../shell/cli.mjs';
 
 const HEX = '0123456789abcdef0123456789abcdef';
 const row = (r, table = 0) => Object.assign([...r], { table });

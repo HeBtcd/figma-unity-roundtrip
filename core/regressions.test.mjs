@@ -4,12 +4,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { contextOf, corr, landings } from './kernel.mjs';
-import { fold } from './compiler/ids.mjs';
-import { parseUnityYaml, unityRefs } from './compiler/yaml.mjs';
-import { resolve as resolveCells } from './compiler/cells.mjs';
-import { valueOf } from './value.mjs';
-import { parseGid } from './unityfile.mjs';
+import { contextOf, corr, landings } from '../shell/kernel.mjs';
+import { fold } from '../backend/unity/ids.mjs';
+import { parseUnityYaml, unityRefs } from '../backend/unity/yaml.mjs';
+import { resolve as resolveCells } from '../backend/unity/cells.mjs';
+import { valueOf } from '../backend/unity/value.mjs';
+import { parseGid } from '../backend/unity/unityfile.mjs';
 
 const HEX_A = '1'.repeat(32);
 const HEX_B = '2'.repeat(32);
