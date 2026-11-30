@@ -133,15 +133,19 @@ namespace F2U
 
         internal static string PackageRootPath => PackageRoot().Replace('\\', '/');
 
-        public static Dictionary<string, object> Request(Workspace workspace) => new Dictionary<string, object>
+        public static Dictionary<string, object> Request(Workspace workspace)
         {
-            ["project"] = ProjectRoot,
-            ["work"] = WorkDirectory,
-            ["packages"] = new List<object> { PackageRootPath },
-            ["docs"] = workspace.KernelDocs(),
-            ["pairs"] = workspace.PairsRequest(),
-            ["made"] = workspace.MadeRequest(),
-        };
+            workspace.KernelRequests(out var pairs, out var made);
+            return new Dictionary<string, object>
+            {
+                ["project"] = ProjectRoot,
+                ["work"] = WorkDirectory,
+                ["packages"] = new List<object> { PackageRootPath },
+                ["docs"] = workspace.KernelDocs(),
+                ["pairs"] = pairs,
+                ["made"] = made,
+            };
+        }
 
         public static async Task<Dictionary<string, object>> Run(string command, Dictionary<string, object> request, Func<bool> wanted = null)
         {
