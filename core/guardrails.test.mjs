@@ -5,12 +5,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { corr, landings } from './kernel.mjs';
 import { DECLARATIONS, domainOf } from './figma.mjs';
 import { parseGid, parseType } from './unityfile.mjs';
+import { dispatch } from './cli.mjs';
 
 const CORE = path.dirname(fileURLToPath(import.meta.url));
 const SOURCES = [
@@ -132,15 +134,32 @@ test('GUARD SPEC I-K1 property: type rows never write objects outside generation
   }
 });
 
-test('GUARD G10: every emitted write target parses as a gid or type: address', { todo: 'finding #2: rowsOf does not parse targets' }, () => {
-  const r = rng(7);
-  const targets = [`GlobalObjectId_V1-2-${HEX}-5-0`, 'type:224', 'none', 'GlobalObjectID_V1-typo', 'type224', ''];
-  for (let trial = 0; trial < 100; trial++) {
-    const rows = Array.from({ length: 4 }, () => row(['doc;1:2', pick(r, ['name', 'size.x', 'visible']), pick(r, targets) || 'x', 'm_X']));
-    const e = { node: textNode('1:2'), parent: null, children: [], names: [{ key: 'doc;1:2', at: 'only' }, { key: 'TEXT', at: 'type' }] };
-    for (const l of landings(ctxFor(rows), e).filter(l => l.value !== undefined))
-      assert.ok(parseGid(l.pair[2]) || parseType(l.pair[2]), `unparsed target emitted: ${l.pair[2]}`);
-  }
+// Through the real command: rows reach sync only via the boundary parser, so a malformed target
+// is reported as a fault and is never emitted as a write target.
+test('GUARD G10: every emitted write target parses as a gid or type: address, and every bad target is a fault', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'f2u-g10-'));
+  try {
+    const project = path.join(dir, 'proj'), work = path.join(dir, 'work'), doc = path.join(dir, 'design.json');
+    fs.mkdirSync(path.join(project, 'Assets'), { recursive: true });
+    fs.mkdirSync(work, { recursive: true });
+    fs.writeFileSync(doc, JSON.stringify({ _origin: { fileKey: 'G10' }, document: { id: '0:0', type: 'DOCUMENT', name: 'Doc', children: [
+      { id: '0:1', type: 'CANVAS', name: 'Page', children: [textNode('1:2')] }] } }));
+    const r = rng(7);
+    const good = [`GlobalObjectId_V1-2-${HEX}-5-0`, `unity:GlobalObjectId_V1-2-${HEX}-6-0`, 'type:224', `type:114:${HEX}`];
+    const bad = ['none', 'GlobalObjectID_V1-typo', 'type224', '', 'noesis:Button'];
+    let emitted = 0, rejected = 0;
+    for (let trial = 0; trial < 60; trial++) {
+      const pairs = [Array.from({ length: 4 }, () => ['G10;1:2', pick(r, ['name', 'size.x', 'visible']), pick(r, [...good, ...bad]), 'm_X'])];
+      const ans = dispatch({ command: 'sync', project, work, docs: [doc], pairs, refresh: trial === 0 });
+      assert.equal(ans.ok, true, ans.error);
+      for (const l of ans.leaves) assert.ok(parseGid(l.pair[2]) || parseType(l.pair[2]), `unparsed target emitted: ${l.pair[2]}`);
+      emitted += ans.leaves.length;
+      const badRows = pairs[0].filter(p => bad.includes(p[2]));
+      assert.deepEqual(ans.faults.map(x => JSON.stringify(x.row)).sort(), badRows.map(p => JSON.stringify(p)).sort(), 'a bad target was not reported as a fault');
+      rejected += badRows.length;
+    }
+    assert.ok(emitted > 20 && rejected > 20, `vacuous: ${emitted} leaves emitted, ${rejected} bad rows`);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('GUARD G9: a counterpart does not depend on which queries ran first', { todo: 'finding #1: corr caches depth-limited misses' }, () => {
