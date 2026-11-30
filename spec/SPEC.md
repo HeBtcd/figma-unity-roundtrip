@@ -64,7 +64,7 @@ This ordering governs authority and dependency direction—it does not suppress 
 - **I-E9 `Packages/` immutability.** Objects under `Packages/` are never modified.
 - **I-E10 Inline resolution faults.** Every visible leaf resolution fault is rendered inline directly beneath its field row; tooltips may assist overflow but are never the sole fault channel.
 - **I-E11 Explicit gestures only.** Passive loading, rendering, or inspecting a document produces zero rule, record, or scene mutations.
-- **I-E12 Records files are not rule tables.** Generation records files cannot enter the rule chain (`Tables()`/`PairsRequest`) and are rejected as rule write targets.
+- **I-E12 Records files are not rule tables.** Generation records files cannot enter the rule chain (`Tables()`/`PairsRequest`) and are rejected as rule write targets. The editor sends their live rows in the request's `records` field; the kernel ranks them below every rule table, so an explicit row always outranks a record. A record that is not `[key, "", gid, ""]` is a `bad-record` fault.
 
 ## 4. Platform and Engine Constraints
 
@@ -139,7 +139,8 @@ This ordering governs authority and dependency direction—it does not suppress 
 
 ### 5.4 Kernel/Editor RPC and Sync Loop
 
-- **Request envelope:** `{ project, work, packages, docs, pairs, made, command }` where `work = <project>/Library/Roundtrip` and `command` is one of `status`, `tree`, `fields`, `sync`, `add`, or `preview`.
+- **Request envelope:** `{ project, work, packages, docs, pairs, records, made, command }` where `work = <project>/Library/Roundtrip` and `command` is one of `status`, `tree`, `fields`, `sync`, `add`, or `preview`.
+- **`sync` response shape:** `{ ok, leaves, facts, needs, faults }`. `faults` lists every rule row or record the kernel refused (`bad-row` with a `reason`, `bad-record`); a refused row never produces a leaf.
 - **`fields` response shape:** `fields` answers exactly `{ ok, key, names, fields, components }` for one node — the node's first (most specific) name key, the ordered name lattice, per-cell entries with pair landings and reference rows, and the component decision. Raw node facts are not serialized as a flat map on this answer; per-node `facts` maps are carried exclusively by `sync` answers, keyed by the node's first name key.
 - **Multi-pass sync:** Sync runs up to 3 passes (pass 0 reuses cache; subsequent passes refresh). Each pass runs up to 3 `needs`/`objects` resolution rounds, where the editor returns parent gid, outermost prefab source GUID, and component `{cls, object, script}` lists for requested gids. Sync terminates early once post-write readback matches pre-write state for every leaf. Setting `F2U_SYNC_TRACE` logs sync progress to `Library/roundtrip-sync-progress.jsonl`.
 - **Prefab override encoding:** `PropertyModification` encodes bools as `"1"`/`"0"`, floats/doubles using invariant-culture `"R"`, vectors/colors/quaternions/rects per scalar component, and object references via `objectReference` with empty string value.

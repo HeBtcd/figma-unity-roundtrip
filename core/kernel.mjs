@@ -4,13 +4,24 @@ import { cellsOf, kindOf, domainOf } from './figma.mjs';
 import { valueOf } from './value.mjs';
 import { FAMILIES, DEFAULT_FAMILY, targetText, parseGid, gidOf, GID_FILE, GID_REF, parseType, fileModel, objectOf, goOf, membersOf, parentOf, componentOn, childrenOf } from './unityfile.mjs';
 import { fold, mintFileId } from './compiler/ids.mjs';
-import { parseRows } from './rows.mjs';
+import { parseRows, tablesOf } from './rows.mjs';
 
 // Rows are parsed once at the boundary (core/rows.mjs): a row the Unity backend cannot address
 // becomes a fault and never reaches a write.
-const rowsOf = pairs => {
-  const { rows, faults } = parseRows(pairs, FAMILIES, DEFAULT_FAMILY);
-  return { rows: rows.map(r => Object.assign([r.key, r.field, targetText(r.target), r.property], { table: r.table })), faults };
+// Records ([key, '', gid, ''], request `records`) are ownership facts, not rules: they rank below
+// every rule table, so an explicit row always outranks a record (owner decision; SPEC I-E12).
+const rowsOf = (pairs, records) => {
+  const tables = tablesOf(pairs);
+  const { rows, faults } = parseRows([...tables, Array.isArray(records) ? records : []], FAMILIES, DEFAULT_FAMILY);
+  const out = [];
+  for (const r of rows) {
+    if (r.table === tables.length && (r.field !== '' || r.property !== '' || r.target.family !== 'unity')) {
+      faults.push({ kind: 'bad-record', row: r.raw, reason: 'a record is [key, "", gid, ""]' });
+      continue;
+    }
+    out.push(Object.assign([r.key, r.field, targetText(r.target), r.property], { table: r.table }));
+  }
+  return { rows: out, faults };
 };
 
 const upper = rows => {
@@ -20,7 +31,7 @@ const upper = rows => {
 };
 
 export const contextOf = (req, opts = {}) => {
-  const { rows, faults } = rowsOf(req.pairs);
+  const { rows, faults } = rowsOf(req.pairs, req.records);
   const ws = workspace({ work: req.work, docs: req.docs ?? [], fresh: req.refresh === true, adapter: opts?.adapter ?? null });
   let view = projectView(req.project, req.work, req.packages, req.refresh === true);
   const byKey = new Map();
