@@ -9,8 +9,9 @@
 // addresses. This parser never interprets an address. A row it cannot accept becomes a fault,
 // never an exception, and never a write target.
 //
-// Shapes: a whole row has field '' and property ''; a field row has both non-empty.
-// 'none' is only meaningful on a whole row.
+// Shapes: a whole row has field '' and property ''. A field row has both non-empty. A reference
+// row has field '' and a property: it writes a reference to the node's own counterpart.
+// A field without a property is malformed. 'none' is only meaningful on a whole row.
 
 const isStr = x => typeof x === 'string';
 const FAMILY = /^([a-z][a-z0-9-]*):(.*)$/s;
@@ -40,10 +41,10 @@ export const parseRows = (input, families, fallback) => {
     if (!Array.isArray(raw) || raw.length !== 4 || !raw.every(isStr)) return bad('a row is four strings [key, field, target, property]');
     const [key, field, text, property] = raw;
     if (key === '') return bad('empty key');
-    if ((field === '') !== (property === '')) return bad('field and property must both be empty (whole row) or both be set');
+    if (field !== '' && property === '') return bad('a field row needs a property');
     const target = targetOf(text, families, fallback);
     if (target.fault) return bad(target.fault);
-    if (target.none && field !== '') return bad("'none' only applies to a whole row");
+    if (target.none && (field !== '' || property !== '')) return bad("'none' only applies to a whole row");
     rows.push({ key, field, property, table: t, target, raw });
   }));
   return { rows, faults };
