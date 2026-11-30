@@ -279,13 +279,16 @@ export function reconcile(sourceIR, targetIR, rules, ownership) {
       ? (refOf(v.$ref) ? { $ref: refOf(v.$ref) } : (bad.push(v.$ref), v))
       : Object.fromEntries(Object.entries(v).map(([k, x]) => [k, translate(x, bad)])))
       : v;
+  // A row with an explicit target ('=t') needs no counterpart: it writes even from a node that is
+  // neither paired nor created. Relative rows ('.', './p') need one. Excluded nodes write nothing.
   for (const id of preorder) {
     const s = S.nodes.get(id);
+    if (excluded.has(id)) continue;
     const self = refOf(id);
-    if (!self) continue;
     for (const { row, rank, reach } of matches(s, R.writes)) {
       const fact = s.facts.get(row.attr);
       if (!fact) continue;
+      if (!self && row.target[0] !== '=') continue;
       let target;
       if (row.target === '.') target = self;
       else if (row.target.startsWith('./')) {
