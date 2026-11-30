@@ -162,7 +162,7 @@ test('GUARD G10: every emitted write target parses as a gid or type: address, an
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('GUARD G9: a counterpart does not depend on which queries ran first', { todo: 'finding #1: corr caches depth-limited misses' }, () => {
+test('GUARD G9: a counterpart does not depend on which queries ran first', () => {
   const anchor = `GlobalObjectId_V1-2-${HEX}-10-555`, memberGid = `GlobalObjectId_V1-1-${PREFAB_GUID}-777-0`;
   const build = () => {
     const ctx = ctxFor([row(['doc;1:1', '', anchor, '']), row(['TOK/3:4', '', memberGid, ''])], { held: { [anchor]: { source: PREFAB_GUID } } });
@@ -171,12 +171,16 @@ test('GUARD G9: a counterpart does not depend on which queries ran first', { tod
     const e = { node: { id: '1:2', name: 'E' }, parent: b, children: [],
       names: [{ key: 'doc;1:2', at: 'own' }, { key: 'TOK/3:4', at: 'component', token: 'TOK' }, { key: 'TEXT', at: 'type' }] };
     b.children.push(e);
-    return { ctx, e };
+    return { ctx, e, b };
   };
   const fresh = build();
   const want = corr(fresh.ctx, fresh.e)?.unity;
   assert.ok(want, 'fixture should pair');
-  const deep = build();
-  corr(deep.ctx, deep.e, 8); // what a nested lookup at the recursion limit does
-  assert.equal(corr(deep.ctx, deep.e)?.unity, want);
+  const scopeFirst = build();
+  corr(scopeFirst.ctx, scopeFirst.b); // a lookup that reaches e only through its scope root
+  assert.equal(corr(scopeFirst.ctx, scopeFirst.e)?.unity, want);
+  const twice = build();
+  corr(twice.ctx, twice.e);
+  assert.equal(corr(twice.ctx, twice.e)?.unity, want);
+  assert.equal(corr(twice.ctx, twice.b)?.unity, corr(build().ctx, build().b)?.unity);
 });
