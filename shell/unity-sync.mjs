@@ -113,7 +113,7 @@ function rulesOf(ctx, typeKeys) {
 function targetOf(ctx, seeds) {
   const nodes = new Map();
   const files = new Set();
-  const typeKey = (cls, script) => (cls === 114 ? `type:${cls}:${script}` : `type:${cls}`);
+  const typeKey = (cls, script) => (cls === 114 && script ? `type:${cls}:${script}` : `type:${cls}`);
   const add = n => { if (!nodes.has(n.id)) nodes.set(n.id, n); return nodes.get(n.id); };
 
   const loadFile = guid => {
@@ -166,8 +166,17 @@ function targetOf(ctx, seeds) {
     for (let grew = true; grew;) { grew = false; for (const n of srcNodes) if (!under.has(n.id) && under.has(n.parent)) { under.add(n.id); grew = true; } }
     for (const n of srcNodes) {
       if (!under.has(n.id)) continue;
-      const parts = {};
-      for (const [k, v] of Object.entries(n.parts)) parts[k.startsWith('src:') ? `src:${v}` : k] = rename(v);
+      const id = rename(n.id), mh = ctx.held[id];
+      let parts = null;
+      if (mh?.comps) {
+        parts = {};
+        for (const c of mh.comps) {
+          const cg = gidOf(g.type, g.guid, c.object, g.prefab);
+          parts[typeKey(c.cls, c.script ?? null)] ??= cg;
+          parts[`src:${gidOf(GID_FILE, h.source, c.object, '0')}`] = cg;
+        }
+        parts[`src:${n.id}`] = id;
+      }
       add({ id: rename(n.id), parent: n.id === rootSrc ? h.parent ?? null : rename(n.parent), order: n.order, from: n.id, parts });
     }
     return true;
@@ -180,8 +189,8 @@ function targetOf(ctx, seeds) {
     const h = ctx.held[s];
     if (!h) { ctx.unseen.add(s); continue; }
     if (g.prefab !== '0' && h.source && expandInstance(g, h)) continue;
-    const parts = {};
-    for (const c of h.comps ?? []) parts[typeKey(c.cls, c.script ?? null)] ??= gidOf(g.type, g.guid, c.object, g.prefab ?? '0');
+    let parts = null;
+    if (h.comps) { parts = {}; for (const c of h.comps) parts[typeKey(c.cls, c.script ?? null)] ??= gidOf(g.type, g.guid, c.object, g.prefab ?? '0'); }
     add({ id: s, parent: h.parent ?? null, order: 0, from: g.prefab !== '0' && h.source ? gidOf(GID_FILE, h.source, g.object, '0') : null, parts });
   }
   for (const n of nodes.values()) {
@@ -217,7 +226,7 @@ export function syncReconcile(ctx) {
   const namesOf = new Map(S.nodes.map(n => [n.id, n.names]));
   const byKey = new Map();
   for (const l of R.lowered) { if (!byKey.has(l.k[0])) byKey.set(l.k[0], []); byKey.get(l.k[0]).push(l); }
-  const resolve = (k, self) => (k[2] === '.' ? self : k[2].startsWith('./') ? T.get(self)?.parts[k[2].slice(2)] ?? null : k[2].slice(1));
+  const resolve = (k, self) => (k[2] === '.' ? self : k[2].startsWith('./') ? T.get(self)?.parts?.[k[2].slice(2)] ?? null : k[2].slice(1));
   // The Unity row that won this slot: best rank among the node's rows that land on it.
   const declaredOf = (sid, attr, tattr, target) => {
     let best = null;
@@ -240,7 +249,7 @@ export function syncReconcile(ctx) {
     const declared = e && declaredOf(sid, attr, p.attr, target);
     if (!declared) continue;
     const leaf = { pair: [declared[0], declared[1], target, declared[3]], declared, at: sid };
-    if (attr === SELF) leaf.value = { $ref: counterpart.get(sid) };
+    if (attr === SELF) { if (!counterpart.has(sid)) continue; leaf.value = { $ref: counterpart.get(sid) }; }
     else Object.assign(leaf, valueAt(ctx, e, attr, target));
     if (leaf.value === undefined) continue;
     leaves.push(leaf);
