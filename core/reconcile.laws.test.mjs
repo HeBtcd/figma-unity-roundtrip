@@ -495,6 +495,34 @@ test('LAW Ax5 part declaration: a whole ./p row adds p to the node create and ch
   assert.ok(createdWithPart > 20, `vacuous: the declaring node was created in only ${createdWithPart} trials`);
 });
 
+test('LAW Ax7 explicit target: a "=t" row matched at a specific name writes t whether or not its node has a counterpart', () => {
+  let unplaced = 0;
+  forAll('explicit target', 13, r => {
+    const w = world(r);
+    const out = run(w);
+    const placed = new Set([...out.plan.pairs.map(([s]) => s), ...out.plan.creates.map(c => c.seed)]);
+    const none = new Set(w.rules.flat().filter(row => row[2] === 'none').map(row => row[0]));
+    const byId = new Map(w.S.nodes.map(n => [n.id, n]));
+    const excluded = id => { for (let x = id; x != null; x = byId.get(x).parent) if (byId.get(x).names.some(k => k.reach === 'spec' && none.has(k.key))) return true; return false; };
+    const tIds = new Set(w.T.nodes.flatMap(t => [t.id, ...Object.values(t.parts)]));
+    const claimed = new Set(w.own.claims.map(canon));
+    const slot = (t, b) => canon({ node: t }) + '|' + b;
+    const settled = new Set([...out.plan.puts, ...out.plan.clears].map(p => slot(p.target.node, p.attr)));
+    for (const f of out.faults) if (f.kind === 'conflict' && f.slot?.target.node !== undefined) settled.add(slot(f.slot.target.node, f.slot.attr));
+    for (const n of w.S.nodes) {
+      if (excluded(n.id)) continue;
+      for (const name of n.names.filter(k => k.reach === 'spec'))
+        for (const [k, a, tg, b] of w.rules.flat()) {
+          if (k !== name.key || a === '' || tg[0] !== '=' || !n.facts[a] || !tIds.has(tg.slice(1)) || claimed.has(canon([tg.slice(1), b]))) continue;
+          if (n.facts[a].set !== undefined && JSON.stringify(n.facts[a].set).includes('$ref')) continue; // may be an unpaired-ref fault
+          assert.ok(settled.has(slot(tg.slice(1), b)), `${n.id} lost its explicit write to ${tg} ${b}`);
+          if (!placed.has(n.id)) unplaced++;
+        }
+    }
+  });
+  assert.ok(unplaced > 5, `vacuous: only ${unplaced} explicit writes from nodes without a counterpart`);
+});
+
 test('LAW Ax9 serialisation: κ reads and writes plain data, so a JSON round trip changes nothing', () => {
   forAll('serialisation', 10, r => {
     const w = world(r);

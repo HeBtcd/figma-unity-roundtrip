@@ -12,8 +12,10 @@ Every part of the repo is one of five maps:
 |---|---|---|---|
 | λ frontend lowering | A → SourceIR: flatten overrides and inheritance into `set`/`unset` facts and `from` (derivation) edges; give every node a stable id and ordered names | A only | `figma-adapter/`, and today also `core/figma.mjs`, `model.mjs`, `session.mjs`, `identity.mjs`, `compiler/doc.mjs` |
 | ρ target adapter | B → TargetIR: nodes, parents, order, `from` edges, parts | B only | today `core/unityfile.mjs`, `view.mjs`, `compiler/yaml.mjs`, `compiler/cells.mjs`, and the editor's `Apply.cs` |
-| κ kernel | (SourceIR, TargetIR, Rules, Ownership) → Plan + Faults | **nothing** | `core/reconcile.mjs` (target); `core/kernel.mjs` (legacy, being migrated) |
-| μ backend lowering | Plan → target edits: coordinate frames, value codecs, validation, diff | B only | `unity/Editor/` (`Land.cs`, companions); today also `frameOf`/`composed` in `kernel.mjs` |
+| κ kernel | (SourceIR, TargetIR, Rules, Ownership) → Plan + Faults | **nothing** | `core/reconcile.mjs` and `core/rows.mjs` (target); `core/kernel.mjs` (legacy, being migrated) |
+| μ backend lowering | Plan → target edits: coordinate frames, value codecs, validation, diff | B only | `unity/Editor/` (`Land.cs`, companions); today also `valueAt`/`frameOf`/`composed` in `kernel.mjs` |
+
+`sync` runs either the legacy kernel or κ: `core/unity-sync.mjs` is λ, ρ and μ around `core/reconcile.mjs`, selected by request `engine: 'reconcile'` or `F2U_ENGINE=reconcile`. The default is still legacy.
 | apply | perform the edits | B only | `unity/Editor/` |
 
 ## The reconciliation algebra
@@ -23,10 +25,10 @@ Every part of the repo is one of five maps:
 - **Ax1 Stratification.** `apply ∘ μ ∘ κ ∘ (λ × ρ)`. Data flows one way; domain types appear only in λ, ρ, μ and apply.
 - **Ax2 Zero domain.** κ treats every key, attribute, part name and value as an opaque label. It may compare them for equality, read rule-table order and name order, and look inside `{ $ref }`. Nothing else. *Law: relabelling commutes with κ.*
 - **Ax3 Totality.** Parsers and κ are total. Bad input becomes a fault, never an exception. Recursion follows the parent and derivation relations, never a depth limit. A partial target yields `needs`. *Law: totality on corrupted worlds.*
-- **Ax4 Pairing.** Explicit rule > record > derivation. Derivation pairs a node to the unique unbound target under its parent's counterpart that derives in one step from its master's counterpart, and only when it is the only such source among its siblings. Ties are faults (`conflict`, `ambiguous`), never guesses. Nothing pairs by name or shape.
-- **Ax5 Coverage.** Every node that is not excluded is paired, created, or blocked by a reported fault. Creates are seeded by source id. A `none` row excludes only at the node's own (specific) name. *Law: coverage.*
+- **Ax4 Pairing.** Explicit rule > record > derivation. Derivation pairs a node to the unique unbound target under its parent's counterpart that derives in one step from its master's counterpart, and only when it is the only such source among its siblings. Ties are faults (`conflict`, `ambiguous`), never guesses. Nothing pairs by name or shape. Pair rows, like `none` rows, match only a node's specific names.
+- **Ax5 Coverage.** Every node that is not excluded is paired, created, or blocked by a reported fault. Creates are seeded by source id and carry their parts (a whole `./p` row declares a part). A `none` row excludes only at the node's own (specific) name. *Laws: coverage, part declaration.*
 - **Ax6 Ownership.** The system owns targets whose record still matches the current pairing, plus their copied members. Rules matched through a generic name (type, shared component key) write only owned targets. Claims are never written. *Laws: no clobbering, claims, rebind.*
-- **Ax7 Resolution.** Per slot: best rank wins (name position, then table index). Different values at equal rank are a `conflict`. `unset` clears. *Laws: order, precedence, retraction.*
+- **Ax7 Resolution.** Per slot: best rank wins (name position, then table index). Different values at equal rank are a `conflict`. `unset` clears. A row with an explicit target (`=t`) writes even from a node with no counterpart. *Laws: order, precedence, retraction, explicit target.*
 - **Ax8 Convergence.** μ compares values through a canonicaliser in source terms, never as raw target bytes. One apply reaches the fixpoint: the next run creates nothing, changes nothing, and still asserts every write. *Law: fixpoint through the identity backend.*
 - **Ax9 Parity.** Humans, the GUI and agents use the same commands over the same plain-data files. *Law: serialisation.*
 - **Ax10 External root of trust.** No command, agent or code change can weaken the checks. Guard changes go through the owner (see "Hard constraints").
@@ -56,9 +58,9 @@ If you are about to write a Figma node type, a Unity class id, a script GUID, a 
 ## Verifying a change
 
 - `npm test` on Node 22: legacy tests, guardrails and the kernel laws.
-- `npm run check:editor` (needs .NET 8+): compiles the engine-free editor sources at C# 9 and replays a real `sync` needs → objects transcript through them.
+- `npm run check:editor` (needs .NET 8+): compiles the engine-free editor sources at C# 9 and replays a real `sync` needs → objects transcript from each engine through them; the final leaves must match.
 - `npm run check:adapter` (needs `npm install --no-save esbuild@0.28.2` in `figma-adapter/`): the committed adapter bundle must equal a fresh build of its sources.
-- To see what a mapping does, send one JSON request to the CLI and read the answer: `node core/cli.mjs < request.json`. `sync` returns `leaves` (planned writes), `facts` and `needs`. `add` plans a generation. **Do not use `preview` to verify anything**: no editor code calls it and its output has drifted from `sync`.
+- To see what a mapping does, send one JSON request to the CLI and read the answer: `node core/cli.mjs < request.json`. `sync` returns `leaves` (planned writes), `facts` and `needs`. `add` plans a generation. **Do not use `preview` to verify anything**: only the editor's preview pane (`PrefabPreviewPane.cs`) calls it, and its output has drifted from `sync`.
 
 ## Hard constraints
 
@@ -82,9 +84,10 @@ These paths are guards: `AGENTS.md`, `CLAUDE.md`, `package.json`, `.github/`, `s
 - Vector → sprite rasterization is a separate asset pipeline. `core/` sees only opaque asset references.
 - Rule targets use an opaque `family:address` grammar. Only the Unity family has a backend; any other family is a fault until one exists.
 - Convergence is judged by a canonicaliser in μ, never by raw byte equality.
+- **Hierarchy mismatch inside an instance:** a master member with no target counterpart is created as a plain node under the paired instance, with fault `underived`. Its members are not re-attached to an ancestor (no "elide" rule).
+- **Sibling instances of one master** with no rule or record are `ambiguous`: reported, neither paired nor created. There is no ordinal fallback.
+- **Reordering existing nodes** is deferred: only new nodes get `after`.
 
 ## Open owner decisions (do not change behaviour until decided)
 
-- **Hierarchy mismatch inside an instance.** If a master member has no target counterpart, its derived members are created as plain nodes under the paired instance (fault `underived`). The alternative is an "elide" rule that skips the node and attaches its children to the nearest paired ancestor.
-- **Sibling instances of one master** with no rule or record are `ambiguous` and are neither paired nor created. Pairing them needs rows or records; there is deliberately no ordinal fallback.
-- **Reordering existing nodes.** Creates carry `after`; moving nodes that are already paired is not planned yet.
+- **Default `sync` engine.** κ (`engine: 'reconcile'`) differs from legacy by design where the axioms say so (see the differential report); switching the default is the owner's call.
