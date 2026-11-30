@@ -17,7 +17,7 @@ import { dispatch } from '../shell/cli.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 // Stage folders (AGENTS.md five-map table). Every file in them is scanned, wherever it lives.
-const STAGES = ['core', 'core/compiler', 'frontend/figma', 'backend/unity', 'shell'];
+const STAGES = ['core', 'frontend/figma', 'backend/unity', 'shell'];
 const SOURCES = STAGES.flatMap(d => (fs.existsSync(path.join(ROOT, d)) ? fs.readdirSync(path.join(ROOT, d)) : [])
   .filter(f => f.endsWith('.mjs') && !f.endsWith('.test.mjs')).map(f => `${d}/${f}`)).sort();
 // The kernel files carry no domain vocabulary at all and import nothing but each other.
@@ -68,6 +68,12 @@ test('GUARD vocabulary: only engine-mechanic type: targets (type:1 anchor, type:
   for (const f of SOURCES)
     assert.deepEqual(extra(found(source(f), /['"`](type:\d+[^'"`]*)['"`]/g), KERNEL.includes(f) ? [] : ['type:1', 'type:224']), [],
       `${f}: type targets belong in rule tables.`);
+});
+
+test('GUARD core: core/ holds only the domain-free kernel', () => {
+  assert.deepEqual(SOURCES.filter(f => f.startsWith('core/')), [...KERNEL].sort(),
+    'domain code belongs in frontend/, backend/ or shell/ (AGENTS.md five-map table)');
+  assert.ok(!fs.existsSync(path.join(ROOT, 'core', 'compiler')), 'core/compiler/ is gone; do not bring it back');
 });
 
 // Imports flow one way (Ax1): the kernel files import nothing but each other; core/ imports only

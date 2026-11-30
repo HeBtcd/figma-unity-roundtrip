@@ -10,12 +10,12 @@ Every part of the repo is one of five maps:
 
 | Map | Job | Knows the domain? | Lives in |
 |---|---|---|---|
-| λ frontend lowering | A → SourceIR: flatten overrides and inheritance into `set`/`unset` facts and `from` (derivation) edges; give every node a stable id and ordered names | A only | `figma-adapter/`, and today also `core/figma.mjs`, `model.mjs`, `session.mjs`, `identity.mjs`, `compiler/doc.mjs` |
-| ρ target adapter | B → TargetIR: nodes, parents, order, `from` edges, parts | B only | today `core/unityfile.mjs`, `view.mjs`, `compiler/yaml.mjs`, `compiler/cells.mjs`, and the editor's `Apply.cs` |
-| κ kernel | (SourceIR, TargetIR, Rules, Ownership) → Plan + Faults | **nothing** | `core/reconcile.mjs` and `core/rows.mjs` (target); `core/kernel.mjs` (legacy, being migrated) |
-| μ backend lowering | Plan → target edits: coordinate frames, value codecs, validation, diff | B only | `unity/Editor/` (`Land.cs`, companions); today also `valueAt`/`frameOf`/`composed` in `kernel.mjs` |
+| λ frontend lowering | A → SourceIR: flatten overrides and inheritance into `set`/`unset` facts and `from` (derivation) edges; give every node a stable id and ordered names | A only | `figma-adapter/`, `frontend/figma/` |
+| ρ target adapter | B → TargetIR: nodes, parents, order, `from` edges, parts | B only | `backend/unity/` (`unityfile.mjs`, `view.mjs`, `yaml.mjs`, `cells.mjs`, `ids.mjs`), and the editor's `Apply.cs` |
+| κ kernel | (SourceIR, TargetIR, Rules, Ownership) → Plan + Faults | **nothing** | `core/reconcile.mjs` and `core/rows.mjs`, and nothing else in `core/`; `shell/kernel.mjs` is the legacy kernel being migrated |
+| μ backend lowering | Plan → target edits: coordinate frames, value codecs, validation, diff | B only | `unity/Editor/` (`Land.cs`, companions), `backend/unity/value.mjs`; today also `valueAt`/`frameOf`/`composed` in `shell/kernel.mjs` |
 
-`sync` runs either the legacy kernel or κ: `core/unity-sync.mjs` is λ, ρ and μ around `core/reconcile.mjs`, selected by request `engine: 'reconcile'` or `F2U_ENGINE=reconcile`. The default is still legacy.
+`shell/` composes the stages: `cli.mjs` is the process surface. `sync` runs either the legacy kernel or κ: `shell/unity-sync.mjs` wires λ, ρ and μ around `core/reconcile.mjs`, selected by request `engine: 'reconcile'` or `F2U_ENGINE=reconcile`. The default is still legacy.
 | apply | perform the edits | B only | `unity/Editor/` |
 
 ## The reconciliation algebra
@@ -48,19 +48,19 @@ If you are about to write a Figma node type, a Unity class id, a script GUID, a 
 
 ## Never in `core/`
 
-- Project component or script GUIDs, or Unity property paths beyond the engine serialization members listed in `core/guardrails.test.mjs` (legacy files only; `reconcile.mjs` has none).
+- Project component or script GUIDs, or Unity property paths beyond the engine serialization members listed in `core/guardrails.test.mjs` (stage folders only; the kernel files have none).
 - Branches on Figma node types beyond the grandfathered entries in the guardrail allowlist.
 - Pairing heuristics that guess a counterpart from names, sibling order or shape.
 - Writing Unity assets, rasterizing, rendering, network access, or parsing Figma binaries.
 - State that outlives one command. The editor runs one process per command.
-- Imports from outside `core/` other than `node:` built-ins. The adapter is loaded only by path in `cli.mjs`.
+- Anything but the kernel: `core/` holds `reconcile.mjs` and `rows.mjs` only, and they import nothing else. Stages import one way (frontend/ and backend/ → core/; shell/ → all). The adapter is loaded only by path in `shell/cli.mjs`.
 
 ## Verifying a change
 
 - `npm test` on Node 22: legacy tests, guardrails and the kernel laws.
 - `npm run check:editor` (needs .NET 8+): compiles the engine-free editor sources at C# 9 and replays a real `sync` needs → objects transcript from each engine through them; the final leaves must match.
 - `npm run check:adapter` (needs `npm install --no-save esbuild@0.28.2` in `figma-adapter/`): the committed adapter bundle must equal a fresh build of its sources.
-- To see what a mapping does, send one JSON request to the CLI and read the answer: `node core/cli.mjs < request.json`. `sync` returns `leaves` (planned writes), `facts` and `needs`. `add` plans a generation. **Do not use `preview` to verify anything**: only the editor's preview pane (`PrefabPreviewPane.cs`) calls it, and its output has drifted from `sync`.
+- To see what a mapping does, send one JSON request to the CLI and read the answer: `node shell/cli.mjs < request.json`. `sync` returns `leaves` (planned writes), `facts` and `needs`. `add` plans a generation. **Do not use `preview` to verify anything**: only the editor's preview pane (`PrefabPreviewPane.cs`) calls it, and its output has drifted from `sync`.
 
 ## Hard constraints
 
