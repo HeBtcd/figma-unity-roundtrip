@@ -18,6 +18,12 @@ export const parseType = s => {
   return m ? { cls: Number(m[1]), script: m[2] ?? null } : null;
 };
 
+// Rule-target families this backend accepts (core/rows.mjs). A bare address is a GlobalObjectId;
+// 'type:<cls>[:<script guid>]' names a component type on the counterpart.
+export const FAMILIES = { unity: a => !!parseGid(a), type: a => !!parseType(`type:${a}`) };
+export const DEFAULT_FAMILY = 'unity';
+export const targetText = t => (t.none ? 'none' : t.family === 'type' ? `type:${t.address}` : t.address);
+
 const HEADER = /^--- !u!(\d+) &(-?\d+)( stripped)?\s*$/;
 
 export const fileModel = text => {

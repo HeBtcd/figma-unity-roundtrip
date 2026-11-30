@@ -2,19 +2,15 @@ import fs from 'node:fs';
 import { workspace, projectView, framesOf, isMasterType } from './model.mjs';
 import { cellsOf, kindOf, domainOf } from './figma.mjs';
 import { valueOf } from './value.mjs';
-import { parseGid, gidOf, GID_FILE, GID_REF, parseType, fileModel, objectOf, goOf, membersOf, parentOf, componentOn, childrenOf } from './unityfile.mjs';
+import { FAMILIES, DEFAULT_FAMILY, targetText, parseGid, gidOf, GID_FILE, GID_REF, parseType, fileModel, objectOf, goOf, membersOf, parentOf, componentOn, childrenOf } from './unityfile.mjs';
 import { fold, mintFileId } from './compiler/ids.mjs';
+import { parseRows } from './rows.mjs';
 
+// Rows are parsed once at the boundary (core/rows.mjs): a row the Unity backend cannot address
+// becomes a fault and never reaches a write.
 const rowsOf = pairs => {
-  const out = [];
-  const tables = (pairs ?? []).every(t => Array.isArray(t) && (t.length === 0 || Array.isArray(t[0]))) && (pairs ?? []).length ? pairs : [pairs ?? []];
-  tables.forEach((table, t) => { for (const p of table) {
-    if (!Array.isArray(p) || p.length !== 4 || typeof p[0] !== 'string' || typeof p[1] !== 'string'
-      || typeof p[2] !== 'string' || typeof p[3] !== 'string' || p[2] === '')
-      throw new Error(`a pair is four strings [figma, field, unity, property] with a unity target: ${JSON.stringify(p)}`);
-    out.push(Object.assign([...p], { table: t }));
-  } });
-  return out;
+  const { rows, faults } = parseRows(pairs, FAMILIES, DEFAULT_FAMILY);
+  return { rows: rows.map(r => Object.assign([r.key, r.field, targetText(r.target), r.property], { table: r.table })), faults };
 };
 
 const upper = rows => {
@@ -24,7 +20,7 @@ const upper = rows => {
 };
 
 export const contextOf = (req, opts = {}) => {
-  const rows = rowsOf(req.pairs);
+  const { rows, faults } = rowsOf(req.pairs);
   const ws = workspace({ work: req.work, docs: req.docs ?? [], fresh: req.refresh === true, adapter: opts?.adapter ?? null });
   let view = projectView(req.project, req.work, req.packages, req.refresh === true);
   const byKey = new Map();
@@ -48,7 +44,7 @@ export const contextOf = (req, opts = {}) => {
       objectsOf.get(r[2]).push(r[0]);
     }
   return {
-    req, ws, rows, byKey, unityFile, view: () => view, sourceOf: guid => view.prefabs.get(guid),
+    req, ws, rows, faults, byKey, unityFile, view: () => view, sourceOf: guid => view.prefabs.get(guid),
     held: req.objects ?? {}, unseen: new Set(), generated: new Set(req.made ?? []), memo: new Map(), objectsOf, made: new Map(),
   };
 };
@@ -352,7 +348,7 @@ export const sync = ctx => {
     leaves.push(...ls);
     facts[e.names[0].key] = Object.fromEntries(cellsOf(e.node).map(x => [x.path, x.v]));
   }
-  return { leaves, facts, needs: [...new Set([...ctx.unseen, ...leaves.map(l => l.pair[2])])] };
+  return { leaves, facts, needs: [...new Set([...ctx.unseen, ...leaves.map(l => l.pair[2])])], faults: ctx.faults ?? [] };
 };
 
 export const tree = (ctx, d) => d.index.all.filter(e => !e.internal && (e.frame != null || isMasterType(e.node))).map(e => {

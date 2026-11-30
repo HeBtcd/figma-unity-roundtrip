@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { contextOf, docsOf, tree, fields, componentsAt, sync, generate, preview } from './kernel.mjs';
-import { DECLARATIONS, cellsOf } from './figma.mjs';
+import { DECLARATIONS } from './figma.mjs';
 
 const adapterArgOf = argv => {
   const i = argv.indexOf('--adapter');
@@ -49,7 +49,6 @@ const COMMANDS = {
       names: e.names,
       fields: fields(ctx, e),
       components: componentsAt(ctx, e),
-      nodeFacts: Object.fromEntries(cellsOf(e.node).map(x => [x.path, x.v])),
     };
   },
   sync: (req, opts) => sync(contextOf(req, opts)),

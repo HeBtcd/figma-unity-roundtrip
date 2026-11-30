@@ -10,7 +10,10 @@
 //           A loaded node's subtree is loaded: `complete: false` only hides whole subtrees.
 // Rules     [[ [key, attr, target, targetAttr] ]]   (outer order = precedence)
 //           target ::= '=' targetId | '.' | './' part | 'none'
-//           ['k', '', '=t', '']  pair    ['k', '', 'none', '']  exclude    ['k', 'a', target, 'b']  write
+//           ['k', '', '=t', '']  pair    ['k', '', 'none', '']  exclude    ['k', '', './p', '']  declare part
+//           ['k', 'a', target, 'b']  write
+//           Pair and exclude rows match only a node's specific names: through a generic (shared)
+//           name they would bind or drop every node that shares it.
 // Ownership { records: [[sourceId, targetId]], claims: [[targetId, targetAttr]] }
 // Values    opaque JSON; { $ref: sourceId } is the only structure the kernel looks inside.
 //
@@ -121,18 +124,19 @@ const targetOf = (raw, faults) => {
 };
 
 const rulesOf = (raw, faults) => {
-  const pairs = new Map(), excludes = new Set(), writes = new Map();
+  const pairs = new Map(), excludes = new Set(), writes = new Map(), parts = new Map();
   const add = (m, k, v) => { if (!m.has(k)) m.set(k, []); m.get(k).push(v); };
   arr(raw).forEach((table, t) => arr(table).forEach(row => {
     const [key, attr, target, tattr] = arr(row);
     const ok = arr(row).length === 4 && [key, attr, target, tattr].every(isStr) && key !== '';
     if (ok && attr === '' && tattr === '' && target === 'none') excludes.add(key);
     else if (ok && attr === '' && tattr === '' && target.length > 1 && target[0] === '=') add(pairs, key, { table: t, target: target.slice(1) });
+    else if (ok && attr === '' && tattr === '' && target.startsWith('./') && target.length > 2) add(parts, key, { table: t, target });
     else if (ok && attr !== '' && tattr !== '' && (target === '.' || (target.startsWith('./') && target.length > 2) || (target.length > 1 && target[0] === '=')))
       add(writes, key, { table: t, attr, tattr, target });
     else faults.push({ kind: 'bad-row', row: arr(row) });
   }));
-  return { pairs, excludes, writes };
+  return { pairs, excludes, writes, parts };
 };
 
 // ---- κ -----------------------------------------------------------------------------------
@@ -176,7 +180,7 @@ export function reconcile(sourceIR, targetIR, rules, ownership) {
   const state = new Map();
   const evidence = id => {
     const s = S.nodes.get(id);
-    const explicit = matches(s, R.pairs);
+    const explicit = matches(s, R.pairs).filter(m => m.reach === 'spec');
     const live = explicit.filter(m => { if (T.nodes.has(m.row.target)) return true; missing(m.row.target, { kind: 'dead-target', source: id, target: m.row.target }); return false; });
     const best = live.reduce((b, m) => (b === null || lexLess(m.rank, b) ? m.rank : b), null);
     const targets = [...new Set(live.filter(m => sameRank(m.rank, best)).map(m => m.row.target))].sort();
@@ -230,7 +234,7 @@ export function reconcile(sourceIR, targetIR, rules, ownership) {
   const preorder = [];
   const walk = id => { preorder.push(id); for (const k of S.nodes.get(id).kids) walk(k); };
   for (const id of S.nodes.keys()) if (S.nodes.get(id).parent === null) walk(id);
-  const partsOf = s => [...new Set(matches(s, R.writes).map(m => m.row.target).filter(t => t.startsWith('./')).map(t => t.slice(2)))].sort();
+  const partsOf = s => [...new Set([...matches(s, R.writes), ...matches(s, R.parts)].map(m => m.row.target).filter(t => t.startsWith('./')).map(t => t.slice(2)))].sort();
   for (const id of preorder) {
     const s = S.nodes.get(id);
     if (!state.get(id).free) continue;
