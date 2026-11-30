@@ -248,3 +248,27 @@ test('κ sync regression (fuzz #13): a target its prefab file lacks is a missing
     assert.ok(!k.leaves.some(l => l.pair[2] === ghost));
   } finally { w.done(); }
 });
+
+test('κ sync regression (corpus n2): a nested instance the target collapses into its parent is created with an underived fault', () => {
+  // Figma: Outer wraps an instance of Inner. Unity: Outer.prefab's root IS the Inner instance (one level fewer).
+  const INNER = Hx(0xd1), OUTER = Hx(0xd2), HOST = Hx(0xd3);
+  const outerRoot = fold(['777', '1021']);
+  const anchor = gidX(1, HOST, fold(['555', outerRoot]));
+  const w = world({ fileKey: 'N2',
+    files: {
+      'Inner.prefab': [INNER, [goY({ id: 1021, name: 'Inner', rt: 1022, children: [2711] }), goY({ id: 2710, name: 'Lbl', rt: 2711, father: 1022, comps: [1818] })].join('\n')],
+      'Outer.prefab': [OUTER, instY({ id: 777, src: INNER, parent: 0, stripped: 778, strippedSrc: 1022 })],
+      'Host.prefab': [HOST, [goY({ id: 500, name: 'Screen', rt: 501, children: [556] }), instY({ id: 555, src: OUTER, parent: 501, stripped: 556, strippedSrc: fold(['777', '1022']) })].join('\n')],
+    },
+    page: [nodeD('1:0', 'FRAME', 'Screen', { children: [nodeD('1:1', 'INSTANCE', 'Outer', { componentId: '9:0', children: [
+      nodeD('I1:1;4:1', 'INSTANCE', 'Inner', { componentId: '9:1', children: [textD('I1:1;I4:1;3:1', 'DEEP')] })] })] })],
+    deps: [nodeD('9:0', 'COMPONENT', 'Outer', { componentKey: 'outer_k', children: [nodeD('4:1', 'INSTANCE', 'Inner', { componentId: '9:1', children: [textD('I4:1;3:1', 'def')] })] }),
+      nodeD('9:1', 'COMPONENT', 'Inner', { componentKey: 'inner_k', children: [textD('3:1', 'def')] })],
+    components: { '9:0': { key: 'outer_k', name: 'Outer', remote: true }, '9:1': { key: 'inner_k', name: 'Inner', remote: true } } });
+  try {
+    const pairs = [[['N2;1:0', '', gidX(1, HOST, 500), ''], ['N2;1:1', '', anchor, ''], ['outer_k', '', gidX(1, OUTER, outerRoot), ''],
+      ['inner_k', '', gidX(1, INNER, 1021), ''], ['inner_k/3:1', '', gidX(1, INNER, 2710), '']]];
+    const k = w.run('reconcile', pairs, [anchor]);
+    assert.deepEqual(k.faults.filter(f => f.kind === 'underived').map(f => f.source), ['N2;1:1;4:1']);
+  } finally { w.done(); }
+});
