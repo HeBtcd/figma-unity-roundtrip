@@ -12,7 +12,8 @@ namespace F2U
     static class Kernel
     {
         const string NodeKey = "Roundtrip.Node";
-        const int WriteTimeoutSeconds = 30;
+        const int ProcessTimeoutSeconds = 120;
+        const int PipeDrainTimeoutMilliseconds = 5000;
         static string CliKey => "Roundtrip.Cli:" + ProjectRoot;
         static string AdapterKey => "Roundtrip.Adapter:" + ProjectRoot;
         static readonly SemaphoreSlim Turn = new SemaphoreSlim(1, 1);
@@ -156,7 +157,7 @@ namespace F2U
             try
             {
                 if (wanted != null && !wanted()) return new Dictionary<string, object> { ["ok"] = false, ["superseded"] = true };
-                var answer = await Task.Run(() => Serve(node, cli, adapter, input));
+                var answer = await ServeOnce(node, cli, adapter, input);
                 Recent.Enqueue($"{command} json={written} wait={waited - written} run={clock.ElapsedMilliseconds - waited} serve in={input.Length / 1024}k");
                 while (Recent.Count > 40) Recent.Dequeue();
                 return answer;
@@ -169,142 +170,124 @@ namespace F2U
 
         public static readonly Queue<string> Recent = new Queue<string>();
 
-        static Process server;
-        static string serverKey;
-        static readonly object ServerErrorLock = new object();
-        static readonly StringBuilder ServerError = new StringBuilder();
-
-        [InitializeOnLoadMethod]
-        static void StopOnReload()
+        static Task Exited(Process process)
         {
-            AssemblyReloadEvents.beforeAssemblyReload += Stop;
-            EditorApplication.quitting += Stop;
+            if (process.HasExited) return Task.CompletedTask;
+            var done = new TaskCompletionSource<bool>();
+            process.EnableRaisingEvents = true;
+            process.Exited += (_, __) => done.TrySetResult(true);
+            if (process.HasExited) done.TrySetResult(true);
+            return done.Task;
         }
 
-        static void Stop()
+        static async Task WriteInput(Process process, byte[] bytes)
         {
-            var proc = server;
-            server = null;
-            serverKey = null;
-            if (proc == null) return;
+            await process.StandardInput.BaseStream.WriteAsync(bytes, 0, bytes.Length);
+            process.StandardInput.BaseStream.Flush();
+            process.StandardInput.Close();
+        }
+
+        static void Observe(Task task)
+        {
+            task.ContinueWith(t => { _ = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
+        }
+
+        static async Task<string> Drain(Task<string> task)
+        {
+            var done = await Task.WhenAny(task, Task.Delay(PipeDrainTimeoutMilliseconds));
+            if (done != task)
+            {
+                Observe(task);
+                return null;
+            }
+            return await task;
+        }
+
+        static string Short(string text)
+        {
+            if (text == null) return null;
+            text = text.Trim();
+            return text.Length <= 16384 ? text : text.Substring(0, 16384) + "\n...";
+        }
+
+        static void Kill(Process process)
+        {
             try
             {
-                if (!proc.HasExited) proc.Kill();
+                if (!process.HasExited) process.Kill();
             }
-            catch (InvalidOperationException) { /* already exited between HasExited and Kill */ }
+            catch (InvalidOperationException) { }
             catch (Exception ex)
             {
-                UnityEngine.Debug.LogWarning($"F2U kernel server stop failed ({ex.GetType().Name}): {ex.Message}");
-            }
-            finally
-            {
-                proc.Dispose();
+                UnityEngine.Debug.LogWarning($"F2U kernel process stop failed ({ex.GetType().Name}): {ex.Message}");
             }
         }
 
-        static void ClearServerError()
-        {
-            lock (ServerErrorLock) ServerError.Clear();
-        }
-
-        static string DrainServerError()
-        {
-            lock (ServerErrorLock)
-            {
-                var text = ServerError.ToString().Trim();
-                ServerError.Clear();
-                return text;
-            }
-        }
-
-        static Dictionary<string, object> Serve(string node, string cli, string adapter, string input)
+        static async Task<Dictionary<string, object>> ServeOnce(string node, string cli, string adapter, string input)
         {
             if (!File.Exists(cli)) return Failure("kernel", $"Kernel CLI not found at '{cli}'");
             if (!string.IsNullOrEmpty(adapter) && !File.Exists(adapter)) return Failure("adapter", $"Figma adapter bundle not found at '{adapter}'");
 
-            var newest = 0L;
-            var cliDir = Path.GetDirectoryName(cli);
-            if (!string.IsNullOrEmpty(cliDir) && Directory.Exists(cliDir))
-                foreach (var f in Directory.GetFiles(cliDir, "*.mjs", SearchOption.AllDirectories))
-                    newest = Math.Max(newest, File.GetLastWriteTimeUtc(f).Ticks);
-            if (!string.IsNullOrEmpty(adapter))
-                newest = Math.Max(newest, File.GetLastWriteTimeUtc(adapter).Ticks);
-
-            var key = node + "|" + cli + "|" + (adapter ?? "") + "|" + newest;
+            var args = string.IsNullOrEmpty(adapter)
+                ? $"\"{cli}\""
+                : $"\"{cli}\" --adapter \"{adapter}\"";
+            Process process;
             try
             {
-                if (server == null || server.HasExited || serverKey != key)
+                process = Process.Start(new ProcessStartInfo
                 {
-                    Stop();
-                    ClearServerError();
-                    var args = string.IsNullOrEmpty(adapter)
-                        ? $"\"{cli}\" --serve"
-                        : $"\"{cli}\" --serve --adapter \"{adapter}\"";
-                    server = Process.Start(new ProcessStartInfo
-                    {
-                        FileName = node,
-                        Arguments = args,
-                        UseShellExecute = false,
-                        CreateNoWindow = true,
-                        RedirectStandardInput = true,
-                        RedirectStandardOutput = true,
-                        RedirectStandardError = true,
-                        StandardOutputEncoding = Encoding.UTF8,
-                        StandardErrorEncoding = Encoding.UTF8,
-                    });
-                    server.ErrorDataReceived += (_, e) =>
-                    {
-                        if (e.Data == null) return;
-                        lock (ServerErrorLock)
-                        {
-                            if (ServerError.Length < 16384) ServerError.AppendLine(e.Data);
-                        }
-                    };
-                    server.BeginErrorReadLine();
-                    serverKey = key;
-                }
-                else
-                {
-                    ClearServerError();
-                }
-
-                var bytes = new UTF8Encoding(false).GetBytes(input + "\n");
-                var write = server.StandardInput.BaseStream.WriteAsync(bytes, 0, bytes.Length);
-                write.ContinueWith(t => { _ = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
-                if (!write.Wait(TimeSpan.FromSeconds(WriteTimeoutSeconds)))
-                {
-                    Stop();
-                    return Failure("timeout", "serve-write");
-                }
-                server.StandardInput.BaseStream.Flush();
-                var read = server.StandardOutput.ReadLineAsync();
-                if (!read.Wait(TimeSpan.FromSeconds(120)))
-                {
-                    Stop();
-                    return Failure("timeout", "serve");
-                }
-                var line = read.Result;
-                if (line == null)
-                {
-                    var err = DrainServerError();
-                    Stop();
-                    return Failure("crash", string.IsNullOrEmpty(err) ? "kernel server closed stdout" : err);
-                }
-                return Json.Parse(line).Obj() ?? Failure("crash", line);
+                    FileName = node,
+                    Arguments = args,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardInput = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    StandardOutputEncoding = Encoding.UTF8,
+                    StandardErrorEncoding = Encoding.UTF8,
+                });
             }
             catch (System.ComponentModel.Win32Exception ex)
             {
-                Stop();
                 return Failure("node", $"Unable to start Node.js ('{node}'): {ex.Message}");
             }
             catch (Exception ex)
             {
-                var err = DrainServerError();
-                Stop();
-                var detail = string.IsNullOrEmpty(err)
-                    ? $"{ex.GetType().Name}: {ex.Message}"
-                    : $"{ex.GetType().Name}: {ex.Message}\n{err}";
-                return Failure("crash", detail);
+                return Failure("crash", $"{ex.GetType().Name}: {ex.Message}");
+            }
+            if (process == null) return Failure("node", node);
+
+            using (process)
+            {
+                var stdout = process.StandardOutput.ReadToEndAsync();
+                var stderr = process.StandardError.ReadToEndAsync();
+                var bytes = new UTF8Encoding(false).GetBytes(input + "\n");
+                Observe(WriteInput(process, bytes));
+                var exited = Exited(process);
+                var timeout = Task.Delay(TimeSpan.FromSeconds(ProcessTimeoutSeconds));
+                if (await Task.WhenAny(exited, timeout) != exited)
+                {
+                    Kill(process);
+                    await Task.WhenAny(exited, Task.Delay(PipeDrainTimeoutMilliseconds));
+                    var timeoutOut = Short(await Drain(stdout));
+                    var timeoutErr = Short(await Drain(stderr));
+                    var timeoutDetail = $"kernel timed out after {ProcessTimeoutSeconds}s";
+                    if (!string.IsNullOrEmpty(timeoutErr)) timeoutDetail += "\n" + timeoutErr;
+                    if (!string.IsNullOrEmpty(timeoutOut)) timeoutDetail += "\nstdout:\n" + timeoutOut;
+                    return Failure("timeout", timeoutDetail);
+                }
+
+                var output = await Drain(stdout);
+                var error = await Drain(stderr);
+                var text = output?.Trim();
+                if (!string.IsNullOrEmpty(text))
+                {
+                    var answer = Json.Parse(text).Obj();
+                    if (answer != null) return answer;
+                }
+                if (!string.IsNullOrEmpty(error)) return Failure("crash", Short(error));
+                if (process.ExitCode != 0) return Failure("crash", $"kernel exited with code {process.ExitCode}");
+                return Failure("crash", string.IsNullOrEmpty(output) ? "kernel produced no output" : Short(output));
             }
         }
 

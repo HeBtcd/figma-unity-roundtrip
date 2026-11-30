@@ -157,7 +157,13 @@ namespace F2U
         static Task YieldFrame()
         {
             var tcs = new TaskCompletionSource<bool>();
-            EditorApplication.delayCall += () => tcs.TrySetResult(true);
+            EditorApplication.CallbackFunction tick = null;
+            tick = () =>
+            {
+                EditorApplication.update -= tick;
+                tcs.TrySetResult(true);
+            };
+            EditorApplication.update += tick;
             return tcs.Task;
         }
 
