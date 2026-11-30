@@ -102,6 +102,9 @@ function world(r) {
   for (let n = 0, m = 6 + int(r, 10); n < m; n++)
     rows[int(r, 3)].push([pick(r, keys), pick(r, ATTRS), pick(r, ['.', '.', './pa', './pb', `=${pick(r, tIds)}`]), pick(r, TATTRS)]);
   for (let n = 0, m = int(r, 3); n < m; n++) rows[int(r, 3)].push([`k:${pick(r, sIds)}`, '', 'none', '']);
+  for (let n = 0, m = int(r, 3); n < m; n++) rows[int(r, 3)].push([pick(r, keys), '', `./${pick(r, PARTS)}`, '']); // part declarations
+  const generic = keys.filter(k => !k.startsWith('k:'));
+  for (let n = 0, m = int(r, 2); n < m; n++) rows[int(r, 3)].push([pick(r, generic), '', `=${pick(r, T).id}`, '']); // pair rows on shared names
 
   const records = [];
   for (let n = 0, m = int(r, 3); n < m; n++) records.push([pick(r, sIds), chance(r, 0.3) ? 'tgone' : pick(r, T).id]);
@@ -458,6 +461,38 @@ test('LAW Ax5 coverage: every node is paired, created, excluded, or blocked by a
       assert.ok(up.some(x => blocked.has(x)), `${n.id} was silently dropped`);
     }
   });
+});
+
+test('LAW Ax4 specific pairing: a pair row matched through a generic name pairs nothing', () => {
+  let shared = 0;
+  forAll('specific pairing', 11, r => {
+    const w = world(r);
+    const S = w.S.nodes;
+    const generic = [...new Set(S.flatMap(n => n.names.filter(x => x.reach === 'gen').map(x => x.key)))];
+    const key = pick(r, generic), t = pick(r, w.T.nodes).id;
+    const more = { ...w, rules: w.rules.map((tb, i) => (i === int(r, 3) ? [...tb, [key, '', `=${t}`, '']] : tb)) };
+    if (more.rules.every((tb, i) => tb.length === w.rules[i].length)) more.rules[0] = [...more.rules[0], [key, '', `=${t}`, '']];
+    assert.equal(canon(run(more)), canon(run(w)), `pair row on generic name ${key} changed the plan`);
+    if (S.filter(n => n.names.some(x => x.key === key)).length > 1) shared++;
+  });
+  assert.ok(shared > 50, `vacuous: the generic name was shared by several nodes in only ${shared} trials`);
+});
+
+test('LAW Ax5 part declaration: a whole ./p row adds p to the node create and changes nothing else', () => {
+  let createdWithPart = 0;
+  forAll('part declaration', 12, r => {
+    const w = world(r);
+    const s = pick(r, w.S.nodes), part = 'pz';
+    const more = { ...w, rules: w.rules.map((tb, i) => (i === 0 ? [...tb, [`k:${s.id}`, '', `./${part}`, '']] : tb)) };
+    const a = run(w), b = run(more);
+    assert.equal(canon(b.faults), canon(a.faults), 'a part declaration produced or removed a fault');
+    for (const k of ['pairs', 'puts', 'clears']) assert.equal(canon(b.plan[k]), canon(a.plan[k]), `a part declaration changed ${k}`);
+    const strip = c => (c.seed === s.id ? { ...c, parts: c.parts.filter(p => p !== part) } : c);
+    assert.equal(canon(b.plan.creates.map(strip)), canon(a.plan.creates), 'a part declaration changed another create');
+    const mine = b.plan.creates.find(c => c.seed === s.id);
+    if (mine) { assert.ok(mine.parts.includes(part), 'the declared part is missing from the create'); createdWithPart++; }
+  });
+  assert.ok(createdWithPart > 20, `vacuous: the declaring node was created in only ${createdWithPart} trials`);
 });
 
 test('LAW Ax9 serialisation: κ reads and writes plain data, so a JSON round trip changes nothing', () => {
