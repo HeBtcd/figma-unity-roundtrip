@@ -11,7 +11,7 @@ import { fold, mintFileId, relKey } from './compiler/ids.mjs';
 import { valueOf } from './value.mjs';
 import { designJsonOf, open } from './session.mjs';
 import { projectView } from './model.mjs';
-import { loadAdapter } from './cli.mjs';
+import { loadAdapter, dispatch } from './cli.mjs';
 
 const HEX = '0123456789abcdef0123456789abcdef';
 const row = (r, table = 0) => Object.assign([...r], { table });
@@ -323,6 +323,46 @@ test('AGENT §2/§3: core works standalone with zero sibling scans for figma-ada
     const zipWithFig = path.join(dir, 'with-fig.zip');
     fs.writeFileSync(zipWithFig, storeZip([['design.json', '{}'], ['selection.fig', 'stub']]));
     assert.throws(() => designJsonOf(zipWithFig, path.join(dir, 'figwork')), /selection\.fig requires opts\.fig2design/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('SPEC 5.4: fields answer carries key/names/fields/components and no flat nodeFacts map', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'f2u-fields-shape-'));
+  try {
+    const proj = path.join(dir, 'proj');
+    const work = path.join(dir, 'work');
+    fs.mkdirSync(path.join(proj, 'Assets'), { recursive: true });
+    fs.mkdirSync(work, { recursive: true });
+
+    const docPath = path.join(dir, 'design.json');
+    fs.writeFileSync(docPath, JSON.stringify({
+      _origin: { fileKey: 'FIELDS54' },
+      document: {
+        id: '0:0', type: 'DOCUMENT', name: 'Doc',
+        children: [{
+          id: '0:1', type: 'CANVAS', name: 'P1',
+          children: [{
+            id: '7:1', type: 'FRAME', name: 'Root', visible: true,
+            size: { x: 10, y: 20 },
+            transform: { m00: 1, m01: 0, m02: 0, m10: 0, m11: 1, m12: 0 },
+            children: [],
+          }],
+        }],
+      },
+    }));
+
+    const ans = dispatch({ command: 'fields', project: proj, work, docs: [docPath], pairs: [], node: '7:1' });
+    assert.equal(ans.ok, true, ans.error);
+    assert.equal(typeof ans.key, 'string');
+    assert.ok(Array.isArray(ans.names) && ans.names.length > 0, 'names lattice present');
+    assert.ok(Array.isArray(ans.fields) && ans.fields.length > 0, 'per-cell fields present');
+    assert.ok(ans.fields.every(f => typeof f.path === 'string' && 'value' in f && Array.isArray(f.pairs) && Array.isArray(f.refs)),
+      'field entries keep path/value/pairs/refs shape');
+    assert.ok(ans.components && typeof ans.components === 'object' && typeof ans.components.kind === 'string',
+      'component decision present');
+    assert.ok(!('nodeFacts' in ans), 'fields answer must not serialize a flat nodeFacts map');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
