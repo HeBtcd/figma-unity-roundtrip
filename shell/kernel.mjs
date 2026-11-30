@@ -104,12 +104,16 @@ export const corr = (ctx, e) => {
   try { return corrOf(ctx, e, cutBefore); } finally { active.delete(e); }
 };
 const corrOf = (ctx, e, cutBefore) => {
-  let out = null;
-  for (const n of e.names) {
-    if (!defines(ctx, e, n)) continue;
-    const r = rowsAt(ctx, n.key).find(r => whole(r) && isObject(ctx, r[2]));
-    if (r) { out = { unity: r[2], pair: r }; break; }
-  }
+  // A rule at any name outranks a record at any name (SPEC I-E12); derivation comes last.
+  const named = record => {
+    for (const n of e.names) {
+      if (!defines(ctx, e, n)) continue;
+      const r = rowsAt(ctx, n.key).find(r => whole(r) && (r.table === ctx.recordTable) === record && isObject(ctx, r[2]));
+      if (r) return { unity: r[2], pair: r };
+    }
+    return null;
+  };
+  let out = named(false) ?? named(true);
   if (!out)
     for (const n of e.names) {
       if (n.at !== 'component' || !n.key.includes('/')) continue;
