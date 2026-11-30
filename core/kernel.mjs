@@ -129,15 +129,25 @@ const structuralIn = (ctx, rootUnity, path) => {
   return pick ? emit(pick.g) : null;
 };
 
-export const corr = (ctx, e, depth = 0) => {
+// Recursion follows master-member and scope-root edges. It stops only on a cycle (a node already
+// on the active path), never at a depth. An answer computed while a cycle was cut short depends on
+// where the query started, so it is not memoized (finding #1).
+export const corr = (ctx, e) => {
   if (ctx.memo.has(e)) return ctx.memo.get(e);
+  const active = (ctx.active ??= new Set());
+  if (active.has(e)) { ctx.cut = (ctx.cut ?? 0) + 1; return null; }
+  active.add(e);
+  const cutBefore = ctx.cut ?? 0;
+  try { return corrOf(ctx, e, cutBefore); } finally { active.delete(e); }
+};
+const corrOf = (ctx, e, cutBefore) => {
   let out = null;
   for (const n of e.names) {
     if (!defines(ctx, e, n)) continue;
     const r = rowsAt(ctx, n.key).find(r => whole(r) && isObject(ctx, r[2]));
     if (r) { out = { unity: r[2], pair: r }; break; }
   }
-  if (!out && depth < 8)
+  if (!out)
     for (const n of e.names) {
       if (n.at !== 'component' || !n.key.includes('/')) continue;
       const token = n.token ?? tokenOf(n.key);
@@ -146,30 +156,31 @@ export const corr = (ctx, e, depth = 0) => {
       const def = ctx.ws.authoritative.get(token);
       const m = def && memberOfDef(def, n.key);
       const memberUnity = m && m !== e
-        ? corr(ctx, m, depth + 1)?.unity ?? null
+        ? corr(ctx, m)?.unity ?? null
         : !m ? rowsAt(ctx, n.key).find(r => whole(r) && isObject(ctx, r[2]))?.[2] ?? null : null;
       if (!memberUnity) continue;
-      const cb = corr(ctx, b, depth + 1);
+      const cb = corr(ctx, b);
       const hit = cb ? correspond(ctx, memberUnity, cb.unity) : null;
       if (hit) { out = { unity: hit, pair: null }; break; }
     }
-  if (!out && depth < 8)
+  if (!out)
     for (const n of e.names) {
       if (n.at !== 'component') continue;
       const token = n.token ?? tokenOf(n.key);
       const root = scopeRoot(e, token);
       if (!root || root === e) continue;
-      const cr = corr(ctx, root, depth + 1);
+      const cr = corr(ctx, root);
       if (!cr) continue;
       const hit = structuralIn(ctx, cr.unity, pathOf(root, e));
       if (hit) { out = { unity: hit, pair: null }; break; }
     }
-  ctx.memo.set(e, out);
+  if ((ctx.cut ?? 0) === cutBefore) ctx.memo.set(e, out);
   return out;
 };
 
-const memberIn = (ctx, guid, anchor, want, wantFid, depth = 0) => {
-  const f = depth < 8 ? ctx.unityFile(guid)?.model : null;
+// Nested prefab sources are followed until a file repeats on the path (a corrupt cycle).
+const memberIn = (ctx, guid, anchor, want, wantFid, seen = new Set()) => {
+  const f = seen.has(guid) ? null : ctx.unityFile(guid)?.model;
   if (!f) return null;
   for (const [id, b] of f.blocks) {
     if (b.cls !== 1001 || b.stripped) continue;
@@ -177,7 +188,7 @@ const memberIn = (ctx, guid, anchor, want, wantFid, depth = 0) => {
     const member = `${BigInt.asUintN(64, BigInt(anchor) ^ BigInt(id)) & 0x7fffffffffffffffn}`;
     if (!src || !ctx.sourceOf(src)?.objects?.has(member)) continue;
     if (src === want) return fold([id, wantFid]);
-    const inner = memberIn(ctx, src, member, want, wantFid, depth + 1);
+    const inner = memberIn(ctx, src, member, want, wantFid, new Set([...seen, guid]));
     if (inner != null) return fold([id, inner]);
   }
   return null;
