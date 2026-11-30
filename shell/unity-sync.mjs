@@ -21,7 +21,7 @@
 import { reconcile } from '../core/reconcile.mjs';
 import { cellsOf, domainOf } from '../frontend/figma/figma.mjs';
 import { isMasterType } from './model.mjs';
-import { parseGid, gidOf, GID_FILE, parseType, objectOf, childrenOf, parentOf } from '../backend/unity/unityfile.mjs';
+import { parseGid, gidOf, GID_FILE, parseType, objectOf, childrenOf, parentOf, membersOf } from '../backend/unity/unityfile.mjs';
 import { fold } from '../backend/unity/ids.mjs';
 import { prefabInstanceRoot, isObject, defines, whole, valueAt, memberOfDef, NONE } from './kernel.mjs';
 
@@ -151,6 +151,20 @@ function targetOf(ctx, seeds) {
       const g = { type: GID_FILE, guid, object: id, prefab: '0' };
       if (!parentOf(f, g, ctx.sourceOf)) visit(g, null, order++);
     }
+    // A prefab whose root is a PrefabInstance (a variant, or a file that is just a nested
+    // instance): its roots are the source prefab's roots, seen as members of that instance.
+    for (const [id, b] of f.blocks) {
+      if (b.cls !== 1001 || b.stripped) continue;
+      const inst = membersOf(f, id)?.members;
+      const parent = inst?.m_Modification?.m_TransformParent?.$ref;
+      const src = inst?.m_SourcePrefab?.guid;
+      if ((parent != null && `${parent}` !== '0') || !src) continue;
+      loadFile(src);
+      for (const n of [...nodes.values()]) {
+        const p = parseGid(n.id);
+        if (p?.guid === src && n.parent === null) visit({ type: GID_FILE, guid, object: p.object, prefab: id }, null, order++);
+      }
+    }
     for (const s of sources) loadFile(s);
   };
 
@@ -241,9 +255,11 @@ export function syncReconcile(ctx) {
 
   const leaves = [];
   const facts = {};
+  // sync never creates: a write aimed at a planned create waits for `add`, and says so.
+  const waiting = new Set();
   for (const p of out.plan.puts) {
     const target = p.target.node;
-    if (target === undefined) continue;
+    if (target === undefined) { waiting.add(p.target.seed); continue; }
     const [sid, attr] = p.by[0];
     const e = S.byId.get(sid);
     const declared = e && declaredOf(sid, attr, p.attr, target);
@@ -258,7 +274,7 @@ export function syncReconcile(ctx) {
   return {
     leaves, facts,
     needs: [...new Set([...ctx.unseen, ...out.needs, ...leaves.map(l => l.pair[2])])],
-    faults: [...(ctx.faults ?? []), ...out.faults],
+    faults: [...(ctx.faults ?? []), ...out.faults, ...[...waiting].sort().map(source => ({ kind: 'awaits-create', source }))],
     pairs: out.plan.pairs,
   };
 }

@@ -82,3 +82,154 @@ test('κ sync (Ax7): one leaf per slot, from the best-ranked row; legacy emitted
     assert.ok(kappa.some(x => JSON.parse(x)[1][0] === 'btn/3:1' && JSON.parse(x)[1][2] === dropped[0][1][2]));
   } finally { fs.rmSync(f.dir, { recursive: true, force: true }); }
 });
+
+// ---- regressions found by differential testing (κ vs legacy) -----------------------------------
+const TMPG = 'f4688fdb7df04437aeb418b961361dc5';
+const Hx = n => n.toString(16).padStart(32, '0');
+const gidX = (t, guid, obj, prefab = '0') => `GlobalObjectId_V1-${t}-${guid}-${obj}-${prefab}`;
+const YH = ['%YAML 1.1', '%TAG !u! tag:unity3d.com,2011:'];
+const goY = ({ id, name, rt, children = [], father = 0, comps = [] }) => [
+  `--- !u!1 &${id}`, 'GameObject:', `  m_Name: ${name}`, '  m_Component:', `  - component: {fileID: ${rt}}`, ...comps.map(c => `  - component: {fileID: ${c}}`),
+  `--- !u!224 &${rt}`, 'RectTransform:', `  m_GameObject: {fileID: ${id}}`, `  m_Father: {fileID: ${father}}`,
+  ...(children.length ? ['  m_Children:', ...children.map(c => `  - {fileID: ${c}}`)] : ['  m_Children: []']),
+  ...comps.flatMap(c => [`--- !u!114 &${c}`, 'MonoBehaviour:', `  m_GameObject: {fileID: ${id}}`, `  m_Script: {fileID: 11500000, guid: ${TMPG}, type: 3}`]),
+].join('\n');
+const instY = ({ id, src, parent, stripped, strippedSrc }) => [
+  `--- !u!1001 &${id}`, 'PrefabInstance:', `  m_SourcePrefab: {fileID: 100100000, guid: ${src}, type: 3}`,
+  '  m_Modification:', `    m_TransformParent: {fileID: ${parent}}`, '    m_Modifications: []',
+  `--- !u!224 &${stripped} stripped`, 'RectTransform:', `  m_CorrespondingSourceObject: {fileID: ${strippedSrc}, guid: ${src}, type: 3}`, `  m_PrefabInstance: {fileID: ${id}}`,
+].join('\n');
+const nodeD = (id, type, name, extra = {}) => ({ id, type, name, size: { x: 50, y: 20 }, transform: { m00: 1, m01: 0, m02: 1, m10: 0, m11: 1, m12: 2 }, children: [], ...extra });
+const textD = (id, chars, extra = {}) => nodeD(id, 'TEXT', 'Lbl', { textData: { characters: chars }, fontSize: 16, ...extra });
+
+// Runs an engine through the editor's needs -> objects rounds; `store` answers object requests.
+const world = ({ fileKey, page, deps = [], components = {}, files = {}, store = {} }) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'f2u-kreg-'));
+  const proj = path.join(dir, 'proj'), work = path.join(dir, 'work'), doc = path.join(dir, 'design.json');
+  fs.mkdirSync(path.join(proj, 'Assets'), { recursive: true }); fs.mkdirSync(work, { recursive: true });
+  for (const [name, [guid, text]] of Object.entries(files)) {
+    fs.writeFileSync(path.join(proj, 'Assets', name), [...YH, text].join('\n') + '\n');
+    fs.writeFileSync(path.join(proj, 'Assets', `${name}.meta`), `fileFormatVersion: 2\nguid: ${guid}\n`);
+  }
+  fs.writeFileSync(doc, JSON.stringify({ _origin: { fileKey }, document: { id: '0:0', type: 'DOCUMENT', name: 'Doc', children: [
+    { id: '0:1', type: 'CANVAS', name: 'Page', children: page },
+    { id: '0:dependencies', type: 'CANVAS', name: 'Dependencies', internalOnly: true, children: deps }] }, components }));
+  const run = (engine, pairs, made = []) => {
+    const objects = {};
+    const ask = () => dispatch({ command: 'sync', project: proj, work, docs: [doc], pairs, made, objects, refresh: true, engine });
+    let a = ask();
+    for (let round = 0; round < 4; round++) {
+      const want = [...(a.needs ?? []), ...(a.leaves ?? []).map(l => l.pair[2])].filter(id => !(id in objects));
+      if (!want.length) break;
+      for (const id of want) objects[id] = store[id] ?? null;
+      a = ask();
+    }
+    assert.equal(a.ok, true, a.error);
+    return a;
+  };
+  const leaves = a => a.leaves.map(l => JSON.stringify([l.at, l.pair, l.value, l.box ?? null])).sort();
+  const once = (engine, pairs, objects, made = []) => dispatch({ command: 'sync', project: proj, work, docs: [doc], pairs, made, objects, refresh: true, engine });
+  return { run, once, leaves, done: () => fs.rmSync(dir, { recursive: true, force: true }) };
+};
+
+test('κ sync regression (corpus U1): a prefab rooted at a PrefabInstance (variant) contributes its members', () => {
+  const BASE = Hx(0xf1), VAR = Hx(0xf2), HOST = Hx(0xf3);
+  const varRoot = fold(['777', '1021']);
+  const anchor = gidX(1, HOST, fold(['555', varRoot]));
+  const w = world({ fileKey: 'V1',
+    files: {
+      'Base.prefab': [BASE, [goY({ id: 1021, name: 'Base', rt: 1022, children: [2711] }), goY({ id: 2710, name: 'Lbl', rt: 2711, father: 1022, comps: [1818] })].join('\n')],
+      'Variant.prefab': [VAR, instY({ id: 777, src: BASE, parent: 0, stripped: 778, strippedSrc: 1022 })],
+      'Host.prefab': [HOST, [goY({ id: 500, name: 'Screen', rt: 501, children: [556] }), instY({ id: 555, src: VAR, parent: 501, stripped: 556, strippedSrc: fold(['777', '1022']) })].join('\n')],
+    },
+    page: [nodeD('1:0', 'FRAME', 'Screen', { children: [nodeD('1:1', 'INSTANCE', 'Var', { componentId: '9:0', children: [textD('I1:1;3:1', 'VARIANT')] })] })],
+    deps: [nodeD('9:0', 'COMPONENT', 'Var', { componentKey: 'var_k', children: [textD('3:1', 'def')] })],
+    components: { '9:0': { key: 'var_k', name: 'Var', remote: true } } });
+  try {
+    const pairs = [[['V1;1:0', '', gidX(1, HOST, 500), ''], ['V1;1:1', '', anchor, ''], ['var_k', '', gidX(1, VAR, varRoot), ''],
+      ['var_k/3:1', '', gidX(1, VAR, fold(['777', '2710'])), '']], [['TEXT', 'textData.characters', `type:114:${TMPG}`, 'm_text']]];
+    const k = w.leaves(w.run('reconcile', pairs, [anchor]));
+    assert.ok(k.some(x => x.includes('VARIANT')), 'the variant member received no write');
+    assert.deepEqual(k, w.leaves(w.run('legacy', pairs, [anchor])));
+  } finally { w.done(); }
+});
+
+test('κ sync regression (corpus U2): a write held back for a planned create is reported, not dropped silently', () => {
+  const SRC = Hx(0x1a), HOST = Hx(0x2b);
+  const anchor = gidX(1, HOST, fold(['555', '1021']));
+  const w = world({ fileKey: 'U2',
+    files: {
+      'Src.prefab': [SRC, [goY({ id: 1021, name: 'Btn', rt: 1022, children: [2811] }), goY({ id: 2810, name: 'Wrap', rt: 2811, father: 1022, children: [2711] }),
+        goY({ id: 2710, name: 'Lbl', rt: 2711, father: 2811, comps: [1818] })].join('\n')],
+      'Host.prefab': [HOST, [goY({ id: 500, name: 'Screen', rt: 501, children: [556] }), instY({ id: 555, src: SRC, parent: 501, stripped: 556, strippedSrc: 1022 })].join('\n')],
+    },
+    page: [nodeD('1:0', 'FRAME', 'Screen', { children: [nodeD('1:1', 'INSTANCE', 'Btn', { componentId: '9:0', children: [
+      nodeD('I1:1;3:0', 'FRAME', 'Wrap', { children: [textD('I1:1;3:1', 'DEEP')] })] })] })],
+    deps: [nodeD('9:0', 'COMPONENT', 'Btn', { componentKey: 'btn_k', children: [nodeD('3:0', 'FRAME', 'Wrap', { children: [textD('3:1', 'def')] })] })],
+    components: { '9:0': { key: 'btn_k', name: 'Btn', remote: true } } });
+  try {
+    const pairs = [[['U2;1:0', '', gidX(1, HOST, 500), ''], ['U2;1:1', '', anchor, ''], ['btn_k', '', gidX(1, SRC, 1021), ''],
+      ['btn_k/3:1', '', gidX(1, SRC, 2710), ''], ['btn_k/3:1', 'textData.characters', gidX(1, SRC, 1818), 'm_text']]];
+    const a = w.run('reconcile', pairs, [anchor]);
+    assert.deepEqual(a.faults.filter(f => f.source?.startsWith('U2;1:1;')).map(f => [f.kind, f.source]).sort(),
+      [['awaits-create', 'U2;1:1;3:1'], ['underived', 'U2;1:1;3:0']]);
+  } finally { w.done(); }
+});
+
+const SCENE = 'c'.repeat(32);
+const sceneW = (store, fileKey = 'S1') => world({ fileKey, store,
+  page: [nodeD('7:1', 'FRAME', 'Panel', { children: [textD('7:2', 'hi')] })] });
+
+test('κ sync regression (boundary U2): an unscripted MonoBehaviour is reached by a type:114 row', () => {
+  const store = { [gidX(2, SCENE, 110)]: { comps: [{ cls: 224, object: '112' }, { cls: 114, object: '113' }] } };
+  const w = sceneW(store);
+  try {
+    const pairs = [[['S1;7:2', '', gidX(2, SCENE, 110), ''], ['S1;7:2', 'textData.characters', 'type:114', 'm_text']]];
+    const k = w.run('reconcile', pairs);
+    assert.deepEqual(w.leaves(k), w.leaves(w.run('legacy', pairs)));
+    assert.equal(k.leaves.length, 1);
+    assert.ok(!k.faults.some(f => f.kind === 'missing-part'));
+  } finally { w.done(); }
+});
+
+test('κ sync regression (boundary U3): an object whose components are unknown is asked for, not faulted', () => {
+  const w = sceneW({});
+  try {
+    const pairs = [[['S1;7:2', '', gidX(2, SCENE, 110), ''], ['S1;7:2', 'textData.characters', `type:114:${TMPG}`, 'm_text']]];
+    const objects = { [gidX(2, SCENE, 110)]: { parent: null } };
+    const k = w.once('reconcile', pairs, objects);
+    assert.equal(k.ok, true, k.error);
+    assert.ok(k.needs.includes(gidX(2, SCENE, 110)), 'the object was not requested');
+    assert.ok(!k.faults.some(f => f.kind === 'missing-part'));
+  } finally { w.done(); }
+});
+
+test('κ sync regression (boundary U1): scene prefab-instance members take components from held facts', () => {
+  const SRC = 'a'.repeat(32), PI = '900';
+  const at = obj => gidX(2, SCENE, obj, PI);
+  const store = { [at(1021)]: { parent: null, source: SRC, comps: [{ cls: 224, object: '1022' }] },
+    [at(2710)]: { parent: at(1021), comps: [{ cls: 224, object: '2711' }, { cls: 114, object: '9999', script: TMPG }] } };
+  const w = world({ fileKey: 'H1', store,
+    files: { 'Src.prefab': [SRC, [goY({ id: 1021, name: 'Btn', rt: 1022, children: [2711] }), goY({ id: 2710, name: 'Lbl', rt: 2711, father: 1022, comps: [1818] })].join('\n')] },
+    page: [nodeD('9:1', 'FRAME', 'Box', { children: [nodeD('9:2', 'INSTANCE', 'Btn', { componentId: '20:0', children: [textD('I9:2;3:1', 'HELLO')] })] })],
+    deps: [nodeD('20:0', 'COMPONENT', 'Btn', { componentKey: 'btn', children: [textD('3:1', 'def')] })],
+    components: { '20:0': { key: 'btn', name: 'Btn', remote: true } } });
+  try {
+    const pairs = [[['H1;9:2', '', at(1021), ''], ['btn', '', gidX(1, SRC, 1021), ''], ['btn/3:1', '', gidX(1, SRC, 2710), ''],
+      ['H1;9:2;3:1', 'textData.characters', `type:114:${TMPG}`, 'm_text']]];
+    const k = w.leaves(w.run('reconcile', pairs, [at(1021)]));
+    assert.ok(k.some(x => x.includes(at(9999))), 'the held component override was ignored');
+    assert.deepEqual(k, w.leaves(w.run('legacy', pairs, [at(1021)])));
+  } finally { w.done(); }
+});
+
+test('κ sync regression (fuzz F1): a reference row on a node without a counterpart emits no empty $ref', () => {
+  const store = { [gidX(2, SCENE, 100)]: { comps: [] }, [gidX(2, SCENE, 300)]: { comps: [{ cls: 114, object: '301', script: TMPG }] } };
+  const w = sceneW(store, 'F1');
+  try {
+    // 7:2 has no counterpart (κ plans a create); its reference row names an explicit target.
+    const pairs = [[['F1;7:1', '', gidX(2, SCENE, 100), ''], ['F1;7:2', '', gidX(2, SCENE, 300), 'm_Target']]];
+    const k = w.run('reconcile', pairs);
+    for (const l of k.leaves) assert.ok(!(l.value && typeof l.value === 'object' && '$ref' in l.value && l.value.$ref == null), JSON.stringify(l));
+  } finally { w.done(); }
+});
