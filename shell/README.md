@@ -1,6 +1,6 @@
-# core kernel reference
+# shell: legacy kernel and CLI reference
 
-`core/` is a dependency-free Node ESM kernel. Its public process surface is `core/cli.mjs`; `core/export.mjs` is a separate document-dump utility. The kernel reads Figma export files and Unity YAML from disk, but it never writes Unity assets. It answers JSON requests containing `project`, `work`, `docs`, `pairs`, `records`, `made`, and `command` (`status`, `tree`, `fields`, `sync`, `add`, or `preview`).
+`shell/` holds the CLI, the legacy kernel (`kernel.mjs`) and the κ sync path (`unity-sync.mjs`); the domain-free kernel is `core/reconcile.mjs`. Together they are a dependency-free Node ESM process. Its public process surface is `shell/cli.mjs`; `frontend/figma/export.mjs` is a separate document-dump utility. The kernel reads Figma export files and Unity YAML from disk, but it never writes Unity assets. It answers JSON requests containing `project`, `work`, `docs`, `pairs`, `records`, `made`, and `command` (`status`, `tree`, `fields`, `sync`, `add`, or `preview`).
 
 ## Process and request surface
 

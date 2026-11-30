@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { inGenerated } from './kernel.mjs';
+import { inGenerated } from '../shell/kernel.mjs';
 
 const ROOT = 'GlobalObjectId_V1-1-aaaa0000000000000000000000000000-1001-0';
 const MEMBER = 'GlobalObjectId_V1-1-aaaa0000000000000000000000000000-2002-0';

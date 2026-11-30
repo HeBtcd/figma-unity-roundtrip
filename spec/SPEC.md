@@ -34,7 +34,7 @@ This ordering governs authority and dependency direction—it does not suppress 
 
 ### 3.1 Kernel and Model Invariants
 
-- **I-K1 Creation ownership and field-domain encapsulation.** `inGenerated(ctx, u)` tests direct membership in `ctx.generated` (`core/kernel.mjs`). `typeRuleAllowed(ctx, e, unity, field)` gates type-level fallback by Figma field domain (`domainOf` in `core/figma.mjs`):
+- **I-K1 Creation ownership and field-domain encapsulation.** `inGenerated(ctx, u)` tests direct membership in `ctx.generated` (`shell/kernel.mjs`). `typeRuleAllowed(ctx, e, unity, field)` gates type-level fallback by Figma field domain (`domainOf` in `frontend/figma/figma.mjs`):
   - `placement`: `name`, `visible`, `transform.m00`..`transform.m12`, `size.x`, `size.y`
   - `content`: `textData.characters`
   - `structure`: all other fields (e.g. `fillPaints`, `fontSize`, `layoutMode`, `cornerRadius`)
@@ -74,7 +74,7 @@ This ordering governs authority and dependency direction—it does not suppress 
 - **MonoScript filename binding.** Unity binds a `ScriptableSingleton` script reference only when the class name matches its `.cs` filename (`RoundtripSettings` lives in `RoundtripSettings.cs`, serialized to `ProjectSettings/Roundtrip.asset`).
 - **Undo of generated files.** Because Unity Undo cannot track filesystem creation/deletion, generation undo parks prefabs/folders/meta files under `Library/RoundtripUndone/<group>/` and redo restores them; the parking directory clears once per editor session via `SessionState`.
 - **ScriptableSingleton resave.** Undoing a `ScriptableSingleton` restores memory without marking the asset dirty; `RoundtripSettings` re-saves on every `Undo.undoRedoPerformed`.
-- **64-bit fileIDs in JavaScript.** Unity fileIDs are signed 64-bit integers that can exceed `Number.MAX_SAFE_INTEGER`. Both `core/unityfile.mjs` and `core/compiler/yaml.mjs` preserve `fileID` and `guid` values as strings; other integer scalars convert to JS numbers only when `Number.isSafeInteger`. Minted fileIDs are masked to nonzero positive int63.
+- **64-bit fileIDs in JavaScript.** Unity fileIDs are signed 64-bit integers that can exceed `Number.MAX_SAFE_INTEGER`. Both `backend/unity/unityfile.mjs` and `backend/unity/yaml.mjs` preserve `fileID` and `guid` values as strings; other integer scalars convert to JS numbers only when `Number.isSafeInteger`. Minted fileIDs are masked to nonzero positive int63.
 - **Nested prefab member XOR folding.** Nested prefab member fileIDs follow `(prefabInstanceFileID XOR sourceObjectFileID) & 0x7fffffffffffffff`, folded hop-by-hop across nesting levels. The folded `GlobalObjectId_V1-1-<guid>-<folded>-0` form is a shared kernel/editor convention resolved through `MemberMap`.
 - **Live scene-object facts.** Unsaved or scene-instantiated objects (type-2 gids) cannot be read completely from `.unity`/`.prefab` files on disk, making editor-supplied `objects` facts and `needs` roundtrips mandatory.
 - **Stripped YAML blocks.** A `stripped` block in Unity YAML carries identity through `m_CorrespondingSourceObject` and `m_PrefabInstance`; prefab variants inherit their root from source when no local parent exists.
@@ -85,15 +85,15 @@ This ordering governs authority and dependency direction—it does not suppress 
 
 ### 4.2 Kernel Process Model
 
-- **One process per command.** `core/cli.mjs` reads all stdin as one JSON request and writes one JSON response (`{ok:true,...}` or `{ok:false,error}`). The editor starts a fresh process for every command (`Kernel.ServeOnce`); there is no persistent server.
+- **One process per command.** `shell/cli.mjs` reads all stdin as one JSON request and writes one JSON response (`{ok:true,...}` or `{ok:false,error}`). The editor starts a fresh process for every command (`Kernel.ServeOnce`); there is no persistent server.
 - **Timeouts and serialization.** `Kernel.cs` serializes requests through a `SemaphoreSlim` (`Turn`), enforces a 30 s async write timeout (`WriteTimeoutSeconds = 30`) and 120 s read timeout, and kills the process on timeout. `RenderIr` runs `render/figma-render.mjs` per call with a 30 s timeout and mtime+frameId caching.
-- **Single-workspace memo.** `core/model.mjs` keeps a single-entry workspace memo keyed by work directory and document stamps; refreshing or switching inputs rebuilds the workspace.
+- **Single-workspace memo.** `shell/model.mjs` keeps a single-entry workspace memo keyed by work directory and document stamps; refreshing or switching inputs rebuilds the workspace.
 - **Sanitized error paths.** `ENOENT` errors reduce to `missing file: <basename>` by default; setting `F2U_DEBUG` returns full stack traces.
 
 ### 4.3 Figma, TextMeshPro, and Deterministic Render
 
 - **Figma identity.** `.fig` node IDs use `sessionID:localID` with `0xffffffff` as unset. Dependency-canvas/internal/orphan nodes carrying `componentKey` are treated as remote library components; synthetic master canvas ID is `0:dependencies`; instance segment `I` prefixes not followed by `:` are stripped.
-- **REST override preservation.** `core/session.mjs` re-applies `overrides[].overriddenFields` (including `characters` → `textData` coupling) after `resolveDesign`.
+- **REST override preservation.** `frontend/figma/session.mjs` re-applies `overrides[].overriddenFields` (including `characters` → `textData` coupling) after `resolveDesign`.
 - **Paint stack ordering.** Figma paints composite bottom-to-top; `fillPaints.N` addresses single layer `N` (0 at the bottom).
 - **TextMeshPro rich-text mapping.** Uppercase, lowercase, underline, and strikethrough map to TMP tags (`TITLE`/`SMALL_CAPS` are unsupported); pixel letter spacing emits raw `cspace`, percent emits `em` (`value / 100`), and literal `<` escapes to `<noparse><</noparse>`. Enum writes target exact TMP member names (`Normal`, `NoWrap`, `Left`/`Center`/`Right`/`Justified`, `Top`/`Middle`/`Bottom`).
 - **Render determinism.** `render/figma-render.mjs` and `render/ir-to-uitk.mjs` produce byte-identical output for identical input bytes: no clock, randomness, or filesystem ordering; recursively sorted object keys; IR numbers fixed to `1e-6` and C# literals fixed to `1e-4` with `-0` normalized.
@@ -125,7 +125,7 @@ This ordering governs authority and dependency direction—it does not suppress 
 - **Upsert semantics (`SameSlot`):** Adding a row removes any existing row occupying the same `(figmaKey, field, property)` slot (and matching object-target-ness for whole rows).
 - **Deterministic fileID minting:** `mintFileId` hashes seed strings `instance:<guid>/<key>`, `copy:<guid>/<key>`, or `plain:<parentGuid>/<key>` via SHA-256 truncated to nonzero positive int63, keeping regeneration IDs stable.
 - **Built-in template vocabulary:** `unity/Templates/default.json` uses native Figma types only (no synthetic pseudo-types), referencing standard uGUI `Image` (`fe87c0e1cc204ed48ad3b37840f39efc`) and TextMeshPro `TMP_Text` (`f4688fdb7df04437aeb418b961361dc5`). Fan-out rules such as `transform.m00` → (`m_LocalEulerAnglesHint.z`, `m_LocalRotation`, `m_LocalScale.x`) and `fillPaints` → (`m_Color`, `m_Enabled`, `m_Sprite`) emit independently.
-- **Versioned caches:** `core/view.mjs` persists `view-metas.json` (`v: 2`) and per-prefab caches (`PREFAB_CACHE_V = 2`) under `Library/Roundtrip`; extracted documents live under `<sanitized-name-max-48>-<fnv1a32>`. Any prefab change evicts the cross-linked prefab expansion cache globally.
+- **Versioned caches:** `backend/unity/view.mjs` persists `view-metas.json` (`v: 2`) and per-prefab caches (`PREFAB_CACHE_V = 2`) under `Library/Roundtrip`; extracted documents live under `<sanitized-name-max-48>-<fnv1a32>`. Any prefab change evicts the cross-linked prefab expansion cache globally.
 
 ### 5.3 Geometry and Value Conversion
 
@@ -134,7 +134,7 @@ This ordering governs authority and dependency direction—it does not suppress 
 - **Top-left template anchor:** Built-in generation templates use `anchorMin = anchorMax = pivot = (0, 1)` to align with Figma's y-down coordinate origin.
 - **Placement solver:** RectTransform placement computes through real throwaway `f2u-parent`/`f2u-rect`/`f2u-plain` objects in a preview scene so Unity's own anchor/pivot math applies; values round to 4 decimal places. `m_LocalPosition` and `m_AnchoredPosition` are distinct and not interchangeable.
 - **Rotation and mirroring:** 2×2 affine matrices decompose via `atan2`; negative determinant marks horizontal mirroring (`scale.x = -1`).
-- **Figma field-kind vocabulary (`core/figma.mjs`):** `paints`, `string`, `text.figma`, `bool`, `unit01`, `unit`, `rotation`, `px.left`, `px.top`, `px.width`, `px.height`, `px.font`, `font.name`, `ref.component`, `autoresize`, `align.h`, `align.v`, `styleids`, `styletable`, `text.runs`, and `any`.
+- **Figma field-kind vocabulary (`frontend/figma/figma.mjs`):** `paints`, `string`, `text.figma`, `bool`, `unit01`, `unit`, `rotation`, `px.left`, `px.top`, `px.width`, `px.height`, `px.font`, `font.name`, `ref.component`, `autoresize`, `align.h`, `align.v`, `styleids`, `styletable`, `text.runs`, and `any`.
 
 ### 5.4 Kernel/Editor RPC and Sync Loop
 
@@ -163,7 +163,7 @@ This ordering governs authority and dependency direction—it does not suppress 
 ## 6. Design Rationale and Rejected Approaches
 
 1. **No display-time validation.** Re-validating gids or properties during UI rendering creates a second truth path that can diverge from `Land.Materialize`. All fault decisions flow through `Land.VisibleFault` and display inline.
-2. **No hardcoded component whitelists in `core/kernel.mjs`.** Component types and property paths are project data; hardcoding them in the kernel breaks project customizability (FR5).
+2. **No hardcoded component whitelists in `shell/kernel.mjs`.** Component types and property paths are project data; hardcoding them in the kernel breaks project customizability (FR5).
 3. **No ancestor-climbing generation ownership.** Inheriting `ctx.generated` from ancestors lets type-level `structure` rules penetrate nested PrefabInstances and corrupt source-owned internals. Ownership is strictly direct membership, paired with field-domain gating (`domainOf`).
 4. **No native-resolver fallback for raw nested-member gids.** Unity's native resolver silently falls back to the source prefab asset when an instance context is unloaded, risking library-prefab corruption.
 5. **Use `PrefabUtility.Get/SetPropertyModifications` for prefab-asset instances.** `PrefabUtility.ApplyPropertyOverride` is unsupported in prefab-asset contexts and hand-editing serialized `m_Modifications` arrays does not persist reliably across `SaveAssets`.

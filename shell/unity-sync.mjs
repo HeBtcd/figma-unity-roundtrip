@@ -18,11 +18,11 @@
 //    unknown objects become needs.
 // μ  κ puts → the legacy leaf wire format { pair, declared, at, value, box? }, values encoded by
 //    valueAt (codecs, coordinate frames) in kernel.mjs.
-import { reconcile } from './reconcile.mjs';
-import { cellsOf, domainOf } from './figma.mjs';
+import { reconcile } from '../core/reconcile.mjs';
+import { cellsOf, domainOf } from '../frontend/figma/figma.mjs';
 import { isMasterType } from './model.mjs';
-import { parseGid, gidOf, GID_FILE, parseType, objectOf, childrenOf, parentOf } from './unityfile.mjs';
-import { fold } from './compiler/ids.mjs';
+import { parseGid, gidOf, GID_FILE, parseType, objectOf, childrenOf, parentOf } from '../backend/unity/unityfile.mjs';
+import { fold } from '../backend/unity/ids.mjs';
 import { prefabInstanceRoot, isObject, defines, whole, valueAt, memberOfDef, NONE } from './kernel.mjs';
 
 const SELF = '@self';
