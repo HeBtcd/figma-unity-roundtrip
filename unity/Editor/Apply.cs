@@ -24,22 +24,20 @@ namespace F2U
                     if (!string.IsNullOrEmpty(inHost)) return inHost;
                 }
                 var src = PrefabUtility.GetCorrespondingObjectFromSource(o);
-                if (src != null) return GlobalObjectId.GetGlobalObjectIdSlow(src).ToString();
+                if (src != null) return Text(GlobalObjectId.GetGlobalObjectIdSlow(src));
             }
             var stage = go != null ? PrefabStageUtility.GetPrefabStage(go) : null;
-            if (stage == null) return GlobalObjectId.GetGlobalObjectIdSlow(o).ToString();
+            if (stage == null) return Text(GlobalObjectId.GetGlobalObjectIdSlow(o));
             var id = GlobalObjectId.GetGlobalObjectIdSlow(o);
             if (id.identifierType == 0) return Unnamed;
-            var guid = AssetDatabase.AssetPathToGUID(stage.assetPath);
-            var file = id.targetPrefabId != 0 ? Fold(id.targetPrefabId, id.targetObjectId) : id.targetObjectId;
-            return $"GlobalObjectId_V1-1-{guid}-{file}-0";
+            return Gids.Asset(AssetDatabase.AssetPathToGUID(stage.assetPath), id.targetObjectId, id.targetPrefabId);
         }
 
         public static string GidInAsset(Object o, string hostAssetPath)
         {
             if (o == null || string.IsNullOrEmpty(hostAssetPath)) return null;
             var direct = PrefabUtility.GetCorrespondingObjectFromSourceAtPath(o, hostAssetPath);
-            if (direct != null) return GlobalObjectId.GetGlobalObjectIdSlow(direct).ToString();
+            if (direct != null) return Text(GlobalObjectId.GetGlobalObjectIdSlow(direct));
             var go = o as GameObject ?? (o as Component)?.gameObject;
             if (go == null) return null;
             var hostRoot = AssetDatabase.LoadAssetAtPath<GameObject>(hostAssetPath);
@@ -73,10 +71,7 @@ namespace F2U
             var id = GlobalObjectId.GetGlobalObjectIdSlow(target);
             if (id.identifierType == 0) return null;
             if (id.identifierType == 1 && id.targetPrefabId != 0)
-            {
-                var guid = AssetDatabase.AssetPathToGUID(hostAssetPath);
-                return $"GlobalObjectId_V1-1-{guid}-{Fold(id.targetPrefabId, id.targetObjectId)}-0";
-            }
+                return Gids.Asset(AssetDatabase.AssetPathToGUID(hostAssetPath), id.targetObjectId, id.targetPrefabId);
             return id.ToString();
         }
 
@@ -86,7 +81,12 @@ namespace F2U
 
         const string Q = "\"";
 
-        static ulong Fold(ulong a, ulong b) => (a ^ b) & 0x7fffffffffffffffUL;
+        static ulong Fold(ulong a, ulong b) => Gids.Fold(a, b);
+
+        // An asset object reached through a nested instance is named by its folded fileID (Gids.Asset),
+        // the id the kernel's target view gives it; Unity's own text carries the instance id instead.
+        static string Text(GlobalObjectId id) =>
+            id.identifierType == 1 && id.targetPrefabId != 0 ? Gids.Asset(id.assetGUID.ToString(), id.targetObjectId, id.targetPrefabId) : id.ToString();
 
         static bool Parse(string gid, out int type, out string guid, out ulong file, out ulong prefab)
         {
@@ -100,7 +100,9 @@ namespace F2U
         static ulong SourceId(Object o)
         {
             var s = PrefabUtility.GetCorrespondingObjectFromSource(o);
-            return s != null ? GlobalObjectId.GetGlobalObjectIdSlow(s).targetObjectId : 0;
+            if (s == null) return 0;
+            var id = GlobalObjectId.GetGlobalObjectIdSlow(s);
+            return Gids.FileId(id.targetObjectId, id.targetPrefabId);
         }
 
         static IEnumerable<Object> Parts(GameObject root) =>
@@ -534,11 +536,7 @@ namespace F2U
         {
             if (!Parse(from, out var ft, out var fg, out var ff, out _) || ft != 1 || made == null) return MoveInstance(text, from, to);
             if (text == null || !Parse(to, out var tt, out var tg, out var tf, out _) || tt != 1 || tg != fg) return text;
-            var root = SourceId(made);
-            ulong was = Fold(ff, root), now = Fold(tf, root);
-            foreach (var x in Parts(made).Select(SourceId).Where(x => x != 0).Distinct())
-                text = text.Replace(Q + "GlobalObjectId_V1-1-" + fg + "-" + Fold(was, x) + "-0" + Q, Q + "GlobalObjectId_V1-1-" + fg + "-" + Fold(now, x) + "-0" + Q);
-            return text;
+            return Gids.MoveMembers(text, fg, ff, tf, SourceId(made), Parts(made).Select(SourceId));
         }
 
         public static string MoveInstance(string text, string from, string to)
