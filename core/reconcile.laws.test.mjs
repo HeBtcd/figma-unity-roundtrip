@@ -568,7 +568,7 @@ function chainWorld(r) {
   return { S: { nodes: S }, T: { nodes: T, complete: true }, rules: rows, own: { records: [], claims: [] }, meta, js };
 }
 
-test('LAW Ax4 derivation chain: a node derives to the nearest unbound target in its parent\'s counterpart whose chain reaches its master\'s counterpart', { todo: 'κ derives in one step only' }, () => {
+test('LAW Ax4 derivation chain: a node derives to the nearest unbound target in its parent\'s counterpart whose chain reaches its master\'s counterpart', () => {
   let deep = 0, tied = 0, shared = 0, stolen = 0, implied = 0;
   forAll('derivation chain', 14, r => {
     for (const w of [world(r), chainWorld(r)]) {
