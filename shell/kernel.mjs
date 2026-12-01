@@ -345,8 +345,8 @@ const refsOf = (ctx, e, c, cells) => {
   return [...new Set(keys)].map(key => ({ key, rows: rowsAt(ctx, key).filter(whole) }));
 };
 
-export const fields = (ctx, e) => {
-  const ls = landings(ctx, e);
+// `ls`: the node's landings (rows with resolved targets and values); κ supplies its own.
+export const fields = (ctx, e, ls = landings(ctx, e)) => {
   const all = cellsOf(e.node);
   const cells = new Map(all.map(x => [x.path, x.v]));
   return all.map(c => ({
@@ -449,6 +449,23 @@ export const preview = (ctx, d, top) => {
   if (skipOf(ctx, top)) return { skipped: true, w: 0, h: 0, added: [], leaves: [] };
   const into = 'GlobalObjectId_V1-2-00000000000000000000000000000000-0-0';
   const { added } = generate(ctx, d, top, into);
+  const rowsOf = e => {
+    const at = [];
+    for (const n of e.names) {
+      const seen = new Set();
+      for (const r of rowsAt(ctx, n.key)) {
+        if (whole(r)) continue;
+        if (!seen.has(r[1])) { seen.add(r[1]); at.push([r[1], n]); }
+      }
+    }
+    return at.flatMap(([field, n]) => upper(rowsAt(ctx, n.key).filter(r => r[1] === field && !whole(r))).map(r => ({ field, type: r[2], property: r[3] })));
+  };
+  return { w, h, added, leaves: previewLeaves(ctx, d, added, into, (a, e) => rowsOf(e)) };
+};
+
+// μ for a planned generation: the type-addressed writes on each plain object in `added`, with
+// values in the new object's frame. `rowsOf(a, e)` lists { field, type, property } for one entry.
+export const previewLeaves = (ctx, d, added, into, rowsOf) => {
   for (const a of added) {
     ctx.generated.add(a.unity);
     if (!ctx.objectsOf.has(a.unity)) ctx.objectsOf.set(a.unity, []);
@@ -461,37 +478,27 @@ export const preview = (ctx, d, top) => {
     if (a.template || a.copy) continue;
     const e = d.index.byId.get(a.id);
     if (!e) continue;
-    const at = [];
-    for (const n of e.names) {
-      const seen = new Set();
-      for (const r of rowsAt(ctx, n.key)) {
-        if (whole(r)) continue;
-        if (!seen.has(r[1])) { seen.add(r[1]); at.push([r[1], n]); }
-      }
-    }
     const cells = new Map(cellsOf(e.node).map(x => [x.path, x.v]));
-    for (const [field, n] of at) {
-      for (const r of upper(rowsAt(ctx, n.key).filter(r => r[1] === field && !whole(r)))) {
-        if (!parseType(r[2]) || !cells.has(field)) continue;
-        const own = field.startsWith('transform.') ? composed(ctx, e, a.unity, cells) : cells;
-        if (a.parent === into && field.startsWith('transform.')) {
-          own.set('transform.m02', 0);
-          own.set('transform.m12', 0);
-        }
-        const v = valueOf(kindOf(field), own.get(field), {
-          cells: own, asset: refOf(ctx, e.node.component), component: e.node.component,
-          font: k => refOf(ctx, k), image: hash => refOf(ctx, `image:${hash}`),
-        });
-        if (v.missing !== undefined || v.v === undefined) continue;
-        const box = /^(transform|size)\./.test(field) ? frameOf(ctx, e, a.unity).x?.node.size : null;
-        leaves.push({
-          index: i, type: r[2], field: r[1], property: r[3], value: v.v,
-          ...(box ? { box: [box.x, box.y] } : {}),
-        });
+    for (const { field, type, property } of rowsOf(a, e)) {
+      if (!parseType(type) || !cells.has(field)) continue;
+      const own = field.startsWith('transform.') ? composed(ctx, e, a.unity, cells) : cells;
+      if (a.parent === into && field.startsWith('transform.')) {
+        own.set('transform.m02', 0);
+        own.set('transform.m12', 0);
       }
+      const v = valueOf(kindOf(field), own.get(field), {
+        cells: own, asset: refOf(ctx, e.node.component), component: e.node.component,
+        font: k => refOf(ctx, k), image: hash => refOf(ctx, `image:${hash}`),
+      });
+      if (v.missing !== undefined || v.v === undefined) continue;
+      const box = /^(transform|size)\./.test(field) ? frameOf(ctx, e, a.unity).x?.node.size : null;
+      leaves.push({
+        index: i, type, field, property, value: v.v,
+        ...(box ? { box: [box.x, box.y] } : {}),
+      });
     }
   }
-  return { w, h, added, leaves };
+  return leaves;
 };
 
 export const docsOf = ctx => ctx.ws.sessions.map(({ session, doc, index }) => ({

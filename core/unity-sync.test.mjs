@@ -350,3 +350,124 @@ test('κ add: nothing is planned under an object that already exists', () => {
     assert.deepEqual(k.added.map(x => x.key), ['A4;1:0']);
   } finally { w.done(); }
 });
+
+// ---- tree through κ ---------------------------------------------------------------------------
+const treeOf = (w, engine, pairs, records = []) => {
+  const a = dispatch({ command: 'tree', project: w.proj, work: w.work, docs: [w.doc], pairs, records, doc: 0, refresh: true, engine });
+  return new Map(a.nodes.map(n => [n.id, n]));
+};
+
+test('κ tree: a pair row pairs (and is the row to remove to unpair); a record pairs below every rule', () => {
+  const A = `GlobalObjectId_V1-2-${Hx(0x21)}-5-0`, B = `GlobalObjectId_V1-2-${Hx(0x21)}-6-0`;
+  const w = world({ fileKey: 'T1', page: [nodeD('1:0', 'FRAME', 'Screen', { children: [nodeD('1:1', 'FRAME', 'Box'), nodeD('1:2', 'FRAME', 'Card')] })] });
+  try {
+    const row = ['T1;1:1', '', A, ''], rec = ['T1;1:2', '', B, ''];
+    for (const engine of ['legacy', 'reconcile']) {
+      const t = treeOf(w, engine, [[row]], [rec]);
+      const at = id => JSON.parse(JSON.stringify([t.get(id).unity, t.get(id).pair]));
+      assert.deepEqual(at('1:1'), [A, row], engine);
+      assert.deepEqual(at('1:2'), [B, rec], engine);
+      assert.equal(t.get('1:0').unity, null, engine);
+    }
+  } finally { w.done(); }
+});
+
+// Legacy derives only component members, never an instance root; κ derives both (Ax4).
+test('κ tree: an instance under a paired prefab pairs by derivation (no row)', () => {
+  const BTN = Hx(0x7e), HOST = Hx(0x7f);
+  const w = world({ fileKey: 'T2',
+    files: {
+      'Btn.prefab': [BTN, goY({ id: 1021, name: 'Btn', rt: 1022 })],
+      'Host.prefab': [HOST, [goY({ id: 500, name: 'Host', rt: 501, children: [556] }), instY({ id: 555, src: BTN, parent: 501, stripped: 556, strippedSrc: 1022 })].join('\n')],
+    },
+    page: [nodeD('1:0', 'FRAME', 'Host', { children: [nodeD('1:1', 'INSTANCE', 'Btn', { componentId: '9:0' })] })],
+    deps: [nodeD('9:0', 'COMPONENT', 'Btn', { componentKey: 'btn_k' })],
+    components: { '9:0': { key: 'btn_k', name: 'Btn', remote: true } } });
+  try {
+    const pairs = [[['T2;1:0', '', gidX(1, HOST, 500), ''], ['btn_k', '', gidX(1, BTN, 1021), '']]];
+    const k = treeOf(w, 'reconcile', pairs).get('1:1');
+    assert.equal(k.unity, gidX(1, HOST, fold(['555', '1021'])), 'κ did not derive the instance inside Host');
+    assert.equal(k.pair, null, 'a derived pairing has no row to remove');
+  } finally { w.done(); }
+});
+
+test('κ tree: none skips a node and its subtree only at a specific name (Ax5)', () => {
+  const w = world({ fileKey: 'T3', page: [nodeD('1:0', 'FRAME', 'Screen', { children: [nodeD('1:1', 'FRAME', 'Box', { children: [textD('1:2', 'x')] }), textD('1:3', 'y')] })] });
+  try {
+    const t = treeOf(w, 'reconcile', [[['T3;1:1', '', 'none', ''], ['TEXT', '', 'none', '']]]);
+    assert.equal(t.get('1:1').skip, 'T3;1:1');
+    assert.equal(t.get('1:2').skip, 'T3;1:1', 'the subtree of an excluded node is excluded');
+    assert.equal(t.get('1:3').skip, null, 'none through a generic (type) name excluded a node');
+  } finally { w.done(); }
+});
+
+// ---- fields through κ -------------------------------------------------------------------------
+const fieldsOf = (w, engine, pairs, node) => {
+  const a = dispatch({ command: 'fields', project: w.proj, work: w.work, docs: [w.doc], pairs, doc: 0, node, refresh: true, engine });
+  assert.equal(a.ok ?? true, true, a.error);
+  return Object.fromEntries(a.fields.map(f => [f.path, f.pairs]));
+};
+
+test('κ fields: per slot (D1), a lower table row for another slot is listed and resolved', () => {
+  const SRC = Hx(0x31);
+  const w = world({ fileKey: 'F1', files: { 'Box.prefab': [SRC, goY({ id: 1021, name: 'Box', rt: 1022 })] },
+    page: [nodeD('1:0', 'FRAME', 'Box')] });
+  try {
+    const RT = gidX(1, SRC, 1022);
+    const pairs = [[['F1;1:0', 'size.x', RT, 'm_SizeDelta.x']], [['F1;1:0', 'size.x', RT, 'm_AnchoredPosition.x']]];
+    const k = fieldsOf(w, 'reconcile', pairs, '1:0')['size.x'], l = fieldsOf(w, 'legacy', pairs, '1:0')['size.x'];
+    assert.deepEqual(k.map(p => p.property).sort(), ['m_AnchoredPosition.x', 'm_SizeDelta.x']);
+    assert.ok(k.every(p => p.unity === RT && p.value !== undefined), JSON.stringify(k));
+    assert.deepEqual(l.map(p => p.property), ['m_SizeDelta.x'], 'legacy: the better table hides the field');
+  } finally { w.done(); }
+});
+
+test('κ fields: a row naming an object its prefab lacks is listed without a value (#13)', () => {
+  const SRC = Hx(0x32);
+  const w = world({ fileKey: 'F2', files: { 'Box.prefab': [SRC, goY({ id: 1021, name: 'Box', rt: 1022 })] },
+    page: [nodeD('1:0', 'FRAME', 'Box')] });
+  try {
+    const gone = gidX(1, SRC, 9999);
+    const k = fieldsOf(w, 'reconcile', [[['F2;1:0', 'size.x', gone, 'm_SizeDelta.x']]], '1:0')['size.x'];
+    assert.equal(k.length, 1);
+    assert.equal(k[0].value, undefined, 'a value was planned for an object that does not exist');
+  } finally { w.done(); }
+});
+
+test('κ sync regression: an explicit row to a component of a prefab object writes it (not missing-target)', () => {
+  const SRC = Hx(0x33);
+  const w = world({ fileKey: 'F3', files: { 'Box.prefab': [SRC, goY({ id: 1021, name: 'Box', rt: 1022 })] },
+    page: [nodeD('1:0', 'FRAME', 'Box')] });
+  try {
+    const RT = gidX(1, SRC, 1022);
+    const a = w.run('reconcile', [[['F3;1:0', 'size.x', RT, 'm_SizeDelta.x']]]);
+    assert.deepEqual(a.faults.filter(x => x.kind === 'missing-target'), []);
+    assert.deepEqual(a.leaves.map(l => l.pair[2]), [RT]);
+  } finally { w.done(); }
+});
+
+// ---- preview through κ ------------------------------------------------------------------------
+const previewOf = (w, engine, pairs, node) => dispatch({ command: 'preview', project: w.proj, work: w.work, docs: [w.doc], pairs, doc: 0, node, refresh: true, engine });
+
+test('κ preview: plans exactly what κ add generates, with per-slot writes (D1)', () => {
+  const w = addWorld({ fileKey: 'P1', page: [nodeD('1:0', 'FRAME', 'Screen', { children: [nodeD('1:1', 'FRAME', 'Box')] })] });
+  try {
+    const pairs = [[['FRAME', 'size.x', 'type:224', 'm_SizeDelta.x']], [['FRAME', 'size.x', 'type:224', 'm_AnchoredPosition.x']]];
+    const p = previewOf(w, 'reconcile', pairs, '1:0'), a = addOf(w, 'reconcile', '1:0', pairs);
+    assert.deepEqual(p.added, a.added);
+    const box = p.leaves.filter(l => p.added[l.index].key === 'P1;1:1').map(l => l.property).sort();
+    assert.deepEqual(box, ['m_AnchoredPosition.x', 'm_SizeDelta.x'], 'the lower table row for another slot was hidden');
+    const legacy = previewOf(w, 'legacy', pairs, '1:0');
+    assert.deepEqual(legacy.leaves.filter(l => legacy.added[l.index].key === 'P1;1:1').map(l => l.property), ['m_SizeDelta.x']);
+  } finally { w.done(); }
+});
+
+test('κ preview: a paired node shows its counterpart; an excluded one is skipped', () => {
+  const A = `GlobalObjectId_V1-2-${Hx(0x41)}-5-0`;
+  const w = addWorld({ fileKey: 'P2', page: [nodeD('1:0', 'FRAME', 'Screen'), nodeD('2:0', 'FRAME', 'Other')] });
+  try {
+    const pairs = [[['P2;1:0', '', A, ''], ['P2;2:0', '', 'none', '']]];
+    assert.equal(previewOf(w, 'reconcile', pairs, '1:0').paired, A);
+    assert.equal(previewOf(w, 'reconcile', pairs, '2:0').skipped, true);
+  } finally { w.done(); }
+});

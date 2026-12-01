@@ -4,10 +4,11 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { contextOf, docsOf, tree, fields, componentsAt, sync, generate, preview } from './kernel.mjs';
 import { DECLARATIONS } from '../frontend/figma/figma.mjs';
-import { syncReconcile, addReconcile } from './unity-sync.mjs';
+import { syncReconcile, addReconcile, treeReconcile, fieldLeavesOf, previewReconcile } from './unity-sync.mjs';
 
-// Which engine runs sync and add: the legacy kernel, or κ (core/reconcile.mjs) through unity-sync.mjs.
-const engineOf = req => req.engine ?? process.env.F2U_ENGINE ?? 'legacy';
+// Which engine runs sync and add: κ (core/reconcile.mjs) through unity-sync.mjs, or the legacy kernel
+// with request `engine: 'legacy'` or F2U_ENGINE=legacy.
+const engineOf = req => req.engine ?? process.env.F2U_ENGINE ?? 'reconcile';
 
 const adapterArgOf = argv => {
   const i = argv.indexOf('--adapter');
@@ -44,20 +45,20 @@ const nodeAt = (ctx, req) => {
 
 const COMMANDS = {
   status: (req, opts) => ({ docs: docsOf(contextOf(req, opts)), kinds: { figma: DECLARATIONS } }),
-  tree: (req, opts) => { const ctx = contextOf(req, opts); return { nodes: tree(ctx, docAt(ctx, req)) }; },
+  tree: (req, opts) => { const ctx = contextOf(req, opts), d = docAt(ctx, req); return { nodes: engineOf(req) === 'reconcile' ? treeReconcile(ctx, d) : tree(ctx, d) }; },
   fields: (req, opts) => {
     const ctx = contextOf(req, opts);
     const e = nodeAt(ctx, req);
     return {
       key: e.names[0].key,
       names: e.names,
-      fields: fields(ctx, e),
+      fields: fields(ctx, e, engineOf(req) === 'reconcile' ? fieldLeavesOf(ctx, e) : undefined),
       components: componentsAt(ctx, e),
     };
   },
   sync: (req, opts) => { const ctx = contextOf(req, opts); return engineOf(req) === 'reconcile' ? syncReconcile(ctx) : sync(ctx); },
   add: (req, opts) => { const ctx = contextOf(req, opts); return engineOf(req) === 'reconcile' ? addReconcile(ctx, nodeAt(ctx, req), req.into) : generate(ctx, docAt(ctx, req), nodeAt(ctx, req), req.into); },
-  preview: (req, opts) => { const ctx = contextOf(req, opts); return preview(ctx, docAt(ctx, req), nodeAt(ctx, req)); },
+  preview: (req, opts) => { const ctx = contextOf(req, opts); return (engineOf(req) === 'reconcile' ? previewReconcile : preview)(ctx, docAt(ctx, req), nodeAt(ctx, req)); },
 };
 
 const dispatch = (req, opts = {}) => {

@@ -1,5 +1,5 @@
 // `sync` through κ (core/reconcile.mjs): apply ∘ μ ∘ κ ∘ (λ × ρ) for Figma → Unity.
-// Opt-in while it is compared with the legacy path: request `engine: 'reconcile'` or F2U_ENGINE=reconcile.
+// The default engine for sync and add; the legacy kernel answers with request `engine: 'legacy'`.
 //
 // λ  Figma entries → SourceIR. Node id = address key. Names keep the lattice order; a name is
 //    specific ('spec') when it is the node's own key or a component key the node defines, else
@@ -23,7 +23,7 @@ import { cellsOf, domainOf } from '../frontend/figma/figma.mjs';
 import { isMasterType } from './model.mjs';
 import { parseGid, gidOf, GID_FILE, parseType, objectOf, childrenOf, parentOf, membersOf } from '../backend/unity/unityfile.mjs';
 import { fold, mintFileId } from '../backend/unity/ids.mjs';
-import { prefabInstanceRoot, isObject, defines, whole, valueAt, memberOfDef, NONE } from './kernel.mjs';
+import { prefabInstanceRoot, isObject, defines, whole, valueAt, memberOfDef, NONE, previewLeaves } from './kernel.mjs';
 
 const SELF = '@self';
 const INTO = '@into';
@@ -218,8 +218,9 @@ function targetOf(ctx, seeds) {
 
 // ---- κ, then μ --------------------------------------------------------------------------------
 
-// λ × ρ → κ. `place` (add only) roots one source node under an existing target object.
-function planOf(ctx, place = null) {
+// λ × ρ → κ. `place` (add only) roots one source node under an existing target object. `trust`
+// (add, tree: requests without an object round) takes scene objects named by rows to exist.
+function planOf(ctx, place = null, trust = place != null) {
   const S = sourceOf(ctx);
   const R = rulesOf(ctx, S.typeKeys);
   if (place) {
@@ -244,9 +245,9 @@ function planOf(ctx, place = null) {
     ...(ctx.req.made ?? []), ...Object.keys(ctx.held),
   ]);
   const { nodes: T, loaded } = targetOf(ctx, seeds);
-  if (place) {
-    T.set(place.into, T.get(place.into) ?? { id: place.into, parent: null, order: 0, from: null, parts: {} });
-    // `add` has no object round (the editor sends no objects): a scene object a row, record or
+  if (place) T.set(place.into, T.get(place.into) ?? { id: place.into, parent: null, order: 0, from: null, parts: {} });
+  if (trust) {
+    // `add` and `tree` have no object round (the editor sends no objects): a scene object a row, record or
     // `made` names is taken to exist, with its structure unknown.
     for (const id of seeds) {
       const g = parseGid(id);
@@ -255,7 +256,9 @@ function planOf(ctx, place = null) {
   }
   // A target that cannot exist is a fault, not a need: its prefab file was read and lacks it, or
   // the editor already answered that it does not exist. Rows and records naming one are dropped.
-  const gone = id => { if (T.has(id)) return false; const g = parseGid(id); return g?.type === GID_FILE ? loaded.has(g.guid) : id in ctx.held && ctx.held[id] == null; };
+  // A component is a part of its object, not a node (κ's exists() reads parts the same way).
+  const partIds = new Set([...T.values()].flatMap(n => Object.values(n.parts ?? {})));
+  const gone = id => { if (T.has(id) || partIds.has(id)) return false; const g = parseGid(id); return g?.type === GID_FILE ? loaded.has(g.guid) : id in ctx.held && ctx.held[id] == null; };
   const absent = new Set();
   const alive = t => { if (!t.startsWith('=') || !gone(t.slice(1))) return true; absent.add(t.slice(1)); return false; };
   const tables = R.tables.map(t => t.filter(k => alive(k[2])));
@@ -267,8 +270,9 @@ function planOf(ctx, place = null) {
   return { S, R, T, out };
 }
 
-export function syncReconcile(ctx) {
-  const { S, R, T, out } = planOf(ctx);
+// κ's plan and the Unity writes (μ) it implies. `trust`: see planOf.
+function leavesOf(ctx, trust = false) {
+  const { S, R, T, out } = planOf(ctx, null, trust);
 
   const counterpart = new Map(out.plan.pairs.map(([s, t]) => [s, t]));
   const namesOf = new Map(S.nodes.map(n => [n.id, n.names]));
@@ -305,12 +309,37 @@ export function syncReconcile(ctx) {
     leaves.push(leaf);
     facts[sid] ??= Object.fromEntries(cellsOf(e.node).map(x => [x.path, x.v]));
   }
+  return { S, out, leaves, facts, waiting };
+}
+
+export function syncReconcile(ctx) {
+  const { out, leaves, facts, waiting } = leavesOf(ctx);
   return {
     leaves, facts,
     needs: [...new Set([...ctx.unseen, ...out.needs, ...leaves.map(l => l.pair[2])])],
     faults: [...(ctx.faults ?? []), ...out.faults, ...[...waiting].sort().map(source => ({ kind: 'awaits-create', source }))],
     pairs: out.plan.pairs,
   };
+}
+
+// The rows that map one node's fields, each with the target and value sync writes for it when κ
+// resolves one (else the row as declared). Per slot (field, target, property), the best-ranked
+// row: name position, then table (Ax7).
+export function fieldLeavesOf(ctx, e) {
+  const sid = e.names[0].key;
+  const mine = leavesOf(ctx, true).leaves.filter(l => l.at === sid);
+  const best = new Map();
+  e.names.forEach((n, i) => {
+    for (const r of ctx.rows) {
+      if (r[0] !== n.key || r.table === ctx.recordTable || whole(r)) continue;
+      const slot = JSON.stringify([r[1], r[2], r[3]]), b = best.get(slot);
+      if (!b || i < b.i || (i === b.i && r.table < b.r.table)) best.set(slot, { i, r });
+    }
+  });
+  return [...best.values()].map(({ r }) => {
+    const l = mine.find(x => x.declared === r);
+    return { pair: l ? l.pair : r, declared: r, at: sid, ...(l && 'value' in l ? { value: l.value } : {}) };
+  });
 }
 
 // `add` through κ: the plan's creates under `top`, in the editor's `added` wire format.
@@ -320,6 +349,11 @@ export function syncReconcile(ctx) {
 //     as a node for pairing; its children are placed under its parent).
 // Object ids are minted from the same seeds as the legacy generator.
 export function addReconcile(ctx, top, into) {
+  const { added, records, faults } = addPlan(ctx, top, into);
+  return { added, records, faults };
+}
+
+function addPlan(ctx, top, into) {
   const pg = parseGid(into ?? '');
   if (!pg || !(pg.type === '2' || pg.type === GID_FILE)) throw new Error(`generation needs a parent object, got ${into}`);
   const topId = top.names[0].key;
@@ -392,5 +426,53 @@ export function addReconcile(ctx, top, into) {
     unityOf.set(c.seed, unity); kind.set(c.seed, {});
   }
   // Legacy lists copy members before the copy's own record; order carries no meaning.
-  return { added, records, faults };
+  return { added, records, faults, puts: out.plan.puts };
+}
+
+// ---- tree: the editor's node list, paired as κ pairs them ---------------------------------------
+
+// The pair row behind a node's counterpart (a rule row, else its record), or null when derived.
+// The editor removes this row to unpair.
+export function treeReconcile(ctx, d) {
+  const { S, R, out } = planOf(ctx, null, true);
+  const pairOf = new Map(out.plan.pairs.map(([sid, t, via]) => [sid, { t, via }]));
+  const specOf = new Map(S.nodes.map(n => [n.id, new Set(n.names.filter(x => x.reach === 'spec').map(x => x.key))]));
+  const rowOf = (sid, { t, via }) => {
+    const mine = specOf.get(sid) ?? new Set();
+    const rule = R.lowered.find(l => l.k[1] === '' && l.k[2] === `=${t}` && mine.has(l.k[0]))?.row;
+    const record = R.records.find(r => r[2] === t && mine.has(r[0]));
+    return (via === 'record' ? record ?? rule : rule ?? record) ?? null;
+  };
+  const namesOf = new Map(S.nodes.map(n => [n.id, n.names]));
+  const excludedBy = sid => (namesOf.get(sid) ?? []).find(x => x.reach === 'spec' && R.lowered.some(l => l.k[0] === x.key && l.k[2] === 'none'))?.key ?? null;
+  const skipOf = e => { for (let x = e; x; x = x.parent) { const k = excludedBy(S.idOf(x)); if (k) return k; } return null; };
+  return d.index.all.filter(e => !e.internal && (e.frame != null || isMasterType(e.node))).map(e => {
+    const sid = S.idOf(e), p = pairOf.get(sid);
+    const ab = e.node.absoluteBoundingBox;
+    const root = d.index.byId.get(e.frame)?.node.absoluteBoundingBox;
+    return {
+      id: e.node.id, key: e.names[0].key, names: e.names.map(n => ({ key: n.key, at: n.at })), name: e.node.name, type: e.node.type,
+      depth: e.depth, parent: e.parent?.node.id ?? null, unity: p?.t ?? null, pair: p ? rowOf(sid, p) : null,
+      rect: ab ? [ab.x - (root?.x ?? 0), ab.y - (root?.y ?? 0), ab.width, ab.height] : [0, 0, e.node.size?.x ?? 0, e.node.size?.y ?? 0],
+      visible: e.node.visible !== false, skip: skipOf(e),
+    };
+  });
+}
+
+// ---- preview: what Generate would build, for the editor's preview pane ---------------------------
+
+const HOLDER = 'GlobalObjectId_V1-2-00000000000000000000000000000000-0-0';
+
+// A paired node shows its counterpart; an excluded one is skipped. Otherwise add's plan, with the
+// type-addressed writes κ plans on each new plain object (one row per slot, Ax7) in μ's values.
+export function previewReconcile(ctx, d, top) {
+  const w = top.node.size?.x ?? 0, h = top.node.size?.y ?? 0;
+  const tree = new Map(treeReconcile(ctx, d).map(n => [n.id, n]));
+  const t = tree.get(top.node.id);
+  if (t?.unity) return { paired: t.unity, w, h, added: [], leaves: [] };
+  if (t?.skip) return { skipped: true, w: 0, h: 0, added: [], leaves: [] };
+  const { added, puts } = addPlan(ctx, top, HOLDER);
+  const rowsOf = a => puts.filter(p => p.target.seed === a.key && p.by[0][0] === a.key)
+    .map(p => ({ field: p.by[0][1], type: p.target.part ?? 'type:1', property: p.attr }));
+  return { w, h, added, leaves: previewLeaves(ctx, d, added, HOLDER, rowsOf) };
 }
