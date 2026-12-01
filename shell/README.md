@@ -1,10 +1,10 @@
-# core kernel reference
+# shell: legacy kernel and CLI reference
 
-`core/` is a dependency-free Node ESM kernel. Its public process surface is `core/cli.mjs`; `core/export.mjs` is a separate document-dump utility. The kernel reads Figma export files and Unity YAML from disk, but it never writes Unity assets. It answers JSON requests containing `project`, `work`, `docs`, `pairs`, `made`, and `command` (`status`, `tree`, `fields`, `sync`, `add`, or `preview`).
+`shell/` holds the CLI, the legacy kernel (`kernel.mjs`) and the κ sync path (`unity-sync.mjs`); the domain-free kernel is `core/reconcile.mjs`. Together they are a dependency-free Node ESM process. Its public process surface is `shell/cli.mjs`; `frontend/figma/export.mjs` is a separate document-dump utility. The kernel reads Figma export files and Unity YAML from disk, but it never writes Unity assets. It answers JSON requests containing `project`, `work`, `docs`, `pairs`, `records`, `made`, and `command` (`status`, `tree`, `fields`, `sync`, `add`, or `preview`).
 
 ## Process and request surface
 
-`cli.mjs` has two modes. With `--serve`, stdin/stdout are newline-delimited JSON: one complete request object per input line, one complete answer object per output line. Without `--serve`, the process reads all stdin as one request and prints one JSON answer. Answers are `{ok:true,...}` or `{ok:false,error}`; unknown commands and malformed JSON are ordinary error answers. `ENOENT` is reduced to `missing file: <basename>`; other exception text is the message unless `F2U_DEBUG` is set, in which case the stack is returned.
+`cli.mjs` reads all stdin as one request and prints one JSON answer; the editor starts one process per command, so no state outlives a command. Answers are `{ok:true,...}` or `{ok:false,error}`; unknown commands and malformed JSON are ordinary error answers. `ENOENT` is reduced to `missing file: <basename>`; other exception text is the message unless `F2U_DEBUG` is set, in which case the stack is returned.
 
 The command implementations are thin wrappers around `contextOf(req)` and the exported functions in `kernel.mjs`: `status` returns `docsOf` plus the Figma field-kind declarations; `tree` returns indexed nodes; `fields` returns cells, pair landings, reference rows, and component decisions for one node; `sync` returns one kernel sync computation; `add` calls `generate`; `preview` calls `preview`. The editor's multi-pass reconciliation is not inside `sync(ctx)`: the kernel merely recomputes after the editor supplies updated `objects` facts.
 

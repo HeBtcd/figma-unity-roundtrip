@@ -4,41 +4,38 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { decide, skipOf, generate, landings, NONE } from './kernel.mjs';
-import { parseGid, parseType, fileModel, objectOf } from './unityfile.mjs';
-import { parseUnityYaml } from './compiler/yaml.mjs';
-import { fold, mintFileId, relKey } from './compiler/ids.mjs';
-import { valueOf } from './value.mjs';
-import { designJsonOf, open } from './session.mjs';
-import { projectView } from './model.mjs';
-import { loadAdapter } from './cli.mjs';
+import { parseGid, parseType, fileModel, objectOf } from '../backend/unity/unityfile.mjs';
+import { parseUnityYaml } from '../backend/unity/yaml.mjs';
+import { fold, mintFileId, relKey } from '../backend/unity/ids.mjs';
+import { valueOf } from '../backend/unity/value.mjs';
+import { designJsonOf, open } from '../frontend/figma/session.mjs';
+import { projectView } from '../shell/model.mjs';
+import { loadAdapter, dispatch } from '../shell/cli.mjs';
 
 const HEX = '0123456789abcdef0123456789abcdef';
-const row = (r, table = 0) => Object.assign([...r], { table });
+const AT0 = { m00: 1, m01: 0, m02: 0, m10: 0, m11: 1, m12: 0 };
+const nodeOf = (id, type, extra = {}) => ({ id, type, name: `n${id}`, visible: true, size: { x: 10, y: 20 }, transform: AT0, children: [], ...extra });
 
-function ctxFor(tables, { generated = [] } = {}) {
-  const rows = tables.flatMap((table, i) => table.map(r => row(r, i)));
-  const byKey = new Map();
-  for (const r of rows) {
-    if (!byKey.has(r[0])) byKey.set(r[0], []);
-    byKey.get(r[0]).push(r);
+// A real world for the CLI: a design (page + dependencies), prefab files (name → [guid, yaml lines]),
+// and the editor's answers about scene objects. `ask(command, pairs, extra)` runs one request.
+const specWorld = ({ page, deps = [], components = {}, files = {}, objects = {}, made = [] }) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'f2u-spec-'));
+  const project = path.join(dir, 'proj'), work = path.join(dir, 'work'), doc = path.join(dir, 'design.json');
+  fs.mkdirSync(path.join(project, 'Assets'), { recursive: true });
+  fs.mkdirSync(work, { recursive: true });
+  for (const [name, [guid, lines]] of Object.entries(files)) {
+    fs.writeFileSync(path.join(project, 'Assets', name), ['%YAML 1.1', '%TAG !u! tag:unity3d.com,2011:', ...lines, ''].join('\n'));
+    fs.writeFileSync(path.join(project, 'Assets', `${name}.meta`), `fileFormatVersion: 2\nguid: ${guid}\n`);
   }
-  return {
-    rows, byKey,
-    made: new Map(), objectsOf: new Map(), held: {}, unseen: new Set(),
-    generated: new Set(generated), memo: new Map(),
-    view: () => ({ pathOf: guid => guid === 'f'.repeat(32) ? 'Assets/Fake.prefab' : '' }),
-    unityFile: () => null,
-    sourceOf: () => undefined,
-  };
-}
-
-const entry = (key, type = 'FRAME', extraNames = []) => ({
-  node: { id: '1:2', type, name: 'Hello', transform: {}, size: { x: 10, y: 20 }, children: [] },
-  parent: null,
-  children: [],
-  names: [{ key, at: 'own' }, ...extraNames, { key: type, at: 'type' }],
-});
+  fs.writeFileSync(doc, JSON.stringify({ _origin: { fileKey: 'doc' }, components, document: { id: '0:0', type: 'DOCUMENT', name: 'Doc', children: [
+    { id: '0:1', type: 'CANVAS', name: 'Page', children: page },
+    { id: '0:dependencies', type: 'CANVAS', name: 'Dependencies', internalOnly: true, children: deps }] } }));
+  const ask = (command, pairs, extra = {}) => dispatch({ command, project, work, docs: [doc], pairs, objects, made, doc: 0, refresh: true, ...extra });
+  return { ask, done: () => fs.rmSync(dir, { recursive: true, force: true }) };
+};
+const OBJ = `GlobalObjectId_V1-2-${HEX}-100-0`;
+const sceneObjects = { [OBJ]: { parent: null, comps: [{ cls: 4, object: '101' }] } };
+const slotsOf = a => { assert.equal(a.ok, true, a.error); return a.leaves.map(l => [l.declared.join('|'), l.pair[2], l.pair[3]]); };
 
 test('SPEC 4.1: gid and type target grammar parse into wire fields', () => {
   const gid = `GlobalObjectId_V1-1-${HEX}-123-456`;
@@ -92,75 +89,73 @@ test('SPEC 3.3: relative keys strip I only when not followed by a colon', () => 
   assert.equal(relKey('doc;I1:2;I:4', 'doc;I1:2'), 'I:4');
 });
 
-test('SPEC I-K3: the upper rule table wins at the same key and field', () => {
-  const ctx = ctxFor([
-    [['FRAME', 'name', 'type:1', 'm_Name']],
-    [['FRAME', 'name', 'type:4', 'm_Name']],
-  ]);
-  // decide() is whole-row resolution, so exercise the same upper-row contract through landings.
-  const target = `GlobalObjectId_V1-2-${HEX}-100-0`;
-  ctx.byKey.set('doc;1:2', [row(['doc;1:2', '', target, ''], 0)]);
-  ctx.generated.add(target);
-  const ls = landings(ctx, entry('doc;1:2'));
-  const nameRows = ls.filter(l => l.declared[1] === 'name');
-  assert.equal(nameRows.length, 1);
-  assert.equal(nameRows[0].declared[2], 'type:1');
+test('SPEC I-K3: per slot, the best-ranked row wins; a better table does not hide lower tables for other slots', () => {
+  const w = specWorld({ page: [nodeOf('1:2', 'FRAME')], objects: sceneObjects, made: [OBJ] });
+  try {
+    const bind = ['doc;1:2', '', OBJ, ''];
+    // One slot (the object's m_Name) from two tables: table 0 wins.
+    assert.deepEqual(slotsOf(w.ask('sync', [[bind, ['FRAME', 'name', 'type:1', 'm_Name']], [['FRAME', 'visible', 'type:1', 'm_Name']]])),
+      [['FRAME|name|type:1|m_Name', OBJ, 'm_Name']]);
+    // Another slot from the lower table still writes (D1).
+    assert.deepEqual(slotsOf(w.ask('sync', [[bind, ['FRAME', 'name', 'type:1', 'm_Name']], [['FRAME', 'name', 'type:1', 'm_TagString']]])).map(x => x[2]).sort(),
+      ['m_Name', 'm_TagString']);
+  } finally { w.done(); }
 });
 
-test('SPEC I-K1/I-K2: type fallback requires generation ownership, and key rows do not shadow it', () => {
-  const target = `GlobalObjectId_V1-2-${HEX}-100-0`;
+test('SPEC I-K1/I-K2: type rows write only owned targets; rows at every name emit independently, one per slot', () => {
   const tables = [[
-    ['doc;1:2', '', target, ''],
+    ['doc;1:2', '', OBJ, ''],
     ['doc;1:2', 'name', 'type:1', 'm_Name'],
+    ['FRAME', 'visible', 'type:1', 'm_IsActive'],
     ['FRAME', 'name', 'type:1', 'm_Name'],
   ]];
-
-  const unowned = ctxFor(tables);
-  const unownedRows = landings(unowned, entry('doc;1:2')).filter(l => l.declared[1] === 'name');
-  assert.equal(unownedRows.length, 2, 'rows at own and type keys emit independently');
-  assert.equal(unownedRows.filter(l => l.value !== undefined).length, 1,
-    'the type-level row is gated off because the target is not directly generated');
-
-  const owned = ctxFor(tables, { generated: [target] });
-  const ownedRows = landings(owned, entry('doc;1:2')).filter(l => l.declared[1] === 'name');
-  assert.equal(ownedRows.length, 2);
-  assert.equal(ownedRows.filter(l => l.value !== undefined).length, 2,
-    'direct ctx.generated membership admits the type-level channel without removing the key-level channel');
+  const brown = specWorld({ page: [nodeOf('1:2', 'FRAME')], objects: sceneObjects });
+  const owned = specWorld({ page: [nodeOf('1:2', 'FRAME')], objects: sceneObjects, made: [OBJ] });
+  try {
+    assert.deepEqual(slotsOf(brown.ask('sync', tables)), [['doc;1:2|name|type:1|m_Name', OBJ, 'm_Name']],
+      'the type-level rows are gated off because the target is not generated');
+    assert.deepEqual(slotsOf(owned.ask('sync', tables)).sort(),
+      [['FRAME|visible|type:1|m_IsActive', OBJ, 'm_IsActive'], ['doc;1:2|name|type:1|m_Name', OBJ, 'm_Name']],
+      'the type-level channel writes the generated object; at the shared slot the node’s own row ranks first');
+  } finally { brown.done(); owned.done(); }
 });
 
-test('SPEC I-K4/I-K5: object kind is component-root-only and none propagates to descendants', () => {
-  const obj = `GlobalObjectId_V1-2-${HEX}-100-0`;
-  const ownOnly = ctxFor([[['doc;1:2', '', obj, '']]]);
-  assert.equal(decide(ownOnly, entry('doc;1:2')).kind, 'types',
-    'an object row at at:own must not decide object kind');
-
-  const componentRoot = ctxFor([[['component-token', '', obj, '']]]);
-  const e = entry('doc;1:2', 'INSTANCE', [{ key: 'component-token', at: 'component' }]);
-  assert.equal(decide(componentRoot, e).kind, 'object');
-
-  const typeOne = ctxFor([[['FRAME', '', 'type:1', '']]]);
-  assert.deepEqual(decide(typeOne, entry('doc;1:2')).rows, [], 'type:1 is anchor mechanics, not a deciding component type');
-
-  const noneCtx = ctxFor([[['parent-key', '', NONE, '']]]);
-  const parent = { node: { id: 'p', type: 'FRAME', name: 'P' }, parent: null, children: [], names: [{ key: 'parent-key', at: 'own' }] };
-  const child = { node: { id: 'c', type: 'FRAME', name: 'C' }, parent, children: [], names: [{ key: 'child-key', at: 'own' }] };
-  assert.equal(skipOf(noneCtx, child), 'parent-key');
+test('SPEC I-K4/I-K5: object kind is component-root-only; none excludes the node and its subtree', () => {
+  const SRC = 'f'.repeat(32);
+  const obj = `GlobalObjectId_V1-1-${SRC}-1-0`;
+  const w = specWorld({
+    files: { 'Fake.prefab': [SRC, ['--- !u!1 &1', 'GameObject:', '  m_Name: R', '  m_Component: []']] },
+    page: [nodeOf('1:2', 'FRAME'), nodeOf('2:1', 'INSTANCE', { componentId: '9:0' }),
+      nodeOf('3:0', 'FRAME', { children: [nodeOf('3:1', 'FRAME')] })],
+    deps: [nodeOf('9:0', 'COMPONENT', { componentKey: 'component-token' })],
+    components: { '9:0': { key: 'component-token', name: 'C', remote: true } },
+  });
+  try {
+    const comps = (pairs, node) => { const a = w.ask('fields', pairs, { node }); assert.equal(a.ok, true, a.error); return a.components; };
+    assert.equal(comps([[['doc;1:2', '', obj, '']]], '1:2').kind, 'types', 'an object row at at:own must not decide object kind');
+    assert.equal(comps([[['component-token', '', obj, '']]], '2:1').kind, 'object');
+    assert.deepEqual(comps([[['FRAME', '', 'type:1', '']]], '1:2').rows, [], 'type:1 is anchor mechanics, not a deciding component type');
+    const tree = w.ask('tree', [[['doc;3:0', '', 'none', '']]]);
+    assert.equal(tree.ok, true, tree.error);
+    assert.equal(tree.nodes.find(n => n.id === '3:1').skip, 'doc;3:0', 'none reaches the subtree');
+    assert.equal(tree.nodes.find(n => n.id === '1:2').skip, null);
+  } finally { w.done(); }
 });
 
-test('SPEC I-K6/I-K7: generation refuses counterparts and records ownership only as made rows', () => {
+test('SPEC I-K6/I-K7: add refuses a counterpart or an excluded node, and records ownership only as made rows', () => {
   const parentGid = `GlobalObjectId_V1-2-${HEX}-900-0`;
-  const target = `GlobalObjectId_V1-2-${HEX}-100-0`;
-  const paired = ctxFor([[['doc;1:2', '', target, '']]]);
-  assert.throws(() => generate(paired, null, entry('doc;1:2'), parentGid), /already has a counterpart/);
-
-  const a = ctxFor([[]]);
-  const b = ctxFor([[]]);
-  const outA = generate(a, null, entry('doc;1:2'), parentGid);
-  const outB = generate(b, null, entry('doc;1:2'), parentGid);
-  assert.deepEqual(outA, outB, 'deterministic seed contract makes regeneration stable');
-  assert.equal(outA.added.length, 1);
-  assert.ok(outA.added[0].components.includes('type:224'), 'generated UI objects carry baseline RectTransform');
-  assert.deepEqual(outA.records, [['doc;1:2', '', outA.added[0].unity, '']]);
+  const w = specWorld({ page: [nodeOf('1:2', 'FRAME')], objects: { ...sceneObjects, [parentGid]: { parent: null, comps: [] } } });
+  try {
+    const add = pairs => w.ask('add', pairs, { node: '1:2', into: parentGid });
+    assert.throws(() => add([[['doc;1:2', '', OBJ, '']]]), /already has a counterpart/);
+    assert.throws(() => add([[['doc;1:2', '', 'none', '']]]), /marked not to generate/);
+    const a = add([[]]), b = add([[]]);
+    assert.equal(a.ok, true, a.error);
+    assert.deepEqual(a, b, 'deterministic seed contract makes regeneration stable');
+    assert.equal(a.added.length, 1);
+    assert.ok(a.added[0].components.includes('type:224'), 'generated UI objects carry baseline RectTransform');
+    assert.deepEqual(a.records, [['doc;1:2', '', a.added[0].unity, '']]);
+  } finally { w.done(); }
 });
 
 test('SPEC 3.3/I-K12: upstream paints stays lossless across gradients, blend modes, and CROP images', () => {
@@ -201,39 +196,34 @@ test('folded type-1 nested prefab anchor resolves component targets to canonical
   const foldedGo = `${(555n ^ 777n) & mask}`;
   const expectedRt = `${(555n ^ 888n) & mask}`;
   const anchor = `GlobalObjectId_V1-1-${hostGuid}-${foldedGo}-0`;
-  const hostYaml = [
-    '--- !u!1001 &555',
-    'PrefabInstance:',
-    `  m_SourcePrefab: {fileID: 100100000, guid: ${srcGuid}, type: 3}`,
-    '  m_Modification:',
-    '    m_Modifications: []',
-  ].join('\n');
-  const hostModel = fileModel(hostYaml);
-  const src = {
-    objects: new Map([
-      ['777', { typeName: 'GameObject', classId: 1, members: { m_Name: 'Btn', m_Component: [{ component: { $ref: '888', type: 3 } }] } }],
-      ['888', { typeName: 'RectTransform', classId: 224, members: { m_GameObject: { $ref: '777', type: 3 } } }],
-    ]),
-  };
-  const ctx = ctxFor([
-    [
+  const w = specWorld({
+    files: {
+      'Src.prefab': [srcGuid, ['--- !u!1 &777', 'GameObject:', '  m_Name: Btn', '  m_Component:', '  - component: {fileID: 888}',
+        '--- !u!224 &888', 'RectTransform:', '  m_GameObject: {fileID: 777}', '  m_Father: {fileID: 0}', '  m_Children: []']],
+      'Host.prefab': [hostGuid, ['--- !u!1 &500', 'GameObject:', '  m_Name: Host', '  m_Component:', '  - component: {fileID: 501}',
+        '--- !u!224 &501', 'RectTransform:', '  m_GameObject: {fileID: 500}', '  m_Father: {fileID: 0}', '  m_Children:', '  - {fileID: 556}',
+        '--- !u!1001 &555', 'PrefabInstance:', `  m_SourcePrefab: {fileID: 100100000, guid: ${srcGuid}, type: 3}`,
+        '  m_Modification:', '    m_TransformParent: {fileID: 501}', '    m_Modifications: []',
+        '--- !u!224 &556 stripped', 'RectTransform:', `  m_CorrespondingSourceObject: {fileID: 888, guid: ${srcGuid}, type: 3}`, '  m_PrefabInstance: {fileID: 555}']],
+    },
+    page: [nodeOf('1:2', 'INSTANCE', { componentId: '9:0', fillPaints: [{ type: 'SOLID', color: { r: 1, g: 0, b: 0, a: 1 } }] })],
+    deps: [nodeOf('9:0', 'COMPONENT', { componentKey: 'comp-tok' })],
+    components: { '9:0': { key: 'comp-tok', name: 'C', remote: true } },
+    made: [anchor],
+  });
+  try {
+    const a = w.ask('sync', [[
       ['doc;1:2', '', anchor, ''],
-      ['comp-tok', '', `GlobalObjectId_V1-1-${srcGuid}-1001-0`, ''],
+      ['comp-tok', '', `GlobalObjectId_V1-1-${srcGuid}-777-0`, ''],
       ['INSTANCE', 'size.x', 'type:224', 'm_SizeDelta.x'],
       ['INSTANCE', 'fillPaints', 'type:114:fe87c0e1cc204ed48ad3b37840f39efc', 'm_Color'],
-    ],
-  ], { generated: [anchor] });
-  ctx.unityFile = g => (g === hostGuid ? { model: hostModel } : null);
-  ctx.sourceOf = g => (g === srcGuid ? src : undefined);
-  ctx.view = () => ({ pathOf: g => (g === hostGuid ? 'Assets/Host.prefab' : g === srcGuid ? 'Assets/Src.prefab' : '') });
-  const e = entry('doc;1:2', 'INSTANCE', [{ key: 'comp-tok', at: 'component' }]);
-  e.node.fillPaints = [{ type: 'SOLID', color: { r: 1, g: 0, b: 0, a: 1 } }];
-  const ls = landings(ctx, e);
-  const sx = ls.find(l => l.declared[1] === 'size.x');
-  assert.equal(sx?.pair?.[2], `GlobalObjectId_V1-1-${hostGuid}-${expectedRt}-0`);
-  assert.notEqual(sx?.value, undefined);
-  const fp = ls.find(l => l.declared[1] === 'fillPaints');
-  assert.equal(fp?.value, undefined, 'structure fillPaints rule is gated off on PrefabInstance root');
+    ]]);
+    assert.equal(a.ok, true, a.error);
+    const sx = a.leaves.filter(l => l.declared[1] === 'size.x');
+    assert.deepEqual(sx.map(l => l.pair[2]), [`GlobalObjectId_V1-1-${hostGuid}-${expectedRt}-0`]);
+    assert.notEqual(sx[0].value, undefined);
+    assert.equal(a.leaves.some(l => l.declared[1] === 'fillPaints'), false, 'structure fillPaints rule is gated off on PrefabInstance root');
+  } finally { w.done(); }
 });
 
 function storeZip(entries) {
@@ -326,4 +316,90 @@ test('AGENT §2/§3: core works standalone with zero sibling scans for figma-ada
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('SPEC 5.4: fields answer carries key/names/fields/components and no flat nodeFacts map', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'f2u-fields-shape-'));
+  try {
+    const proj = path.join(dir, 'proj');
+    const work = path.join(dir, 'work');
+    fs.mkdirSync(path.join(proj, 'Assets'), { recursive: true });
+    fs.mkdirSync(work, { recursive: true });
+
+    const docPath = path.join(dir, 'design.json');
+    fs.writeFileSync(docPath, JSON.stringify({
+      _origin: { fileKey: 'FIELDS54' },
+      document: {
+        id: '0:0', type: 'DOCUMENT', name: 'Doc',
+        children: [{
+          id: '0:1', type: 'CANVAS', name: 'P1',
+          children: [{
+            id: '7:1', type: 'FRAME', name: 'Root', visible: true,
+            size: { x: 10, y: 20 },
+            transform: { m00: 1, m01: 0, m02: 0, m10: 0, m11: 1, m12: 0 },
+            children: [],
+          }],
+        }],
+      },
+    }));
+
+    const ans = dispatch({ command: 'fields', project: proj, work, docs: [docPath], pairs: [], node: '7:1' });
+    assert.equal(ans.ok, true, ans.error);
+    assert.equal(typeof ans.key, 'string');
+    assert.ok(Array.isArray(ans.names) && ans.names.length > 0, 'names lattice present');
+    assert.ok(Array.isArray(ans.fields) && ans.fields.length > 0, 'per-cell fields present');
+    assert.ok(ans.fields.every(f => typeof f.path === 'string' && 'value' in f && Array.isArray(f.pairs) && Array.isArray(f.refs)),
+      'field entries keep path/value/pairs/refs shape');
+    assert.ok(ans.components && typeof ans.components === 'object' && typeof ans.components.kind === 'string',
+      'component decision present');
+    assert.ok(!('nodeFacts' in ans), 'fields answer must not serialize a flat nodeFacts map');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('SPEC I-E12: records rank below every rule table, so an explicit row outranks a record', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'f2u-records-'));
+  try {
+    const project = path.join(dir, 'proj'), work = path.join(dir, 'work'), doc = path.join(dir, 'design.json');
+    fs.mkdirSync(path.join(project, 'Assets'), { recursive: true });
+    fs.mkdirSync(work, { recursive: true });
+    const at = { m00: 1, m01: 0, m02: 0, m10: 0, m11: 1, m12: 0 };
+    fs.writeFileSync(doc, JSON.stringify({ _origin: { fileKey: 'REC' }, document: { id: '0:0', type: 'DOCUMENT', name: 'Doc', children: [
+      { id: '0:1', type: 'CANVAS', name: 'Page', children: [
+        { id: '7:2', type: 'TEXT', name: 'Label', visible: true, size: { x: 10, y: 20 }, transform: at, textData: { characters: 'hi' }, children: [] }] }] } }));
+    const A = `GlobalObjectId_V1-2-${HEX}-100-0`, B = `GlobalObjectId_V1-2-${HEX}-200-0`;
+    const objects = { [A]: { comps: [] }, [B]: { comps: [] } };
+    const nameRow = ['TEXT', 'name', 'type:1', 'm_Name'];
+    const landed = (pairs, records) => {
+      const ans = dispatch({ command: 'sync', project, work, docs: [doc], pairs, records, made: [A, B], objects, refresh: true });
+      assert.equal(ans.ok, true, ans.error);
+      return { at: ans.leaves.filter(l => l.pair[3] === 'm_Name').map(l => l.pair[2]), faults: ans.faults.filter(f => f.kind === 'bad-record' || f.kind === 'bad-row') };
+    };
+    assert.deepEqual(landed([[['REC;7:2', '', A, ''], nameRow]], [['REC;7:2', '', B, '']]).at, [A], 'a record outranked an explicit row');
+    assert.deepEqual(landed([[nameRow]], [['REC;7:2', '', B, '']]).at, [B], 'a record alone no longer pairs');
+    assert.deepEqual(landed([[nameRow]], [['REC;7:2', 'name', B, 'm_Name']]).faults.map(f => f.kind), ['bad-record']);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('SPEC I-E12: a rule at any of a node’s names outranks a record at a more specific name', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'f2u-records-'));
+  try {
+    const project = path.join(dir, 'proj'), work = path.join(dir, 'work'), doc = path.join(dir, 'design.json');
+    fs.mkdirSync(path.join(project, 'Assets'), { recursive: true });
+    fs.mkdirSync(work, { recursive: true });
+    const at = { m00: 1, m01: 0, m02: 0, m10: 0, m11: 1, m12: 0 };
+    // 9:1 is a member of a local component: its names are its own key, then the component key ck/9:1.
+    fs.writeFileSync(doc, JSON.stringify({ _origin: { fileKey: 'REC' }, document: { id: '0:0', type: 'DOCUMENT', name: 'Doc', children: [
+      { id: '0:1', type: 'CANVAS', name: 'Page', children: [
+        { id: '9:0', type: 'COMPONENT', name: 'C', componentKey: 'ck', visible: true, size: { x: 50, y: 50 }, transform: at, children: [
+          { id: '9:1', type: 'TEXT', name: 'Label', visible: true, size: { x: 10, y: 20 }, transform: at, textData: { characters: 'hi' }, children: [] }] }] }] },
+    components: { '9:0': { key: 'ck', name: 'C', remote: false } } }));
+    const A = `GlobalObjectId_V1-2-${HEX}-100-0`, B = `GlobalObjectId_V1-2-${HEX}-200-0`;
+    const objects = { [A]: { comps: [] }, [B]: { comps: [] } };
+    const pairs = [[['ck/9:1', '', A, ''], ['REC;9:1', 'name', 'type:1', 'm_Name']]];
+    const ans = dispatch({ command: 'sync', project, work, docs: [doc], pairs, records: [['REC;9:1', '', B, '']], made: [A, B], objects, refresh: true });
+    assert.equal(ans.ok, true, ans.error);
+    assert.deepEqual(ans.leaves.filter(l => l.pair[3] === 'm_Name').map(l => l.pair[2]), [A], 'a record outranked a rule');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

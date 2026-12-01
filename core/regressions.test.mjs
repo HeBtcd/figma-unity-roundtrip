@@ -1,18 +1,30 @@
 import test from 'node:test';
+import { dispatch } from '../shell/cli.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { contextOf, corr, landings } from './kernel.mjs';
-import { fold } from './compiler/ids.mjs';
-import { parseUnityYaml, unityRefs } from './compiler/yaml.mjs';
-import { resolve as resolveCells } from './compiler/cells.mjs';
-import { valueOf } from './value.mjs';
-import { parseGid } from './unityfile.mjs';
+import { fold } from '../backend/unity/ids.mjs';
+import { parseUnityYaml, unityRefs } from '../backend/unity/yaml.mjs';
+import { resolve as resolveCells } from '../backend/unity/cells.mjs';
+import { valueOf } from '../backend/unity/value.mjs';
+import { parseGid } from '../backend/unity/unityfile.mjs';
 
 const HEX_A = '1'.repeat(32);
 const HEX_B = '2'.repeat(32);
+
+
+// What the CLI answers for one request: each node's counterpart (tree) and the writes sync lands
+// on it (the editor's object round is not needed: every target here is a prefab file object).
+const answersFor = req => {
+  const sync = dispatch({ command: 'sync', ...req });
+  assert.equal(sync.ok, true, sync.error);
+  const tree = dispatch({ command: 'tree', doc: 0, ...req });
+  assert.equal(tree.ok, true, tree.error);
+  const nodes = new Map(tree.nodes.map(n => [n.id, n]));
+  return { sync, unityOf: id => nodes.get(id)?.unity ?? null, leavesAt: id => sync.leaves.filter(l => l.at === nodes.get(id)?.key) };
+};
 
 test('REGRESSION yaml.block_seq_item_dropped: block sequence items written as -\\n  key: val parse intact', () => {
   const yaml = [
@@ -100,94 +112,6 @@ test('REGRESSION yaml.multiline_quoted_string_truncated: parseMap folds multi-li
   assert.equal(doc.members.m_text, 'hello world');
   assert.equal(doc.members.m_single, 'line1 line2');
   assert.equal(doc.members.m_next, 42);
-});
-
-test('REGRESSION kernel.structural_in: resolves 25+ level nested nodes and respects intermediate parent path', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'f2u-reg-'));
-  try {
-    const proj = path.join(dir, 'proj');
-    const work = path.join(dir, 'work');
-    fs.mkdirSync(path.join(proj, 'Assets'), { recursive: true });
-    fs.mkdirSync(work, { recursive: true });
-
-    const depth = 26;
-    let figCur = {
-      id: '50:0', type: 'COMPONENT', name: 'DeepComp', componentKey: 'deep_comp_key',
-      visible: true, size: { x: 100, y: 100 }, transform: { m00: 1, m01: 0, m02: 0, m10: 0, m11: 1, m12: 0 },
-      children: [],
-    };
-    const compDeep = figCur;
-    const deepLines = ['%YAML 1.1', '%TAG !u! tag:unity3d.com,2011:'];
-    for (let i = 0; i <= depth; i++) {
-      if (i > 0) {
-        const kid = { id: `50:${i}`, type: i === depth ? 'TEXT' : 'FRAME', name: i === depth ? 'DeepLeaf' : `L${i}`, children: [] };
-        figCur.children.push(kid);
-        figCur = kid;
-      }
-      const goId = 1000 + i * 2;
-      const rtId = 1001 + i * 2;
-      const name = i === 0 ? 'DeepComp' : i === depth ? 'DeepLeaf' : `L${i}`;
-      const father = i === 0 ? 0 : 1001 + (i - 1) * 2;
-      const childLine = i < depth ? `  m_Children:\n  - {fileID: ${1001 + (i + 1) * 2}}` : '  m_Children: []';
-      deepLines.push(
-        `--- !u!1 &${goId}`,
-        'GameObject:',
-        `  m_Name: ${name}`,
-        '  m_Component:',
-        `  - component: {fileID: ${rtId}}`,
-        `--- !u!224 &${rtId}`,
-        'RectTransform:',
-        `  m_GameObject: {fileID: ${goId}}`,
-        `  m_Father: {fileID: ${father}}`,
-        childLine,
-      );
-    }
-    fs.writeFileSync(path.join(proj, 'Assets', 'Deep.prefab'), `${deepLines.join('\n')}\n`);
-    fs.writeFileSync(path.join(proj, 'Assets', 'Deep.prefab.meta'), `fileFormatVersion: 2\nguid: ${HEX_A}\n`);
-
-    const dupLines = [
-      '%YAML 1.1',
-      '%TAG !u! tag:unity3d.com,2011:',
-      '--- !u!1 &100', 'GameObject:', '  m_Name: DupRoot', '  m_Component:', '  - component: {fileID: 101}',
-      '--- !u!224 &101', 'RectTransform:', '  m_GameObject: {fileID: 100}', '  m_Father: {fileID: 0}', '  m_Children:', '  - {fileID: 201}', '  - {fileID: 301}',
-      '--- !u!1 &200', 'GameObject:', '  m_Name: BranchA', '  m_Component:', '  - component: {fileID: 201}',
-      '--- !u!224 &201', 'RectTransform:', '  m_GameObject: {fileID: 200}', '  m_Father: {fileID: 101}', '  m_Children: []',
-      '--- !u!1 &300', 'GameObject:', '  m_Name: BranchB', '  m_Component:', '  - component: {fileID: 301}',
-      '--- !u!224 &301', 'RectTransform:', '  m_GameObject: {fileID: 300}', '  m_Father: {fileID: 101}', '  m_Children:', '  - {fileID: 401}',
-      '--- !u!1 &400', 'GameObject:', '  m_Name: Label', '  m_Component:', '  - component: {fileID: 401}',
-      '--- !u!224 &401', 'RectTransform:', '  m_GameObject: {fileID: 400}', '  m_Father: {fileID: 301}', '  m_Children: []',
-    ];
-    fs.writeFileSync(path.join(proj, 'Assets', 'Dup.prefab'), `${dupLines.join('\n')}\n`);
-    fs.writeFileSync(path.join(proj, 'Assets', 'Dup.prefab.meta'), `fileFormatVersion: 2\nguid: ${HEX_B}\n`);
-
-    const compDup = {
-      id: '60:0', type: 'COMPONENT', name: 'DupComp', componentKey: 'dup_comp_key',
-      children: [
-        { id: '60:1', type: 'FRAME', name: 'BranchA', children: [{ id: '60:2', type: 'TEXT', name: 'Label', children: [] }] },
-        { id: '60:3', type: 'FRAME', name: 'BranchB', children: [{ id: '60:4', type: 'TEXT', name: 'Label', children: [] }] },
-      ],
-    };
-    const docPath = path.join(dir, 'design.json');
-    fs.writeFileSync(docPath, JSON.stringify({
-      _origin: { fileKey: 'REG1' },
-      document: { id: '0:0', type: 'DOCUMENT', name: 'Reg', children: [{ id: '0:1', type: 'CANVAS', name: 'P1', children: [compDeep, compDup] }] },
-      components: { '50:0': { key: 'deep_comp_key', name: 'DeepComp' }, '60:0': { key: 'dup_comp_key', name: 'DupComp' } },
-    }));
-
-    const ctx = contextOf({
-      project: proj, work, docs: [docPath], refresh: true,
-      pairs: [
-        ['deep_comp_key', '', `GlobalObjectId_V1-1-${HEX_A}-1000-0`, ''],
-        ['dup_comp_key', '', `GlobalObjectId_V1-1-${HEX_B}-100-0`, ''],
-      ],
-    });
-    const session = ctx.ws.sessions[0];
-    assert.equal(corr(ctx, session.index.byId.get(`50:${depth}`))?.unity, `GlobalObjectId_V1-1-${HEX_A}-${1000 + depth * 2}-0`);
-    assert.equal(corr(ctx, session.index.byId.get('60:2')), null);
-    assert.equal(corr(ctx, session.index.byId.get('60:4'))?.unity, `GlobalObjectId_V1-1-${HEX_B}-400-0`);
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
 });
 
 test('REGRESSION value.closed_enum_unhandled_crash: closed enums return miss() instead of throwing', () => {
@@ -293,7 +217,7 @@ test('REGRESSION kernel.member_property_correspond: explicit component member pr
     }));
 
     const instRootAnchor = `GlobalObjectId_V1-1-${hostGuid}-${fold(['555', '1021'])}-0`;
-    const ctx = contextOf({
+    const { sync, unityOf, leavesAt } = answersFor({
       project: proj, work, docs: [docPath], refresh: true,
       made: [instRootAnchor],
       pairs: [
@@ -309,24 +233,46 @@ test('REGRESSION kernel.member_property_correspond: explicit component member pr
       ],
     });
 
-    const session = ctx.ws.sessions[0];
-    const labelEntry = session.index.byId.get('I10:1;3:1');
-    assert.ok(labelEntry, 'expanded instance label node exists');
-    assert.equal(corr(ctx, labelEntry), null, 'renamed label node has no structural GameObject counterpart');
+    // Nothing pairs the label's master (a field row is not a pair row), so nothing is guessed from
+    // names: the label has no counterpart, is reported underived, and its writes wait for add (Ax4).
+    assert.equal(unityOf('I10:1;3:1'), null, 'renamed label node has no structural GameObject counterpart');
+    assert.deepEqual(sync.faults.filter(x => x.source === 'DOC1;10:1;3:1').map(x => x.kind).sort(), ['awaits-create', 'underived']);
+    assert.deepEqual(leavesAt('I10:1;3:1'), [], 'a write landed on a guessed counterpart');
+    assert.ok(!sync.leaves.some(l => l.declared[0] === 'TEXT' && l.declared[1] === 'size.x'), 'TEXT placement rule does not leak into PrefabInstance child');
 
-    const ls = landings(ctx, labelEntry);
-    const compLanding = ls.find(l => l.declared[0] === 'btn_key/3:1' && l.declared[3] === 'm_text');
-    assert.equal(compLanding?.pair?.[2], `GlobalObjectId_V1-1-${hostGuid}-${fold(['555', '1818'])}-0`);
-    assert.deepEqual(compLanding?.value, { characters: '确定', runs: [] });
-
-    const sizeLanding = ls.find(l => l.declared[0] === 'TEXT' && l.declared[1] === 'size.x');
-    assert.equal(sizeLanding?.value, undefined, 'TEXT placement rule does not leak into PrefabInstance child');
+    // Once a row pairs the member (its Unity object may be named anything), the member's field row
+    // folds the source component into the instance.
+    const paired = answersFor({
+      project: proj, work, docs: [docPath], made: [instRootAnchor],
+      pairs: [
+        [
+          ['DOC1;10:1', '', instRootAnchor, ''],
+          ['btn_key', '', `GlobalObjectId_V1-1-${srcGuid}-1021-0`, ''],
+          ['btn_key/3:1', '', `GlobalObjectId_V1-1-${srcGuid}-2710-0`, ''],
+          ['btn_key/3:1', 'textData.characters', `GlobalObjectId_V1-1-${srcGuid}-1818-0`, 'm_text'],
+        ],
+        [
+          ['TEXT', 'size.x', 'type:224', 'm_SizeDelta.x'],
+          ['TEXT', 'textData.characters', `type:114:${tmpScriptGuid}`, 'm_text'],
+        ],
+      ],
+    });
+    assert.equal(paired.unityOf('I10:1;3:1'), `GlobalObjectId_V1-1-${hostGuid}-${fold(['555', '2710'])}-0`);
+    const comp = paired.leavesAt('I10:1;3:1').filter(l => l.declared[0] === 'btn_key/3:1' && l.declared[3] === 'm_text');
+    assert.deepEqual(comp.map(l => [l.pair[2], l.value]), [[`GlobalObjectId_V1-1-${hostGuid}-${fold(['555', '1818'])}-0`, { characters: '确定', runs: [] }]]);
+    assert.ok(!paired.sync.leaves.some(l => l.declared[0] === 'TEXT' && l.declared[1] === 'size.x'), 'TEXT placement rule leaked into a PrefabInstance child');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test('REGRESSION kernel.prefab_member_content_domain: native TEXT content penetrates nested PrefabInstance without leaking layout/image or guessing duplicate names', () => {
+// The member is paired by an explicit component-member row: pairing by terminal name (structuralIn)
+// was removed by owner decision, so names alone never pair (duplicate or not).
+// The Figma component wraps its label in a frame the prefab lacks. Owner decision (AGENTS.md,
+// hierarchy mismatch): the wrapper is underived and its members are not re-attached to an ancestor
+// (no elide rule), so nothing is written into the instance on a guess. Content-only writes into
+// generated instance members are pinned by the GUARD SPEC I-K1 property and core/unity-sync.test.mjs.
+test('REGRESSION kernel.prefab_member_content_domain: a wrapper the prefab lacks is not elided; no layout/image leak on the instance; duplicate names are not guessed', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'f2u-prefab-member-'));
   try {
     const proj = path.join(dir, 'proj');
@@ -473,7 +419,7 @@ test('REGRESSION kernel.prefab_member_content_domain: native TEXT content penetr
       ...JSON.parse(fs.readFileSync(new URL('../unity/Templates/default.json', import.meta.url), 'utf8')).pairs,
       ['INSTANCE', 'fillPaints', `type:114:${imgScriptGuid}`, 'm_Color'],
     ];
-    const ctx = contextOf({
+    const { sync, unityOf, leavesAt } = answersFor({
       project: proj, work, docs: [docPath], refresh: true,
       made: [instRootAnchor, dupRootAnchor],
       pairs: [
@@ -482,32 +428,24 @@ test('REGRESSION kernel.prefab_member_content_domain: native TEXT content penetr
           ['DOC1;10:2', '', dupRootAnchor, ''],
           ['btn_key_unpaired_text', '', `GlobalObjectId_V1-1-${srcGuid}-1021-0`, ''],
           ['btn_key_dup', '', `GlobalObjectId_V1-1-${dupSrcGuid}-1021-0`, ''],
+          ['btn_key_unpaired_text/3:1', '', `GlobalObjectId_V1-1-${srcGuid}-2710-0`, ''],
         ],
         defaultRules,
       ],
     });
 
-    const session = ctx.ws.sessions[0];
-    const rootEntry = session.index.byId.get('10:1');
-    const wrapperEntry = session.index.byId.get('I10:1;3:0');
-    const labelEntry = session.index.byId.get('I10:1;3:1');
-    const dupLabelEntry = session.index.byId.get('I10:2;4:1');
+    assert.equal(unityOf('I10:1;3:0'), null, 'the wrapper the prefab lacks was paired');
+    assert.equal(unityOf('I10:1;3:1'), null, 'the label was re-attached past its unpaired wrapper (elided)');
+    assert.ok(sync.faults.some(x => x.kind === 'underived' && x.source === 'DOC1;10:1;3:0'), 'the hierarchy mismatch was not reported');
+    assert.equal(unityOf('I10:2;4:1'), null, 'duplicate child names under wrapper-skipped PrefabInstance return null instead of guessing');
 
-    assert.equal(corr(ctx, labelEntry)?.unity, `GlobalObjectId_V1-1-${hostGuid}-${fold(['555', '2710'])}-0`);
-    assert.equal(corr(ctx, dupLabelEntry), null, 'duplicate child names under wrapper-skipped PrefabInstance return null instead of guessing');
-
-    const rootLeaves = landings(ctx, rootEntry).filter(l => l.value !== undefined);
+    const rootLeaves = leavesAt('10:1');
     assert.ok(rootLeaves.some(l => l.declared[1] === 'size.x' && l.pair[2] === `GlobalObjectId_V1-1-${hostGuid}-${fold(['555', '1022'])}-0`));
     assert.equal(rootLeaves.some(l => l.declared[1] === 'fillPaints'), false, 'INSTANCE fillPaints structure rule is gated off on PrefabInstance root');
 
-    const labelLeaves = landings(ctx, labelEntry).filter(l => l.value !== undefined);
-    assert.equal(labelLeaves.length, 1);
-    assert.equal(labelLeaves[0].declared[0], 'TEXT');
-    assert.equal(labelLeaves[0].pair[2], `GlobalObjectId_V1-1-${hostGuid}-${fold(['555', '1818'])}-0`);
-    assert.equal(labelLeaves[0].pair[3], 'm_text');
-    assert.deepEqual(labelLeaves[0].value, { characters: 'VISUAL TO PREFAB', runs: [] });
+    assert.deepEqual(leavesAt('I10:1;3:1'), [], 'a write landed in the instance on a guessed counterpart');
 
-    const wrapperLeaves = landings(ctx, wrapperEntry).filter(l => l.value !== undefined);
+    const wrapperLeaves = leavesAt('I10:1;3:0');
     assert.deepEqual(wrapperLeaves, [], 'FRAME layout/fill rules from default.json do not leak into PrefabInstance children');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

@@ -1,4 +1,4 @@
-import { identity } from '../identity.mjs';
+import { identity } from './identity.mjs';
 
 const annotate = node => {
   if (typeof node.id === 'string' && node.id.includes(';'))

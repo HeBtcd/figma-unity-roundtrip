@@ -1,10 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { open } from './session.mjs';
-import { docOf } from './compiler/doc.mjs';
-import { relKey } from './compiler/ids.mjs';
-import { viewOf, signOf } from './view.mjs';
+import { open } from '../frontend/figma/session.mjs';
+import { docOf } from '../frontend/figma/doc.mjs';
+import { relKey } from '../backend/unity/ids.mjs';
+import { viewOf, signOf } from '../backend/unity/view.mjs';
 
 export const isInternalPage = p => p.internalOnly === true || p.id === '0:dependencies';
 export const isMasterType = n => n.type === 'SYMBOL' || n.type === 'COMPONENT';

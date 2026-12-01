@@ -242,6 +242,7 @@ namespace F2U
             using var trace = new SyncTrace();
             trace.Mark("sync-start");
             List<Leaf> leaves = null;
+            string faultReport = null;
             var totalWritten = 0;
             var allPassesUsedUndo = true;
             for (var pass = 0; pass < 3; pass++)
@@ -267,6 +268,7 @@ namespace F2U
                 }
 
                 leaves = answer.At("leaves").Arr().ConvertAll(Leaf.Read);
+                faultReport = FaultReport.Of(answer, "sync");
                 var factsByNode = answer.At("facts") as Dictionary<string, object>;
                 var passUndo = leaves.Count <= UndoBatchLimit;
                 var passGroup = group;
@@ -372,6 +374,7 @@ namespace F2U
             }
 
             trace.Mark("sync-end", count: totalWritten);
+            if (faultReport != null) Debug.LogWarning(faultReport);
             onSyncLeaves?.Invoke(leaves);
             return allPassesUsedUndo;
         }
@@ -391,6 +394,8 @@ namespace F2U
             RoundtripWindow.LogGesture("add", ask);
             var answer = Checked(await Kernel.Run("add", reqFactory(ask)));
             if (!answer.At("ok").Flag()) return null;
+            var addFaults = FaultReport.Of(answer, "add " + name);
+            if (addFaults != null) Debug.LogWarning(addFaults);
             if (answer.At("added").Arr().Count == 0) return answer;
 
             var records = w.RowsAt(recordsFile);

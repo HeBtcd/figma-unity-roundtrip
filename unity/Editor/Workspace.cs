@@ -250,9 +250,11 @@ namespace F2U
 
         bool TablePresent(string path) => !string.IsNullOrEmpty(path) && (ContentOf(path) != null || File.Exists(path));
 
+        // The rule chain only. Records files are ownership facts and never enter it (SPEC I-E12);
+        // they reach the kernel through the request's separate `records` field.
         public List<string> Tables()
         {
-            var paths = RecordTables();
+            var paths = new List<string>();
             var wt = RoundtripSettings.WriteTargetOf(CurrentDoc);
             if (TablePresent(wt)) paths.Add(wt);
             foreach (var r in RoundtripSettings.InheritedRulesFor(CurrentDoc))
@@ -272,15 +274,36 @@ namespace F2U
             return chain;
         }
 
-        public List<object> PairsRequest() => Tables()
-            .Select(t => (object)RowsAt(t).Where(r =>
-                !RoundtripSettings.IsRecords(t) || r == null || r.Count < 3 || !(r[2] is string g) || !Apply.DeadGid(g))
-                .Cast<object>().ToList())
+        public List<object> PairsRequest() => PairsRows(Tables(), RowsAt);
+
+        static List<object> PairsRows(IEnumerable<string> tables, Func<string, List<List<object>>> rowsAt) => tables
+            .Select(t => (object)rowsAt(t).Cast<object>().ToList())
             .ToList();
+
+        static List<object> RecordRows(IEnumerable<string> tables, Func<string, List<List<object>>> rowsAt) => tables
+            .SelectMany(rowsAt)
+            .Where(r => r != null && !(r.Count >= 3 && r[2] is string g && Apply.DeadGid(g)))
+            .Cast<object>().ToList();
+
+        internal void KernelRequests(out List<object> pairs, out List<object> records, out List<object> made)
+        {
+            var tables = Tables();
+            var recordTables = RecordTables();
+            var parsed = new Dictionary<string, List<List<object>>>();
+            List<List<object>> RowsAtOnce(string path)
+            {
+                if (!parsed.TryGetValue(path, out var rows))
+                    parsed[path] = rows = RowsAt(path);
+                return rows;
+            }
+            pairs = PairsRows(tables, RowsAtOnce);
+            records = RecordRows(recordTables, RowsAtOnce);
+            made = MadeRows(recordTables, RowsAtOnce);
+        }
 
         public int SweepDead(string label = "Sweep Dead Pairings")
         {
-            var tables = Tables();
+            var tables = RecordTables().Concat(Tables()).ToList();
             var rows = tables.ToDictionary(t => t, RowsAt);
             var gids = rows.Values.SelectMany(rs => rs).Select(r => r[2] as string)
                 .Where(g => g != null && g.StartsWith("GlobalObjectId_V1-1-") && !Apply.DeadGid(g))
@@ -302,7 +325,10 @@ namespace F2U
             return cut;
         }
 
-        public List<object> MadeRequest() => Tables().Where(RoundtripSettings.IsRecords).SelectMany(RowsAt)
+        public List<object> MadeRequest() => MadeRows(RecordTables(), RowsAt);
+
+        static List<object> MadeRows(IEnumerable<string> tables, Func<string, List<List<object>>> rowsAt) =>
+            tables.Where(RoundtripSettings.IsRecords).SelectMany(rowsAt)
             .Where(r => r != null && r.Count == 4 && r[1] as string == "" && r[3] as string == "" && r[2] is string)
             .Select(r => r[2]).Distinct().ToList();
 

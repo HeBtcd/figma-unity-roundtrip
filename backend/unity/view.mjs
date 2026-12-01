@@ -1,9 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { parseUnityYaml, unityRefs } from './compiler/yaml.mjs';
-import { fold } from './compiler/ids.mjs';
-import { assign } from './compiler/cells.mjs';
+import { parseUnityYaml, unityRefs } from './yaml.mjs';
+import { fold } from './ids.mjs';
+import { assign } from './cells.mjs';
 
 const GUID = /^guid: ([0-9a-f]{32})\s*$/m;
 

@@ -20,3 +20,53 @@ jobs:
         with:
           node-version: 22
       - run: npm test
+
+  # Engine-free C#: compile the editor sources that need no UnityEngine at C# 9 (Unity's level)
+  # and replay a real kernel needs → objects transcript through the editor's own readers.
+  editor:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - run: npm run check:editor
+
+  # The adapter tests import the committed bundle; this proves the bundle is its sources.
+  adapter-bundle:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --no-save --no-audit --no-fund esbuild@0.28.2
+        working-directory: figma-adapter
+      - run: npm run check:adapter
+
+  # Ax10: a commit changes guards or code, never both. Guard-only commits go to the owner.
+  guard-commits:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check commits for mixed guard and code changes
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT" = "pull_request" ]; then base="$PR_BASE"; else base="$PUSH_BEFORE"; fi
+          if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ]; then
+            echo "no base commit to compare against"; exit 0
+          fi
+          npm run check:guards -- "$base"
