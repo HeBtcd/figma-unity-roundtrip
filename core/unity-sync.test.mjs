@@ -350,3 +350,53 @@ test('κ add: nothing is planned under an object that already exists', () => {
     assert.deepEqual(k.added.map(x => x.key), ['A4;1:0']);
   } finally { w.done(); }
 });
+
+// ---- tree through κ ---------------------------------------------------------------------------
+const treeOf = (w, engine, pairs, records = []) => {
+  const a = dispatch({ command: 'tree', project: w.proj, work: w.work, docs: [w.doc], pairs, records, doc: 0, refresh: true, engine });
+  return new Map(a.nodes.map(n => [n.id, n]));
+};
+
+test('κ tree: a pair row pairs (and is the row to remove to unpair); a record pairs below every rule', () => {
+  const A = `GlobalObjectId_V1-2-${Hx(0x21)}-5-0`, B = `GlobalObjectId_V1-2-${Hx(0x21)}-6-0`;
+  const w = world({ fileKey: 'T1', page: [nodeD('1:0', 'FRAME', 'Screen', { children: [nodeD('1:1', 'FRAME', 'Box'), nodeD('1:2', 'FRAME', 'Card')] })] });
+  try {
+    const row = ['T1;1:1', '', A, ''], rec = ['T1;1:2', '', B, ''];
+    for (const engine of ['legacy', 'reconcile']) {
+      const t = treeOf(w, engine, [[row]], [rec]);
+      const at = id => JSON.parse(JSON.stringify([t.get(id).unity, t.get(id).pair]));
+      assert.deepEqual(at('1:1'), [A, row], engine);
+      assert.deepEqual(at('1:2'), [B, rec], engine);
+      assert.equal(t.get('1:0').unity, null, engine);
+    }
+  } finally { w.done(); }
+});
+
+// Legacy derives only component members, never an instance root; κ derives both (Ax4).
+test('κ tree: an instance under a paired prefab pairs by derivation (no row)', () => {
+  const BTN = Hx(0x7e), HOST = Hx(0x7f);
+  const w = world({ fileKey: 'T2',
+    files: {
+      'Btn.prefab': [BTN, goY({ id: 1021, name: 'Btn', rt: 1022 })],
+      'Host.prefab': [HOST, [goY({ id: 500, name: 'Host', rt: 501, children: [556] }), instY({ id: 555, src: BTN, parent: 501, stripped: 556, strippedSrc: 1022 })].join('\n')],
+    },
+    page: [nodeD('1:0', 'FRAME', 'Host', { children: [nodeD('1:1', 'INSTANCE', 'Btn', { componentId: '9:0' })] })],
+    deps: [nodeD('9:0', 'COMPONENT', 'Btn', { componentKey: 'btn_k' })],
+    components: { '9:0': { key: 'btn_k', name: 'Btn', remote: true } } });
+  try {
+    const pairs = [[['T2;1:0', '', gidX(1, HOST, 500), ''], ['btn_k', '', gidX(1, BTN, 1021), '']]];
+    const k = treeOf(w, 'reconcile', pairs).get('1:1');
+    assert.equal(k.unity, gidX(1, HOST, fold(['555', '1021'])), 'κ did not derive the instance inside Host');
+    assert.equal(k.pair, null, 'a derived pairing has no row to remove');
+  } finally { w.done(); }
+});
+
+test('κ tree: none skips a node and its subtree only at a specific name (Ax5)', () => {
+  const w = world({ fileKey: 'T3', page: [nodeD('1:0', 'FRAME', 'Screen', { children: [nodeD('1:1', 'FRAME', 'Box', { children: [textD('1:2', 'x')] }), textD('1:3', 'y')] })] });
+  try {
+    const t = treeOf(w, 'reconcile', [[['T3;1:1', '', 'none', ''], ['TEXT', '', 'none', '']]]);
+    assert.equal(t.get('1:1').skip, 'T3;1:1');
+    assert.equal(t.get('1:2').skip, 'T3;1:1', 'the subtree of an excluded node is excluded');
+    assert.equal(t.get('1:3').skip, null, 'none through a generic (type) name excluded a node');
+  } finally { w.done(); }
+});

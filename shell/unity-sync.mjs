@@ -218,8 +218,9 @@ function targetOf(ctx, seeds) {
 
 // ---- κ, then μ --------------------------------------------------------------------------------
 
-// λ × ρ → κ. `place` (add only) roots one source node under an existing target object.
-function planOf(ctx, place = null) {
+// λ × ρ → κ. `place` (add only) roots one source node under an existing target object. `trust`
+// (add, tree: requests without an object round) takes scene objects named by rows to exist.
+function planOf(ctx, place = null, trust = place != null) {
   const S = sourceOf(ctx);
   const R = rulesOf(ctx, S.typeKeys);
   if (place) {
@@ -244,9 +245,9 @@ function planOf(ctx, place = null) {
     ...(ctx.req.made ?? []), ...Object.keys(ctx.held),
   ]);
   const { nodes: T, loaded } = targetOf(ctx, seeds);
-  if (place) {
-    T.set(place.into, T.get(place.into) ?? { id: place.into, parent: null, order: 0, from: null, parts: {} });
-    // `add` has no object round (the editor sends no objects): a scene object a row, record or
+  if (place) T.set(place.into, T.get(place.into) ?? { id: place.into, parent: null, order: 0, from: null, parts: {} });
+  if (trust) {
+    // `add` and `tree` have no object round (the editor sends no objects): a scene object a row, record or
     // `made` names is taken to exist, with its structure unknown.
     for (const id of seeds) {
       const g = parseGid(id);
@@ -393,4 +394,34 @@ export function addReconcile(ctx, top, into) {
   }
   // Legacy lists copy members before the copy's own record; order carries no meaning.
   return { added, records, faults };
+}
+
+// ---- tree: the editor's node list, paired as κ pairs them ---------------------------------------
+
+// The pair row behind a node's counterpart (a rule row, else its record), or null when derived.
+// The editor removes this row to unpair.
+export function treeReconcile(ctx, d) {
+  const { S, R, out } = planOf(ctx, null, true);
+  const pairOf = new Map(out.plan.pairs.map(([sid, t, via]) => [sid, { t, via }]));
+  const specOf = new Map(S.nodes.map(n => [n.id, new Set(n.names.filter(x => x.reach === 'spec').map(x => x.key))]));
+  const rowOf = (sid, { t, via }) => {
+    const mine = specOf.get(sid) ?? new Set();
+    const rule = R.lowered.find(l => l.k[1] === '' && l.k[2] === `=${t}` && mine.has(l.k[0]))?.row;
+    const record = R.records.find(r => r[2] === t && mine.has(r[0]));
+    return (via === 'record' ? record ?? rule : rule ?? record) ?? null;
+  };
+  const namesOf = new Map(S.nodes.map(n => [n.id, n.names]));
+  const excludedBy = sid => (namesOf.get(sid) ?? []).find(x => x.reach === 'spec' && R.lowered.some(l => l.k[0] === x.key && l.k[2] === 'none'))?.key ?? null;
+  const skipOf = e => { for (let x = e; x; x = x.parent) { const k = excludedBy(S.idOf(x)); if (k) return k; } return null; };
+  return d.index.all.filter(e => !e.internal && (e.frame != null || isMasterType(e.node))).map(e => {
+    const sid = S.idOf(e), p = pairOf.get(sid);
+    const ab = e.node.absoluteBoundingBox;
+    const root = d.index.byId.get(e.frame)?.node.absoluteBoundingBox;
+    return {
+      id: e.node.id, key: e.names[0].key, names: e.names.map(n => ({ key: n.key, at: n.at })), name: e.node.name, type: e.node.type,
+      depth: e.depth, parent: e.parent?.node.id ?? null, unity: p?.t ?? null, pair: p ? rowOf(sid, p) : null,
+      rect: ab ? [ab.x - (root?.x ?? 0), ab.y - (root?.y ?? 0), ab.width, ab.height] : [0, 0, e.node.size?.x ?? 0, e.node.size?.y ?? 0],
+      visible: e.node.visible !== false, skip: skipOf(e),
+    };
+  });
 }
