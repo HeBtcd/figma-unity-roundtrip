@@ -12,11 +12,11 @@ Every part of the repo is one of five maps:
 |---|---|---|---|
 | λ frontend lowering | A → SourceIR: flatten overrides and inheritance into `set`/`unset` facts and `from` (derivation) edges; give every node a stable id and ordered names | A only | `figma-adapter/`, `frontend/figma/` |
 | ρ target adapter | B → TargetIR: nodes, parents, order, `from` edges, parts | B only | `backend/unity/` (`unityfile.mjs`, `view.mjs`, `yaml.mjs`, `cells.mjs`, `ids.mjs`), and the editor's `Apply.cs` |
-| κ kernel | (SourceIR, TargetIR, Rules, Ownership) → Plan + Faults | **nothing** | `core/reconcile.mjs` and `core/rows.mjs`, and nothing else in `core/`; `shell/kernel.mjs` is the legacy kernel being migrated |
-| μ backend lowering | Plan → target edits: coordinate frames, value codecs, validation, diff | B only | `unity/Editor/` (`Land.cs`, companions), `backend/unity/value.mjs`; today also `valueAt`/`frameOf`/`composed` in `shell/kernel.mjs` |
+| κ kernel | (SourceIR, TargetIR, Rules, Ownership) → Plan + Faults | **nothing** | `core/reconcile.mjs` and `core/rows.mjs`, and nothing else in `core/` |
+| μ backend lowering | Plan → target edits: coordinate frames, value codecs, validation, diff | B only | `unity/Editor/` (`Land.cs`, companions), `backend/unity/value.mjs`; today also `valueAt`/`frameOf`/`composed` in `shell/mu.mjs` |
 | apply | perform the edits | B only | `unity/Editor/` |
 
-`shell/` composes the stages: `cli.mjs` is the process surface. `sync`, `add`, `tree`, `preview` and the pairs in `fields` run κ: `shell/unity-sync.mjs` wires λ, ρ and μ around `core/reconcile.mjs`. The legacy kernel (`shell/kernel.mjs`) still holds μ helpers (`valueAt`, `previewLeaves`), the `fields` components and refs, and answers every command with request `engine: 'legacy'` or `F2U_ENGINE=legacy`, until it is removed.
+`shell/` composes the stages: `cli.mjs` is the process surface. Every command that pairs (`sync`, `add`, `tree`, `preview`, the pairs in `fields`) runs κ: `shell/unity-sync.mjs` wires λ, ρ and μ around `core/reconcile.mjs`. `shell/context.mjs` reads a request's rows, records and documents; `shell/mu.mjs` holds the μ helpers (`valueAt`, `previewLeaves`) and the `fields` refs. κ is the only engine: a request naming another (`engine`, `F2U_ENGINE`) is refused.
 
 ## The reconciliation algebra
 
@@ -57,10 +57,10 @@ If you are about to write a Figma node type, a Unity class id, a script GUID, a 
 
 ## Verifying a change
 
-- `npm test` on Node 22: legacy tests, guardrails and the kernel laws.
+- `npm test` on Node 22: the shell and SPEC tests, guardrails and the kernel laws.
 - `npm run check:editor` (needs .NET 8+): compiles the engine-free editor sources at C# 9 and replays a real `sync` needs → objects transcript from each engine through them; the final leaves must match.
 - `npm run check:adapter` (needs `npm install --no-save esbuild@0.28.2` in `figma-adapter/`): the committed adapter bundle must equal a fresh build of its sources.
-- To see what a mapping does, send one JSON request to the CLI and read the answer: `node shell/cli.mjs < request.json`. `sync` returns `leaves` (planned writes), `facts` and `needs`. `add` plans a generation. Under κ, `preview` returns exactly `add`'s plan plus the writes κ plans on the new objects; under `engine: 'legacy'` it has drifted from `sync` and verifies nothing.
+- To see what a mapping does, send one JSON request to the CLI and read the answer: `node shell/cli.mjs < request.json`. `sync` returns `leaves` (planned writes), `facts` and `needs`. `add` plans a generation. `preview` returns exactly `add`'s plan plus the writes κ plans on the new objects.
 
 ## Hard constraints
 
@@ -88,7 +88,7 @@ These paths are guards: `AGENTS.md`, `CLAUDE.md`, `package.json`, `.github/`, `s
 - **Sibling instances of one master** with no rule or record are `ambiguous`: reported, neither paired nor created. There is no ordinal fallback.
 - **Reordering existing nodes** is deferred: only new nodes get `after`.
 - **Table precedence is per Unity slot (Ax7).** A better-ranked table's row for a field does not hide a lower table's rows for that field that write other slots; each slot takes its own best row. (The legacy kernel let the best table that maps a field hide every lower row for it.)
-- **κ is the default engine** for `sync` and `add`. The legacy engine stays reachable with `engine: 'legacy'` until it is removed.
+- **κ is the only engine.** The legacy kernel (`shell/kernel.mjs`) was removed; its answers where κ agreed are kept as recorded expectations in `core/unity-sync.legacy.json`.
 
 ## Open owner decisions (do not change behaviour until decided)
 
