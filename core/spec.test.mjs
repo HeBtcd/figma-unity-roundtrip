@@ -381,14 +381,16 @@ test('SPEC I-E12: records rank below every rule table, so an explicit row outran
     const A = `GlobalObjectId_V1-2-${HEX}-100-0`, B = `GlobalObjectId_V1-2-${HEX}-200-0`;
     const objects = { [A]: { comps: [] }, [B]: { comps: [] } };
     const nameRow = ['TEXT', 'name', 'type:1', 'm_Name'];
-    const landed = (pairs, records) => {
-      const ans = dispatch({ command: 'sync', project, work, docs: [doc], pairs, records, made: [A, B], objects });
+    const landed = (pairs, records, engine) => {
+      const ans = dispatch({ command: 'sync', project, work, docs: [doc], pairs, records, made: [A, B], objects, refresh: true, engine });
       assert.equal(ans.ok, true, ans.error);
-      return { at: ans.leaves.filter(l => l.pair[3] === 'm_Name').map(l => l.pair[2]), faults: ans.faults };
+      return { at: ans.leaves.filter(l => l.pair[3] === 'm_Name').map(l => l.pair[2]), faults: ans.faults.filter(f => f.kind === 'bad-record' || f.kind === 'bad-row') };
     };
-    assert.deepEqual(landed([[['REC;7:2', '', A, ''], nameRow]], [['REC;7:2', '', B, '']]).at, [A], 'a record outranked an explicit row');
-    assert.deepEqual(landed([[nameRow]], [['REC;7:2', '', B, '']]).at, [B], 'a record alone no longer pairs');
-    assert.deepEqual(landed([[nameRow]], [['REC;7:2', 'name', B, 'm_Name']]).faults.map(f => f.kind), ['bad-record']);
+    for (const engine of ['legacy', 'reconcile']) {
+      assert.deepEqual(landed([[['REC;7:2', '', A, ''], nameRow]], [['REC;7:2', '', B, '']], engine).at, [A], `${engine}: a record outranked an explicit row`);
+      assert.deepEqual(landed([[nameRow]], [['REC;7:2', '', B, '']], engine).at, [B], `${engine}: a record alone no longer pairs`);
+      assert.deepEqual(landed([[nameRow]], [['REC;7:2', 'name', B, 'm_Name']], engine).faults.map(f => f.kind), ['bad-record'], engine);
+    }
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 

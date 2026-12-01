@@ -1,5 +1,5 @@
 // `sync` through κ (core/reconcile.mjs): apply ∘ μ ∘ κ ∘ (λ × ρ) for Figma → Unity.
-// Opt-in while it is compared with the legacy path: request `engine: 'reconcile'` or F2U_ENGINE=reconcile.
+// The default engine for sync and add; the legacy kernel answers with request `engine: 'legacy'`.
 //
 // λ  Figma entries → SourceIR. Node id = address key. Names keep the lattice order; a name is
 //    specific ('spec') when it is the node's own key or a component key the node defines, else

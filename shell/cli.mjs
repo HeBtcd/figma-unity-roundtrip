@@ -6,8 +6,9 @@ import { contextOf, docsOf, tree, fields, componentsAt, sync, generate, preview 
 import { DECLARATIONS } from '../frontend/figma/figma.mjs';
 import { syncReconcile, addReconcile } from './unity-sync.mjs';
 
-// Which engine runs sync and add: the legacy kernel, or κ (core/reconcile.mjs) through unity-sync.mjs.
-const engineOf = req => req.engine ?? process.env.F2U_ENGINE ?? 'legacy';
+// Which engine runs sync and add: κ (core/reconcile.mjs) through unity-sync.mjs, or the legacy kernel
+// with request `engine: 'legacy'` or F2U_ENGINE=legacy.
+const engineOf = req => req.engine ?? process.env.F2U_ENGINE ?? 'reconcile';
 
 const adapterArgOf = argv => {
   const i = argv.indexOf('--adapter');
