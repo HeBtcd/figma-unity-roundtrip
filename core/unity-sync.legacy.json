@@ -1,0 +1,77 @@
+{
+ "generated member": [
+  "[\"DOC1;10:0\",[\"FRAME\",\"name\",\"GlobalObjectId_V1-1-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-500-0\",\"m_Name\"],\"Host\",null]",
+  "[\"DOC1;10:0\",[\"FRAME\",\"size.x\",\"GlobalObjectId_V1-1-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-501-0\",\"m_SizeDelta.x\"],300,null]",
+  "[\"DOC1;10:0\",[\"FRAME\",\"size.y\",\"GlobalObjectId_V1-1-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-501-0\",\"m_SizeDelta.y\"],200,null]",
+  "[\"DOC1;10:0\",[\"FRAME\",\"transform.m00\",\"GlobalObjectId_V1-1-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-501-0\",\"m_LocalEulerAnglesHint.z\"],{\"m00\":1,\"m01\":0,\"m10\":0,\"m11\":1},null]",
+  "[\"DOC1;10:0\",[\"FRAME\",\"transform.m00\",\"GlobalObjectId_V1-1-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-501-0\",\"m_LocalRotation\"],{\"m00\":1,\"m01\":0,\"m10\":0,\"m11\":1},null]",
+  "[\"DOC1;10:0\",[\"FRAME\",\"transform.m00\",\"GlobalObjectId_V1-1-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-501-0\",\"m_LocalScale.x\"],{\"m00\":1,\"m01\":0,\"m10\":0,\"m11\":1},null]",
+  "[\"DOC1;10:0\",[\"FRAME\",\"transform.m02\",\"GlobalObjectId_V1-1-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-501-0\",\"m_AnchoredPosition.x\"],0,null]",
+  "[\"DOC1;10:0\",[\"FRAME\",\"transform.m12\",\"GlobalObjectId_V1-1-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-501-0\",\"m_AnchoredPosition.y\"],0,null]",
+  "[\"DOC1;10:1\",[\"INSTANCE\",\"name\",\"GlobalObjectId_V1-1-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-470-0\",\"m_Name\"],\"Btn\",null]",
+  "[\"DOC1;10:1\",[\"INSTANCE\",\"size.x\",\"GlobalObjectId_V1-1-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-469-0\",\"m_SizeDelta.x\"],200,null]",
+  "[\"DOC1;10:1\",[\"INSTANCE\",\"size.y\",\"GlobalObjectId_V1-1-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-469-0\",\"m_SizeDelta.y\"],60,null]",
+  "[\"DOC1;10:1\",[\"INSTANCE\",\"transform.m00\",\"GlobalObjectId_V1-1-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-469-0\",\"m_LocalEulerAnglesHint.z\"],{\"m00\":1,\"m01\":0,\"m10\":0,\"m11\":1},null]",
+  "[\"DOC1;10:1\",[\"INSTANCE\",\"transform.m00\",\"GlobalObjectId_V1-1-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-469-0\",\"m_LocalRotation\"],{\"m00\":1,\"m01\":0,\"m10\":0,\"m11\":1},null]",
+  "[\"DOC1;10:1\",[\"INSTANCE\",\"transform.m00\",\"GlobalObjectId_V1-1-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-469-0\",\"m_LocalScale.x\"],{\"m00\":1,\"m01\":0,\"m10\":0,\"m11\":1},null]",
+  "[\"DOC1;10:1\",[\"INSTANCE\",\"transform.m02\",\"GlobalObjectId_V1-1-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-469-0\",\"m_AnchoredPosition.x\"],5,null]",
+  "[\"DOC1;10:1\",[\"INSTANCE\",\"transform.m12\",\"GlobalObjectId_V1-1-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-469-0\",\"m_AnchoredPosition.y\"],6,null]",
+  "[\"DOC1;10:1;3:1\",[\"TEXT\",\"textData.characters\",\"GlobalObjectId_V1-1-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-1329-0\",\"m_text\"],{\"characters\":\"HELLO\",\"runs\":[]},null]"
+ ],
+ "brownfield": [],
+ "one leaf per slot": [
+  "[\"DOC1;10:0\",[\"FRAME\",\"name\",\"GlobalObjectId_V1-1-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-500-0\",\"m_Name\"],\"Host\",null]",
+  "[\"DOC1;10:0\",[\"FRAME\",\"size.x\",\"GlobalObjectId_V1-1-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-501-0\",\"m_SizeDelta.x\"],300,null]",
+  "[\"DOC1;10:0\",[\"FRAME\",\"size.y\",\"GlobalObjectId_V1-1-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-501-0\",\"m_SizeDelta.y\"],200,null]",
+  "[\"DOC1;10:0\",[\"FRAME\",\"transform.m00\",\"GlobalObjectId_V1-1-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-501-0\",\"m_LocalEulerAnglesHint.z\"],{\"m00\":1,\"m01\":0,\"m10\":0,\"m11\":1},null]",
+  "[\"DOC1;10:0\",[\"FRAME\",\"transform.m00\",\"GlobalObjectId_V1-1-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-501-0\",\"m_LocalRotation\"],{\"m00\":1,\"m01\":0,\"m10\":0,\"m11\":1},null]",
+  "[\"DOC1;10:0\",[\"FRAME\",\"transform.m00\",\"GlobalObjectId_V1-1-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-501-0\",\"m_LocalScale.x\"],{\"m00\":1,\"m01\":0,\"m10\":0,\"m11\":1},null]",
+  "[\"DOC1;10:0\",[\"FRAME\",\"transform.m02\",\"GlobalObjectId_V1-1-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-501-0\",\"m_AnchoredPosition.x\"],0,null]",
+  "[\"DOC1;10:0\",[\"FRAME\",\"transform.m12\",\"GlobalObjectId_V1-1-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-501-0\",\"m_AnchoredPosition.y\"],0,null]",
+  "[\"DOC1;10:1\",[\"INSTANCE\",\"name\",\"GlobalObjectId_V1-1-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-470-0\",\"m_Name\"],\"Btn\",null]",
+  "[\"DOC1;10:1\",[\"INSTANCE\",\"size.x\",\"GlobalObjectId_V1-1-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-469-0\",\"m_SizeDelta.x\"],200,null]",
+  "[\"DOC1;10:1\",[\"INSTANCE\",\"size.y\",\"GlobalObjectId_V1-1-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-469-0\",\"m_SizeDelta.y\"],60,null]",
+  "[\"DOC1;10:1\",[\"INSTANCE\",\"transform.m00\",\"GlobalObjectId_V1-1-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-469-0\",\"m_LocalEulerAnglesHint.z\"],{\"m00\":1,\"m01\":0,\"m10\":0,\"m11\":1},null]",
+  "[\"DOC1;10:1\",[\"INSTANCE\",\"transform.m00\",\"GlobalObjectId_V1-1-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-469-0\",\"m_LocalRotation\"],{\"m00\":1,\"m01\":0,\"m10\":0,\"m11\":1},null]",
+  "[\"DOC1;10:1\",[\"INSTANCE\",\"transform.m00\",\"GlobalObjectId_V1-1-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-469-0\",\"m_LocalScale.x\"],{\"m00\":1,\"m01\":0,\"m10\":0,\"m11\":1},null]",
+  "[\"DOC1;10:1\",[\"INSTANCE\",\"transform.m02\",\"GlobalObjectId_V1-1-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-469-0\",\"m_AnchoredPosition.x\"],5,null]",
+  "[\"DOC1;10:1\",[\"INSTANCE\",\"transform.m12\",\"GlobalObjectId_V1-1-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-469-0\",\"m_AnchoredPosition.y\"],6,null]",
+  "[\"DOC1;10:1;3:1\",[\"TEXT\",\"textData.characters\",\"GlobalObjectId_V1-1-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-1329-0\",\"m_text\"],{\"characters\":\"HELLO\",\"runs\":[]},null]",
+  "[\"DOC1;10:1;3:1\",[\"btn/3:1\",\"textData.characters\",\"GlobalObjectId_V1-1-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-1329-0\",\"m_text\"],{\"characters\":\"HELLO\",\"runs\":[]},null]"
+ ],
+ "corpus U1": [
+  "[\"V1;1:1;3:1\",[\"TEXT\",\"textData.characters\",\"GlobalObjectId_V1-1-000000000000000000000000000000f3-1592-0\",\"m_text\"],{\"characters\":\"VARIANT\",\"runs\":[]},null]"
+ ],
+ "boundary U2": [
+  "[\"S1;7:2\",[\"S1;7:2\",\"textData.characters\",\"GlobalObjectId_V1-2-cccccccccccccccccccccccccccccccc-113-0\",\"m_text\"],{\"characters\":\"hi\",\"runs\":[]},null]"
+ ],
+ "boundary U1": [
+  "[\"H1;9:2;3:1\",[\"H1;9:2;3:1\",\"textData.characters\",\"GlobalObjectId_V1-2-cccccccccccccccccccccccccccccccc-9999-900\",\"m_text\"],{\"characters\":\"HELLO\",\"runs\":[]},null]"
+ ],
+ "add plain": {
+  "added": [
+   "{\"id\":\"1:0\",\"key\":\"A1;1:0\",\"name\":\"Screen\",\"unity\":\"GlobalObjectId_V1-2-00000000000000000000000000000000-414057205684811828-0\",\"parent\":\"GlobalObjectId_V1-2-00000000000000000000000000000000-0-0\",\"components\":[\"type:114:fe87c0e1cc204ed48ad3b37840f39efc\",\"type:224\"]}",
+   "{\"id\":\"1:1\",\"key\":\"A1;1:1\",\"name\":\"Box\",\"unity\":\"GlobalObjectId_V1-2-00000000000000000000000000000000-3732664776535441156-0\",\"parent\":\"GlobalObjectId_V1-2-00000000000000000000000000000000-414057205684811828-0\",\"components\":[\"type:114:fe87c0e1cc204ed48ad3b37840f39efc\",\"type:224\"]}",
+   "{\"id\":\"1:2\",\"key\":\"A1;1:2\",\"name\":\"Lbl\",\"unity\":\"GlobalObjectId_V1-2-00000000000000000000000000000000-8799587862673744391-0\",\"parent\":\"GlobalObjectId_V1-2-00000000000000000000000000000000-414057205684811828-0\",\"components\":[\"type:114:f4688fdb7df04437aeb418b961361dc5\",\"type:224\"]}"
+  ],
+  "records": [
+   "A1;1:0,,GlobalObjectId_V1-2-00000000000000000000000000000000-414057205684811828-0,",
+   "A1;1:1,,GlobalObjectId_V1-2-00000000000000000000000000000000-3732664776535441156-0,",
+   "A1;1:2,,GlobalObjectId_V1-2-00000000000000000000000000000000-8799587862673744391-0,"
+  ]
+ },
+ "add template": [
+  [
+   "A2;1:0",
+   "GlobalObjectId_V1-2-00000000000000000000000000000000-6061779957063083799-0",
+   "GlobalObjectId_V1-2-00000000000000000000000000000000-0-0",
+   null
+  ],
+  [
+   "A2;1:1",
+   "GlobalObjectId_V1-2-00000000000000000000000000000000-7150578949730364830-0",
+   "GlobalObjectId_V1-2-00000000000000000000000000000000-6061779957063083799-0",
+   "0000000000000000000000000000007a"
+  ]
+ ]
+}
