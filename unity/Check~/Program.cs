@@ -24,6 +24,7 @@ namespace F2U
         static int Main(string[] args)
         {
             if (args.Length < 1) { Console.Error.WriteLine("usage: F2UCheck <transcript.json>..."); return 2; }
+            CheckTextCache();
             string firstLeaves = null;
             foreach (var file in args)
             {
@@ -33,6 +34,32 @@ namespace F2U
             }
             Console.WriteLine($"F2UCheck: {args.Length} transcript(s), {failures} failures");
             return failures == 0 ? 0 : 1;
+        }
+
+        static void CheckTextCache()
+        {
+            var dir = Path.Combine(Path.GetTempPath(), "f2u-textcache-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                var emptyKey = TextCache.Store(dir, "");
+                Check(emptyKey == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "empty text cache key is not sha256(empty)");
+                var key = TextCache.Store(dir, "hello π😀");
+                Check(TextCache.Store(dir, "hello π😀") == key, "same text does not stable-hash to the same cache key");
+                Check(TextCache.Read(dir, key, "test") == "hello π😀", "cache read does not roundtrip unicode text");
+                Check(TextCache.Read(dir, emptyKey, "test") == "", "cache read does not roundtrip empty text");
+                Check(Directory.GetFiles(dir, "*.txt").Length == 2, "cache does not dedupe repeated content");
+                Check(Directory.GetFiles(dir, "*.tmp").Length == 0, "cache store leaves temporary files behind");
+                string missing;
+                Check(!TextCache.TryRead(dir, new string('0', 64), out missing), "missing cache key unexpectedly reads");
+                var threw = false;
+                try { TextCache.Read(dir, new string('0', 64), "test"); }
+                catch (InvalidOperationException) { threw = true; }
+                Check(threw, "missing cache key does not fail loudly");
+            }
+            finally
+            {
+                if (Directory.Exists(dir)) Directory.Delete(dir, true);
+            }
         }
 
         static string Replay(string file)

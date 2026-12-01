@@ -17,6 +17,7 @@
   <ItemGroup>
     <Compile Include="../Editor/AssemblyInfo.cs" />
     <Compile Include="../Editor/Json.cs" />
+    <Compile Include="../Editor/TextCache.cs" />
     <Compile Include="../Editor/Model.cs" />
     <Compile Include="../Editor/EditorFold.cs" />
     <Compile Include="Program.cs" />
