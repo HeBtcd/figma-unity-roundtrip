@@ -10,7 +10,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { corr, landings } from '../shell/kernel.mjs';
 import { DECLARATIONS, domainOf } from '../frontend/figma/figma.mjs';
 import { parseGid, parseType } from '../backend/unity/unityfile.mjs';
 import { dispatch } from '../shell/cli.mjs';
@@ -106,57 +105,79 @@ test('GUARD boundary: imports respect the stage order, and only cli.mjs loads co
 
 const HEX = '0123456789abcdef0123456789abcdef';
 const PREFAB_GUID = 'f'.repeat(32);
-const row = (r, table = 0) => Object.assign([...r], { table });
-const ctxFor = (rows, { generated = [], held = {} } = {}) => {
-  const byKey = new Map();
-  for (const r of rows) { if (!byKey.has(r[0])) byKey.set(r[0], []); byKey.get(r[0]).push(r); }
-  return {
-    rows, byKey, made: new Map(), objectsOf: new Map(), held, unseen: new Set(),
-    generated: new Set(generated), memo: new Map(), ws: { authoritative: new Map() },
-    view: () => ({ pathOf: g => (g === PREFAB_GUID ? 'Assets/Fake.prefab' : '') }),
-    unityFile: () => null, sourceOf: () => undefined,
-  };
-};
 const rng = seed => () => { seed |= 0; seed = (seed + 0x6d2b79f5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
 const pick = (r, xs) => xs[Math.floor(r() * xs.length)];
-const textNode = id => ({
+const textNode = (id, extra = {}) => ({
   id, type: 'TEXT', name: `n${id}`, visible: true, opacity: 1,
   transform: { m00: 1, m01: 0, m02: 3, m10: 0, m11: 1, m12: 4 }, size: { x: 10, y: 20 },
   fillPaints: [{ type: 'SOLID', color: { r: 1, g: 0, b: 0, a: 1 } }], fontSize: 12,
-  textAlignHorizontal: 'LEFT', textAlignVertical: 'TOP', textAutoResize: 'NONE', textData: { characters: 'hi' }, children: [],
+  textAlignHorizontal: 'LEFT', textAlignVertical: 'TOP', textAutoResize: 'NONE', textData: { characters: 'hi' }, children: [], ...extra,
 });
-const comps = { comps: [{ cls: 224, object: '101' }, { cls: 114, object: '102', script: HEX }] };
 const TYPE_TARGETS = ['type:1', 'type:224', `type:114:${HEX}`];
-const typeLeaves = (ctx, e) => landings(ctx, e).filter(l => l.value !== undefined && l.declared[0] === 'TEXT');
+
+// A world through the real command: a plain TEXT node bound to a scene object, and an instance of
+// component TOK (bound to Src.prefab) whose member TEXT derives into the scene instance.
+const SCENE = 'e'.repeat(32);
+const sceneGid = (object, prefab = '0') => `GlobalObjectId_V1-2-${SCENE}-${object}-${prefab}`;
+const fileGid = object => `GlobalObjectId_V1-1-${PREFAB_GUID}-${object}-0`;
+const OBJ = sceneGid(100), INST = sceneGid(1, 555), MEMBER = sceneGid(11, 555);
+const compsOf = (go, rt, tmp) => ({ comps: [{ cls: 1, object: go }, { cls: 224, object: rt }, { cls: 114, object: tmp, script: HEX }] });
+const OBJECTS = {
+  [OBJ]: { parent: null, ...compsOf('100', '101', '102') },
+  [INST]: { parent: null, source: PREFAB_GUID, ...compsOf('1', '2', '3') },
+  [MEMBER]: { parent: INST, source: PREFAB_GUID, ...compsOf('11', '12', '13') },
+};
+const SRC_PREFAB = ['%YAML 1.1', '%TAG !u! tag:unity3d.com,2011:',
+  '--- !u!1 &1', 'GameObject:', '  m_Name: Inst', '  m_Component:', '  - component: {fileID: 2}',
+  '--- !u!224 &2', 'RectTransform:', '  m_GameObject: {fileID: 1}', '  m_Father: {fileID: 0}', '  m_Children:', '  - {fileID: 12}',
+  '--- !u!1 &11', 'GameObject:', '  m_Name: Label', '  m_Component:', '  - component: {fileID: 12}', '  - component: {fileID: 13}',
+  '--- !u!224 &12', 'RectTransform:', '  m_GameObject: {fileID: 11}', '  m_Father: {fileID: 2}', '  m_Children: []',
+  '--- !u!114 &13', 'MonoBehaviour:', '  m_GameObject: {fileID: 11}', `  m_Script: {fileID: 11500000, guid: ${HEX}, type: 3}`, ''].join('\n');
+const kWorld = () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'f2u-guard-'));
+  const project = path.join(dir, 'proj'), work = path.join(dir, 'work'), doc = path.join(dir, 'design.json');
+  fs.mkdirSync(path.join(project, 'Assets'), { recursive: true });
+  fs.mkdirSync(work, { recursive: true });
+  fs.writeFileSync(path.join(project, 'Assets', 'Src.prefab'), SRC_PREFAB);
+  fs.writeFileSync(path.join(project, 'Assets', 'Src.prefab.meta'), `fileFormatVersion: 2\nguid: ${PREFAB_GUID}\n`);
+  const at0 = { m00: 1, m01: 0, m02: 0, m10: 0, m11: 1, m12: 0 };
+  fs.writeFileSync(doc, JSON.stringify({ _origin: { fileKey: 'G' }, components: { '9:0': { key: 'TOK', name: 'Tok', remote: true } },
+    document: { id: '0:0', type: 'DOCUMENT', name: 'Doc', children: [
+      { id: '0:1', type: 'CANVAS', name: 'Page', children: [textNode('1:2'),
+        { id: '2:1', type: 'INSTANCE', name: 'Inst', componentId: '9:0', visible: true, size: { x: 50, y: 50 }, transform: at0, children: [textNode('I2:1;3:1')] }] },
+      { id: '0:dependencies', type: 'CANVAS', name: 'Dependencies', internalOnly: true, children: [
+        { id: '9:0', type: 'COMPONENT', name: 'Tok', componentKey: 'TOK', size: { x: 50, y: 50 }, transform: at0, children: [textNode('3:1')] }] }] } }));
+  const ask = (command, pairs, made, extra = {}) => dispatch({ command, project, work, docs: [doc], pairs, made, objects: OBJECTS, doc: 0, ...extra });
+  return { ask, done: () => fs.rmSync(dir, { recursive: true, force: true }) };
+};
+const BINDS = [['G;1:2', '', OBJ, ''], ['G;2:1', '', INST, ''], ['TOK', '', fileGid(1), ''], ['TOK/3:1', '', fileGid(11), '']];
+// A leaf lands on an object when it targets the object or one of its components.
+const on = (gid, leaf) => { const g = parseGid(gid), t = parseGid(leaf.pair[2]); return !!t && t.guid === g.guid && t.prefab === g.prefab && OBJECTS[gid].comps.some(c => c.object === t.object); };
 
 test('GUARD SPEC I-K1 property: type rows never write objects outside generation ownership, and only content into generated Prefab internals', () => {
   const r = rng(20261201);
-  for (let trial = 0; trial < 200; trial++) {
+  const w = kWorld();
+  try {
+    let generatedWrites = 0, memberWrites = 0;
     const fields = Object.keys(DECLARATIONS);
-    const typeRows = [row(['TEXT', 'name', 'type:1', 'm_Name']),
-      ...Array.from({ length: 6 }, () => row(['TEXT', pick(r, fields), pick(r, TYPE_TARGETS), 'm_X']))];
+    for (let trial = 0; trial < 200; trial++) {
+      const typeRows = [['TEXT', 'name', 'type:1', 'm_Name'],
+        ...Array.from({ length: 6 }, () => ['TEXT', pick(r, fields), pick(r, TYPE_TARGETS), 'm_X'])];
+      const pairs = [[...BINDS, ...typeRows]];
+      const typeLeaves = a => { assert.equal(a.ok, true, a.error); return a.leaves.filter(l => l.declared[0] === 'TEXT'); };
 
-    // Plain object bound by an artist (brownfield) vs the same object generated by the tool.
-    const obj = `GlobalObjectId_V1-2-${HEX}-100-0`;
-    const plain = { node: textNode('1:2'), parent: null, children: [], names: [{ key: 'doc;1:2', at: 'only' }, { key: 'TEXT', at: 'type' }] };
-    const bound = [row(['doc;1:2', '', obj, '']), ...typeRows];
-    assert.deepEqual(typeLeaves(ctxFor(bound, { held: { [obj]: comps } }), plain), [], 'brownfield object received a type-row write');
-    assert.ok(typeLeaves(ctxFor(bound, { generated: [obj], held: { [obj]: comps } }), plain).length > 0, 'generated object got no type-row writes (property is vacuous)');
+      // Plain object bound by an artist (brownfield) vs the same object generated by the tool.
+      assert.deepEqual(typeLeaves(w.ask('sync', pairs, [], { refresh: trial === 0 })).filter(l => on(OBJ, l)), [], 'brownfield object received a type-row write');
+      generatedWrites += typeLeaves(w.ask('sync', pairs, [OBJ])).filter(l => on(OBJ, l)).length;
 
-    // Member of a generated Prefab instance: only content-domain type rows may land.
-    const inst = `GlobalObjectId_V1-2-${HEX}-200-0`, member = `GlobalObjectId_V1-2-${HEX}-201-0`;
-    const root = { node: { id: '2:1', type: 'INSTANCE', name: 'Inst', children: [] }, parent: null, children: [],
-      names: [{ key: 'doc;2:1', at: 'own' }, { key: 'TOK', at: 'component', token: 'TOK' }, { key: 'INSTANCE', at: 'type' }] };
-    const kid = { node: textNode('2:2'), parent: root, children: [],
-      names: [{ key: 'doc;2:2', at: 'own' }, { key: 'TOK/9:9', at: 'component', token: 'TOK' }, { key: 'TEXT', at: 'type' }] };
-    root.children.push(kid);
-    const ctx = ctxFor([
-      row(['doc;2:1', '', inst, '']), row(['TOK', '', `GlobalObjectId_V1-1-${PREFAB_GUID}-1-0`, '']),
-      row(['doc;2:2', '', member, '']), ...typeRows,
-    ], { generated: [inst], held: { [member]: comps } });
-    for (const l of typeLeaves(ctx, kid))
-      assert.equal(domainOf(l.declared[1]), 'content', `non-content field ${l.declared[1]} leaked into a Prefab internal`);
-  }
+      // Member of a generated Prefab instance: only content-domain type rows may land.
+      const inGen = typeLeaves(w.ask('sync', pairs, [INST])).filter(l => on(MEMBER, l));
+      for (const l of inGen) assert.equal(domainOf(l.declared[1]), 'content', `non-content field ${l.declared[1]} leaked into a Prefab internal`);
+      memberWrites += inGen.length;
+    }
+    assert.ok(generatedWrites > 0, 'generated object got no type-row writes (property is vacuous)');
+    assert.ok(memberWrites > 0, 'no content write reached a generated Prefab internal (property is vacuous)');
+  } finally { w.done(); }
 });
 
 // Through the real command: rows reach sync only via the boundary parser, so a malformed target
@@ -175,40 +196,37 @@ test('GUARD G10: every emitted write target parses as a gid or type: address, an
     let emitted = 0, rejected = 0;
     for (let trial = 0; trial < 60; trial++) {
       const pairs = [Array.from({ length: 4 }, () => ['G10;1:2', pick(r, ['name', 'size.x', 'visible']), pick(r, [...good, ...bad]), 'm_X'])];
-      // Both engines. The answer's faults also carry pairing faults; the row faults are exactly the bad rows.
-      for (const engine of ['legacy', 'reconcile']) {
-        const ans = dispatch({ command: 'sync', project, work, docs: [doc], pairs, refresh: trial === 0, engine });
-        assert.equal(ans.ok, true, ans.error);
-        for (const l of ans.leaves) assert.ok(parseGid(l.pair[2]) || parseType(l.pair[2]), `${engine}: unparsed target emitted: ${l.pair[2]}`);
-        emitted += ans.leaves.length;
-        const badRows = pairs[0].filter(p => bad.includes(p[2]));
-        assert.deepEqual(ans.faults.filter(x => x.row !== undefined).map(x => JSON.stringify(x.row)).sort(), badRows.map(p => JSON.stringify(p)).sort(), `${engine}: a bad target was not reported as a fault`);
-        rejected += badRows.length;
-      }
+      // The answer's faults also carry pairing faults; the row faults are exactly the bad rows.
+      // The editor answers its object round; κ writes an explicit scene target only once it is known.
+      const objects = Object.fromEntries([5, 6].map(o => [`GlobalObjectId_V1-2-${HEX}-${o}-0`, { parent: null, comps: [] }]));
+      const ans = dispatch({ command: 'sync', project, work, docs: [doc], pairs, objects, refresh: trial === 0 });
+      assert.equal(ans.ok, true, ans.error);
+      for (const l of ans.leaves) assert.ok(parseGid(l.pair[2]) || parseType(l.pair[2]), `unparsed target emitted: ${l.pair[2]}`);
+      emitted += ans.leaves.length;
+      const badRows = pairs[0].filter(p => bad.includes(p[2]));
+      assert.deepEqual(ans.faults.filter(x => x.row !== undefined).map(x => JSON.stringify(x.row)).sort(), badRows.map(p => JSON.stringify(p)).sort(), 'a bad target was not reported as a fault');
+      rejected += badRows.length;
     }
     assert.ok(emitted > 20 && rejected > 20, `vacuous: ${emitted} leaves emitted, ${rejected} bad rows`);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('GUARD G9: a counterpart does not depend on which queries ran first', () => {
-  const anchor = `GlobalObjectId_V1-2-${HEX}-10-555`, memberGid = `GlobalObjectId_V1-1-${PREFAB_GUID}-777-0`;
-  const build = () => {
-    const ctx = ctxFor([row(['doc;1:1', '', anchor, '']), row(['TOK/3:4', '', memberGid, ''])], { held: { [anchor]: { source: PREFAB_GUID } } });
-    const b = { node: { id: '1:1', name: 'B' }, parent: null, children: [],
-      names: [{ key: 'doc;1:1', at: 'own' }, { key: 'TOK', at: 'component', token: 'TOK' }, { key: 'INSTANCE', at: 'type' }] };
-    const e = { node: { id: '1:2', name: 'E' }, parent: b, children: [],
-      names: [{ key: 'doc;1:2', at: 'own' }, { key: 'TOK/3:4', at: 'component', token: 'TOK' }, { key: 'TEXT', at: 'type' }] };
-    b.children.push(e);
-    return { ctx, e, b };
+// The editor runs one process per command, but the CLI keeps caches (workspace, project view,
+// parsed files) for the life of a process: no answer may depend on which commands ran before it.
+test('GUARD G9: an answer does not depend on which commands ran first in the process', () => {
+  const pairs = [[...BINDS, ['TEXT', 'textData.characters', `type:114:${HEX}`, 'm_text']]];
+  const commands = [['tree', {}], ['fields', { node: 'I2:1;3:1' }], ['sync', {}], ['preview', { node: '1:2' }], ['fields', { node: '1:2' }]];
+  const run = order => {
+    const w = kWorld();
+    try {
+      w.ask('status', pairs, [INST], { refresh: true });
+      const out = {};
+      for (const i of order) { const [c, x] = commands[i]; out[i] = JSON.stringify(w.ask(c, pairs, [INST], x)); }
+      return out;
+    } finally { w.done(); }
   };
-  const fresh = build();
-  const want = corr(fresh.ctx, fresh.e)?.unity;
-  assert.ok(want, 'fixture should pair');
-  const scopeFirst = build();
-  corr(scopeFirst.ctx, scopeFirst.b); // a lookup that reaches e only through its scope root
-  assert.equal(corr(scopeFirst.ctx, scopeFirst.e)?.unity, want);
-  const twice = build();
-  corr(twice.ctx, twice.e);
-  assert.equal(corr(twice.ctx, twice.e)?.unity, want);
-  assert.equal(corr(twice.ctx, twice.b)?.unity, corr(build().ctx, build().b)?.unity);
+  const alone = Object.fromEntries(commands.map((_, i) => [i, run([i])[i]]));
+  assert.ok(JSON.parse(alone[2]).leaves.length > 0 && JSON.parse(alone[0]).nodes.some(n => n.unity === MEMBER), 'vacuous: the fixture neither writes nor derives');
+  for (const order of [[0, 1, 2, 3, 4], [4, 3, 2, 1, 0], [2, 0, 4, 1, 3]])
+    assert.deepEqual(run(order), alone, `answers changed with command order ${order}`);
 });
