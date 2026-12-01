@@ -48,7 +48,8 @@ test('GUARD vocabulary: no new uppercase literals (Figma node types, enums) in c
 // Unity serialization members core/ must read to walk files, prefab instances, and hierarchy.
 const ENGINE_MEMBERS = [
   'm_Children', 'm_Component', 'm_CorrespondingSourceObject', 'm_Father', 'm_GameObject', 'm_Modification',
-  'm_Modifications', 'm_Name', 'm_PrefabInstance', 'm_Script', 'm_SourcePrefab', 'm_TransformParent',
+  'm_Modifications', 'm_Name', 'm_PrefabInstance', 'm_RemovedComponents', 'm_RemovedGameObjects', 'm_Script',
+  'm_SourcePrefab', 'm_TransformParent',
 ];
 
 test('GUARD vocabulary: no Unity property paths beyond engine serialization members', () => {
