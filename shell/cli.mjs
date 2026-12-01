@@ -2,13 +2,18 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { contextOf, docsOf, tree, fields, componentsAt, sync, generate, preview } from './kernel.mjs';
+import { contextOf, docsOf } from './context.mjs';
+import { fieldsOf } from './mu.mjs';
 import { DECLARATIONS } from '../frontend/figma/figma.mjs';
-import { syncReconcile, addReconcile, treeReconcile, fieldLeavesOf, previewReconcile } from './unity-sync.mjs';
+import { syncReconcile, addReconcile, treeReconcile, fieldLeavesOf, previewReconcile, componentsOf } from './unity-sync.mjs';
 
-// Which engine runs sync and add: κ (core/reconcile.mjs) through unity-sync.mjs, or the legacy kernel
-// with request `engine: 'legacy'` or F2U_ENGINE=legacy.
-const engineOf = req => req.engine ?? process.env.F2U_ENGINE ?? 'reconcile';
+// κ (core/reconcile.mjs, through unity-sync.mjs) is the only engine. A request that names another
+// (the legacy kernel was removed) is refused rather than silently answered by κ.
+const ENGINE = 'reconcile';
+const engineError = req => {
+  const engine = req.engine ?? process.env.F2U_ENGINE;
+  return engine === undefined || engine === ENGINE ? null : `engine '${engine}' is not available: the legacy kernel was removed, and '${ENGINE}' is the only engine`;
+};
 
 const adapterArgOf = argv => {
   const i = argv.indexOf('--adapter');
@@ -45,25 +50,27 @@ const nodeAt = (ctx, req) => {
 
 const COMMANDS = {
   status: (req, opts) => ({ docs: docsOf(contextOf(req, opts)), kinds: { figma: DECLARATIONS } }),
-  tree: (req, opts) => { const ctx = contextOf(req, opts), d = docAt(ctx, req); return { nodes: engineOf(req) === 'reconcile' ? treeReconcile(ctx, d) : tree(ctx, d) }; },
+  tree: (req, opts) => { const ctx = contextOf(req, opts); return { nodes: treeReconcile(ctx, docAt(ctx, req)) }; },
   fields: (req, opts) => {
     const ctx = contextOf(req, opts);
     const e = nodeAt(ctx, req);
     return {
       key: e.names[0].key,
       names: e.names,
-      fields: fields(ctx, e, engineOf(req) === 'reconcile' ? fieldLeavesOf(ctx, e) : undefined),
-      components: componentsAt(ctx, e),
+      fields: fieldsOf(ctx, e, fieldLeavesOf(ctx, e)),
+      components: componentsOf(ctx, e),
     };
   },
-  sync: (req, opts) => { const ctx = contextOf(req, opts); return engineOf(req) === 'reconcile' ? syncReconcile(ctx) : sync(ctx); },
-  add: (req, opts) => { const ctx = contextOf(req, opts); return engineOf(req) === 'reconcile' ? addReconcile(ctx, nodeAt(ctx, req), req.into) : generate(ctx, docAt(ctx, req), nodeAt(ctx, req), req.into); },
-  preview: (req, opts) => { const ctx = contextOf(req, opts); return (engineOf(req) === 'reconcile' ? previewReconcile : preview)(ctx, docAt(ctx, req), nodeAt(ctx, req)); },
+  sync: (req, opts) => syncReconcile(contextOf(req, opts)),
+  add: (req, opts) => { const ctx = contextOf(req, opts); return addReconcile(ctx, nodeAt(ctx, req), req.into); },
+  preview: (req, opts) => { const ctx = contextOf(req, opts); return previewReconcile(ctx, docAt(ctx, req), nodeAt(ctx, req)); },
 };
 
 const dispatch = (req, opts = {}) => {
   const f = COMMANDS[req.command];
-  return f ? { ok: true, ...f(req, opts) } : { ok: false, error: `unknown command '${req.command}'` };
+  if (!f) return { ok: false, error: `unknown command '${req.command}'` };
+  const refused = engineError(req);
+  return refused ? { ok: false, error: refused } : { ok: true, ...f(req, opts) };
 };
 
 const answer = (req, opts = {}) => {

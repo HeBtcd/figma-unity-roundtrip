@@ -40,21 +40,32 @@ const def = JSON.parse(fs.readFileSync(new URL('../unity/Templates/default.json'
 return { dir, proj, work, doc, anchor, hostRoot, def };
 };
 
-// κ path (engine: 'reconcile') against the legacy kernel on a nested prefab instance.
-const runBoth = (f, extraRows, made) => {
+// The legacy kernel's answers, recorded before it was removed (commit 76c063d): where κ agreed
+// with it, κ must still answer exactly that. To re-record, run this file with
+// F2U_RECORD_LEGACY=1 in a checkout that still has the legacy engine.
+const SNAP = new URL('./unity-sync.legacy.json', import.meta.url);
+const recorded = fs.existsSync(SNAP) ? JSON.parse(fs.readFileSync(SNAP, 'utf8')) : {};
+const legacy = (name, compute) => {
+  if (process.env.F2U_RECORD_LEGACY) { recorded[name] = compute(); fs.writeFileSync(SNAP, JSON.stringify(recorded, null, 1) + '\n'); }
+  assert.ok(name in recorded, `no recorded legacy answer for ${name}`);
+  return recorded[name];
+};
+
+// κ against the recorded legacy answers on a nested prefab instance.
+const runBoth = (name, f, extraRows, made) => {
   const pairs = [[['DOC1;10:0', '', f.hostRoot, ''], ['DOC1;10:1', '', f.anchor, ''], ['btn', '', `GlobalObjectId_V1-1-${SRC}-1021-0`, ''],
     ['btn/3:1', '', `GlobalObjectId_V1-1-${SRC}-2710-0`, ''], ...extraRows], f.def];
-  const run = engine => dispatch({ command: 'sync', project: f.proj, work: f.work, docs: [f.doc], pairs, made, refresh: true, engine });
+  const run = engine => dispatch({ command: 'sync', project: f.proj, work: f.work, docs: [f.doc], pairs, made, refresh: true, ...(engine ? { engine } : {}) });
   const key = l => JSON.stringify([l.at, l.pair, l.value, l.box ?? null]);
-  const a = run('legacy'), b = run('reconcile');
-  assert.equal(a.ok && b.ok, true, a.error ?? b.error);
-  return { legacy: a.leaves.map(key).sort(), kappa: b.leaves.map(key).sort(), b };
+  const b = run();
+  assert.equal(b.ok, true, b.error);
+  return { legacy: legacy(name, () => run('legacy').leaves.map(key).sort()), kappa: b.leaves.map(key).sort(), b };
 };
 
 test('κ sync: a generated prefab instance member derives its counterpart and lands the same leaves as legacy', () => {
   const f = fixture();
   try {
-    const { legacy, kappa, b } = runBoth(f, [], [f.anchor, f.hostRoot]);
+    const { legacy, kappa, b } = runBoth('generated member', f, [], [f.anchor, f.hostRoot]);
     assert.ok(kappa.length > 10, 'vacuous fixture');
     assert.deepEqual(kappa, legacy);
     assert.deepEqual(b.pairs.find(p => p[0] === 'DOC1;10:1;3:1')?.[2], 'derived');
@@ -64,7 +75,7 @@ test('κ sync: a generated prefab instance member derives its counterpart and la
 test('κ sync: nothing lands on a brownfield (unowned) instance through type rows', () => {
   const f = fixture();
   try {
-    const { legacy, kappa } = runBoth(f, [], []);
+    const { legacy, kappa } = runBoth('brownfield', f, [], []);
     assert.deepEqual(kappa, legacy);
     assert.deepEqual(kappa, []);
   } finally { fs.rmSync(f.dir, { recursive: true, force: true }); }
@@ -73,7 +84,7 @@ test('κ sync: nothing lands on a brownfield (unowned) instance through type row
 test('κ sync (Ax7): one leaf per slot, from the best-ranked row; legacy emitted one per matching row', () => {
   const f = fixture();
   try {
-    const { legacy, kappa } = runBoth(f, [['btn/3:1', 'textData.characters', `GlobalObjectId_V1-1-${SRC}-1818-0`, 'm_text']], [f.anchor, f.hostRoot]);
+    const { legacy, kappa } = runBoth('one leaf per slot', f, [['btn/3:1', 'textData.characters', `GlobalObjectId_V1-1-${SRC}-1818-0`, 'm_text']], [f.anchor, f.hostRoot]);
     const only = (xs, ys) => xs.filter(x => !ys.includes(x));
     assert.deepEqual(only(kappa, legacy), []);
     const dropped = only(legacy, kappa).map(x => JSON.parse(x));
@@ -150,7 +161,7 @@ test('κ sync regression (corpus U1): a prefab rooted at a PrefabInstance (varia
       ['var_k/3:1', '', gidX(1, VAR, fold(['777', '2710'])), '']], [['TEXT', 'textData.characters', `type:114:${TMPG}`, 'm_text']]];
     const k = w.leaves(w.run('reconcile', pairs, [anchor]));
     assert.ok(k.some(x => x.includes('VARIANT')), 'the variant member received no write');
-    assert.deepEqual(k, w.leaves(w.run('legacy', pairs, [anchor])));
+    assert.deepEqual(k, legacy('corpus U1', () => w.leaves(w.run('legacy', pairs, [anchor]))));
   } finally { w.done(); }
 });
 
@@ -186,7 +197,7 @@ test('κ sync regression (boundary U2): an unscripted MonoBehaviour is reached b
   try {
     const pairs = [[['S1;7:2', '', gidX(2, SCENE, 110), ''], ['S1;7:2', 'textData.characters', 'type:114', 'm_text']]];
     const k = w.run('reconcile', pairs);
-    assert.deepEqual(w.leaves(k), w.leaves(w.run('legacy', pairs)));
+    assert.deepEqual(w.leaves(k), legacy('boundary U2', () => w.leaves(w.run('legacy', pairs))));
     assert.equal(k.leaves.length, 1);
     assert.ok(!k.faults.some(f => f.kind === 'missing-part'));
   } finally { w.done(); }
@@ -219,7 +230,7 @@ test('κ sync regression (boundary U1): scene prefab-instance members take compo
       ['H1;9:2;3:1', 'textData.characters', `type:114:${TMPG}`, 'm_text']]];
     const k = w.leaves(w.run('reconcile', pairs, [at(1021)]));
     assert.ok(k.some(x => x.includes(at(9999))), 'the held component override was ignored');
-    assert.deepEqual(k, w.leaves(w.run('legacy', pairs, [at(1021)])));
+    assert.deepEqual(k, legacy('boundary U1', () => w.leaves(w.run('legacy', pairs, [at(1021)]))));
   } finally { w.done(); }
 });
 
@@ -282,20 +293,19 @@ const addOf = (w, engine, node, pairs, made = []) => {
 };
 const addWorld = opts => {
   const w = world(opts);
-  w.add = (engine, node, pairs, made) => dispatch({ command: 'add', project: w.proj, work: w.work, docs: [w.doc], pairs, made, doc: 0, node, into: HOLDER, refresh: true, engine });
+  w.add = (engine, node, pairs, made) => dispatch({ command: 'add', project: w.proj, work: w.work, docs: [w.doc], pairs, made, doc: 0, node, into: HOLDER, refresh: true, ...(engine ? { engine } : {}) });
   return w;
 };
 
-test('κ add: a plain tree plans the same objects, components and records as legacy', () => {
+test('κ add: a plain tree plans the same objects, components and records as legacy did', () => {
   const TMP = 'f4688fdb7df04437aeb418b961361dc5', IMG = 'fe87c0e1cc204ed48ad3b37840f39efc';
   const w = addWorld({ fileKey: 'A1', page: [nodeD('1:0', 'FRAME', 'Screen', { children: [nodeD('1:1', 'FRAME', 'Box'), textD('1:2', 'hi')] })] });
   try {
     const pairs = [[['FRAME', '', `type:114:${IMG}`, ''], ['TEXT', '', `type:114:${TMP}`, ''], ['TEXT', 'textData.characters', `type:114:${TMP}`, 'm_text'],
       ['FRAME', 'size.x', 'type:224', 'm_SizeDelta.x']]];
-    const k = addOf(w, 'reconcile', '1:0', pairs), l = addOf(w, 'legacy', '1:0', pairs);
-    const sig = a => a.added.map(x => JSON.stringify({ ...x, components: [...x.components].sort() }));
-    assert.deepEqual(sig(k), sig(l));
-    assert.deepEqual(k.records.map(String).sort(), l.records.map(String).sort());
+    const sig = a => ({ added: a.added.map(x => JSON.stringify({ ...x, components: [...x.components].sort() })), records: a.records.map(String).sort() });
+    const k = addOf(w, undefined, '1:0', pairs);
+    assert.deepEqual(sig(k), legacy('add plain', () => sig(addOf(w, 'legacy', '1:0', pairs))));
     assert.deepEqual(k.added.map(x => x.key), ['A1;1:0', 'A1;1:1', 'A1;1:2'], 'parents before children, siblings in order');
   } finally { w.done(); }
 });
@@ -314,9 +324,10 @@ test('κ add: an instance of a component bound to a prefab is a template; its me
   const { w, SRC } = instanceWorld();
   try {
     const pairs = [[['btn_k', '', gidX(1, SRC, 1021), ''], ['btn_k/3:1', '', gidX(1, SRC, 2710), '']]];
-    const k = addOf(w, 'reconcile', '1:0', pairs), l = addOf(w, 'legacy', '1:0', pairs);
+    const ids = a => a.added.map(x => [x.key, x.unity, x.parent, x.template ?? null]);
+    const k = addOf(w, undefined, '1:0', pairs);
     assert.deepEqual(k.added.map(x => [x.key, x.template ?? null]), [['A2;1:0', null], ['A2;1:1', SRC]]);
-    assert.deepEqual(k.added.map(x => [x.key, x.unity, x.parent, x.template ?? null]), l.added.map(x => [x.key, x.unity, x.parent, x.template ?? null]));
+    assert.deepEqual(ids(k), legacy('add template', () => ids(addOf(w, 'legacy', '1:0', pairs))));
     assert.deepEqual(k.faults, []);
   } finally { w.done(); }
 });
@@ -362,17 +373,15 @@ test('κ tree: a pair row pairs (and is the row to remove to unpair); a record p
   const w = world({ fileKey: 'T1', page: [nodeD('1:0', 'FRAME', 'Screen', { children: [nodeD('1:1', 'FRAME', 'Box'), nodeD('1:2', 'FRAME', 'Card')] })] });
   try {
     const row = ['T1;1:1', '', A, ''], rec = ['T1;1:2', '', B, ''];
-    for (const engine of ['legacy', 'reconcile']) {
-      const t = treeOf(w, engine, [[row]], [rec]);
-      const at = id => JSON.parse(JSON.stringify([t.get(id).unity, t.get(id).pair]));
-      assert.deepEqual(at('1:1'), [A, row], engine);
-      assert.deepEqual(at('1:2'), [B, rec], engine);
-      assert.equal(t.get('1:0').unity, null, engine);
-    }
+    const t = treeOf(w, 'reconcile', [[row]], [rec]);
+    const at = id => JSON.parse(JSON.stringify([t.get(id).unity, t.get(id).pair]));
+    assert.deepEqual(at('1:1'), [A, row]);
+    assert.deepEqual(at('1:2'), [B, rec]);
+    assert.equal(t.get('1:0').unity, null);
   } finally { w.done(); }
 });
 
-// Legacy derives only component members, never an instance root; κ derives both (Ax4).
+// An instance root derives like a member (Ax4); the legacy kernel derived only members.
 test('κ tree: an instance under a paired prefab pairs by derivation (no row)', () => {
   const BTN = Hx(0x7e), HOST = Hx(0x7f);
   const w = world({ fileKey: 'T2',
@@ -415,10 +424,9 @@ test('κ fields: per slot (D1), a lower table row for another slot is listed and
   try {
     const RT = gidX(1, SRC, 1022);
     const pairs = [[['F1;1:0', 'size.x', RT, 'm_SizeDelta.x']], [['F1;1:0', 'size.x', RT, 'm_AnchoredPosition.x']]];
-    const k = fieldsOf(w, 'reconcile', pairs, '1:0')['size.x'], l = fieldsOf(w, 'legacy', pairs, '1:0')['size.x'];
+    const k = fieldsOf(w, 'reconcile', pairs, '1:0')['size.x'];
     assert.deepEqual(k.map(p => p.property).sort(), ['m_AnchoredPosition.x', 'm_SizeDelta.x']);
     assert.ok(k.every(p => p.unity === RT && p.value !== undefined), JSON.stringify(k));
-    assert.deepEqual(l.map(p => p.property), ['m_SizeDelta.x'], 'legacy: the better table hides the field');
   } finally { w.done(); }
 });
 
@@ -457,8 +465,6 @@ test('κ preview: plans exactly what κ add generates, with per-slot writes (D1)
     assert.deepEqual(p.added, a.added);
     const box = p.leaves.filter(l => p.added[l.index].key === 'P1;1:1').map(l => l.property).sort();
     assert.deepEqual(box, ['m_AnchoredPosition.x', 'm_SizeDelta.x'], 'the lower table row for another slot was hidden');
-    const legacy = previewOf(w, 'legacy', pairs, '1:0');
-    assert.deepEqual(legacy.leaves.filter(l => legacy.added[l.index].key === 'P1;1:1').map(l => l.property), ['m_SizeDelta.x']);
   } finally { w.done(); }
 });
 

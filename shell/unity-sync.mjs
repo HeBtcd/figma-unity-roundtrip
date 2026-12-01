@@ -1,5 +1,5 @@
 // `sync` through κ (core/reconcile.mjs): apply ∘ μ ∘ κ ∘ (λ × ρ) for Figma → Unity.
-// The default engine for sync and add; the legacy kernel answers with request `engine: 'legacy'`.
+// Every command that pairs runs here: sync, add, tree, fields' write targets, preview.
 //
 // λ  Figma entries → SourceIR. Node id = address key. Names keep the lattice order; a name is
 //    specific ('spec') when it is the node's own key or a component key the node defines, else
@@ -16,14 +16,52 @@
 //    facts, and scene prefab instances are expanded from their source prefab. Parts are components,
 //    keyed 'type:<cls>[:<script>]' and 'src:<corresponding source gid>'. The graph is partial:
 //    unknown objects become needs.
-// μ  κ puts → the legacy leaf wire format { pair, declared, at, value, box? }, values encoded by
-//    valueAt (codecs, coordinate frames) in kernel.mjs.
+// μ  κ puts → the leaf wire format { pair, declared, at, value, box? }, values encoded by
+//    valueAt (codecs, coordinate frames) in mu.mjs.
 import { reconcile } from '../core/reconcile.mjs';
 import { cellsOf, domainOf } from '../frontend/figma/figma.mjs';
 import { isMasterType } from './model.mjs';
 import { parseGid, gidOf, GID_FILE, parseType, objectOf, childrenOf, parentOf, membersOf } from '../backend/unity/unityfile.mjs';
 import { fold, mintFileId } from '../backend/unity/ids.mjs';
-import { prefabInstanceRoot, isObject, defines, whole, valueAt, memberOfDef, NONE, previewLeaves } from './kernel.mjs';
+import { isObject, defines, whole, memberOfDef, rowsAt } from './context.mjs';
+import { valueAt, previewLeaves } from './mu.mjs';
+
+const NONE = 'none';
+
+// The whole rows that decide what a node is: at its first name that has any, `none` excludes it;
+// at a component root, a row to an object makes it an instance of that object; type rows (other
+// than the type:1 anchor) are its components. Within one name, the best-ranked table speaks.
+const decide = (ctx, e) => {
+  for (const n of e.names) {
+    const object = r => n.at === 'component' && !n.key.includes('/') && isObject(ctx, r[2]);
+    const rows = best(rowsAt(ctx, n.key).filter(r => whole(r) && (r[2] === NONE || object(r) || (parseType(r[2]) && r[2] !== 'type:1'))));
+    const none = rows.find(r => r[2] === NONE);
+    if (none) return { kind: NONE, key: n.key, rows: [none] };
+    if (n.at === 'component' && !n.key.includes('/')) {
+      const o = rows.find(r => isObject(ctx, r[2]));
+      if (o) return { kind: 'object', key: n.key, rows: [o], unity: o[2] };
+    }
+    const types = rows.filter(r => parseType(r[2]) && r[2] !== 'type:1');
+    if (types.length) return { kind: 'types', key: n.key, rows: types };
+  }
+  return { kind: 'types', key: null, rows: [] };
+};
+const best = rows => {
+  if (rows.length < 2) return rows;
+  const t = Math.min(...rows.map(r => r.table ?? -1));
+  return rows.filter(r => (r.table ?? -1) === t);
+};
+
+// A node whose component is bound to a prefab file: an instance of that prefab (λ gives it role `instance`).
+const prefabInstanceRoot = (ctx, e) => {
+  const d = decide(ctx, e);
+  if (d.kind !== 'object') return false;
+  const g = parseGid(d.unity);
+  return !!g && g.type === GID_FILE;
+};
+
+// The editor's components panel for a node.
+export const componentsOf = decide;
 
 const SELF = '@self';
 const INTO = '@into';
