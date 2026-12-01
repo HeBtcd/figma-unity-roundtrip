@@ -177,9 +177,9 @@ namespace F2U
             Undo.IncrementCurrentGroup();
             var group = Undo.GetCurrentGroup();
             var made = new List<Object>();
-            w.SweepDead();
             await GenerateOne(0, n.id, n.name, made, new HashSet<string>(), folder ?? RoundtripSettings.Generated);
             if (made.Count == 0) return null;
+            w.SweepDead();
             busy.SetLabel("Syncing");
             await YieldFrame();
             var usedUndo = await Sync(group, true, label => busy.SetLabel(label));
@@ -363,9 +363,11 @@ namespace F2U
                 var passWritten = writtenLeaves.Count + dynamicChanged;
                 trace.Mark("write-summary", pass, passWritten);
 
-                if (passUndo && group < 0)
-                    Undo.CollapseUndoOperations(passGroup);
-                Journal.Collapse(passGroup);
+                if (passUndo)
+                {
+                    if (group < 0) Undo.CollapseUndoOperations(passGroup);
+                    Journal.Collapse(passGroup);
+                }
                 w.Commit();
 
                 if (passWritten == 0) break;
