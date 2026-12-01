@@ -14,9 +14,9 @@ Every part of the repo is one of five maps:
 | ρ target adapter | B → TargetIR: nodes, parents, order, `from` edges, parts | B only | `backend/unity/` (`unityfile.mjs`, `view.mjs`, `yaml.mjs`, `cells.mjs`, `ids.mjs`), and the editor's `Apply.cs` |
 | κ kernel | (SourceIR, TargetIR, Rules, Ownership) → Plan + Faults | **nothing** | `core/reconcile.mjs` and `core/rows.mjs`, and nothing else in `core/`; `shell/kernel.mjs` is the legacy kernel being migrated |
 | μ backend lowering | Plan → target edits: coordinate frames, value codecs, validation, diff | B only | `unity/Editor/` (`Land.cs`, companions), `backend/unity/value.mjs`; today also `valueAt`/`frameOf`/`composed` in `shell/kernel.mjs` |
-
-`shell/` composes the stages: `cli.mjs` is the process surface. `sync` runs either the legacy kernel or κ: `shell/unity-sync.mjs` wires λ, ρ and μ around `core/reconcile.mjs`, selected by request `engine: 'reconcile'` or `F2U_ENGINE=reconcile`. The default is still legacy.
 | apply | perform the edits | B only | `unity/Editor/` |
+
+`shell/` composes the stages: `cli.mjs` is the process surface. `sync` and `add` run κ: `shell/unity-sync.mjs` wires λ, ρ and μ around `core/reconcile.mjs`. The legacy kernel (`shell/kernel.mjs`) still answers `tree`, `fields` and `preview`, and `sync`/`add` with request `engine: 'legacy'` or `F2U_ENGINE=legacy`, until it is removed.
 
 ## The reconciliation algebra
 
@@ -84,10 +84,12 @@ These paths are guards: `AGENTS.md`, `CLAUDE.md`, `package.json`, `.github/`, `s
 - Vector → sprite rasterization is a separate asset pipeline. `core/` sees only opaque asset references.
 - Rule targets use an opaque `family:address` grammar. Only the Unity family has a backend; any other family is a fault until one exists.
 - Convergence is judged by a canonicaliser in μ, never by raw byte equality.
-- **Hierarchy mismatch inside an instance:** a master member with no target counterpart is created as a plain node under the paired instance, with fault `underived`. Its members are not re-attached to an ancestor (no "elide" rule).
+- **Hierarchy mismatch inside an instance:** a master member with no target counterpart is created as a plain node under the instance (paired, or generated as a copy), with fault `underived`. Its members are not re-attached to an ancestor (no "elide" rule).
 - **Sibling instances of one master** with no rule or record are `ambiguous`: reported, neither paired nor created. There is no ordinal fallback.
 - **Reordering existing nodes** is deferred: only new nodes get `after`.
+- **Table precedence is per Unity slot (Ax7).** A better-ranked table's row for a field does not hide a lower table's rows for that field that write other slots; each slot takes its own best row. (The legacy kernel let the best table that maps a field hide every lower row for it.)
+- **κ is the default engine** for `sync` and `add`. The legacy engine stays reachable with `engine: 'legacy'` until it is removed.
 
 ## Open owner decisions (do not change behaviour until decided)
 
-- **Default `sync` engine.** κ (`engine: 'reconcile'`) differs from legacy by design where the axioms say so (see the differential report); switching the default is the owner's call.
+- None.
