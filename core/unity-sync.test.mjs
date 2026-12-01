@@ -400,3 +400,48 @@ test('κ tree: none skips a node and its subtree only at a specific name (Ax5)',
     assert.equal(t.get('1:3').skip, null, 'none through a generic (type) name excluded a node');
   } finally { w.done(); }
 });
+
+// ---- fields through κ -------------------------------------------------------------------------
+const fieldsOf = (w, engine, pairs, node) => {
+  const a = dispatch({ command: 'fields', project: w.proj, work: w.work, docs: [w.doc], pairs, doc: 0, node, refresh: true, engine });
+  assert.equal(a.ok ?? true, true, a.error);
+  return Object.fromEntries(a.fields.map(f => [f.path, f.pairs]));
+};
+
+test('κ fields: per slot (D1), a lower table row for another slot is listed and resolved', () => {
+  const SRC = Hx(0x31);
+  const w = world({ fileKey: 'F1', files: { 'Box.prefab': [SRC, goY({ id: 1021, name: 'Box', rt: 1022 })] },
+    page: [nodeD('1:0', 'FRAME', 'Box')] });
+  try {
+    const RT = gidX(1, SRC, 1022);
+    const pairs = [[['F1;1:0', 'size.x', RT, 'm_SizeDelta.x']], [['F1;1:0', 'size.x', RT, 'm_AnchoredPosition.x']]];
+    const k = fieldsOf(w, 'reconcile', pairs, '1:0')['size.x'], l = fieldsOf(w, 'legacy', pairs, '1:0')['size.x'];
+    assert.deepEqual(k.map(p => p.property).sort(), ['m_AnchoredPosition.x', 'm_SizeDelta.x']);
+    assert.ok(k.every(p => p.unity === RT && p.value !== undefined), JSON.stringify(k));
+    assert.deepEqual(l.map(p => p.property), ['m_SizeDelta.x'], 'legacy: the better table hides the field');
+  } finally { w.done(); }
+});
+
+test('κ fields: a row naming an object its prefab lacks is listed without a value (#13)', () => {
+  const SRC = Hx(0x32);
+  const w = world({ fileKey: 'F2', files: { 'Box.prefab': [SRC, goY({ id: 1021, name: 'Box', rt: 1022 })] },
+    page: [nodeD('1:0', 'FRAME', 'Box')] });
+  try {
+    const gone = gidX(1, SRC, 9999);
+    const k = fieldsOf(w, 'reconcile', [[['F2;1:0', 'size.x', gone, 'm_SizeDelta.x']]], '1:0')['size.x'];
+    assert.equal(k.length, 1);
+    assert.equal(k[0].value, undefined, 'a value was planned for an object that does not exist');
+  } finally { w.done(); }
+});
+
+test('κ sync regression: an explicit row to a component of a prefab object writes it (not missing-target)', () => {
+  const SRC = Hx(0x33);
+  const w = world({ fileKey: 'F3', files: { 'Box.prefab': [SRC, goY({ id: 1021, name: 'Box', rt: 1022 })] },
+    page: [nodeD('1:0', 'FRAME', 'Box')] });
+  try {
+    const RT = gidX(1, SRC, 1022);
+    const a = w.run('reconcile', [[['F3;1:0', 'size.x', RT, 'm_SizeDelta.x']]]);
+    assert.deepEqual(a.faults.filter(x => x.kind === 'missing-target'), []);
+    assert.deepEqual(a.leaves.map(l => l.pair[2]), [RT]);
+  } finally { w.done(); }
+});

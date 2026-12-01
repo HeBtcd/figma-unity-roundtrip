@@ -4,7 +4,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { contextOf, docsOf, tree, fields, componentsAt, sync, generate, preview } from './kernel.mjs';
 import { DECLARATIONS } from '../frontend/figma/figma.mjs';
-import { syncReconcile, addReconcile, treeReconcile } from './unity-sync.mjs';
+import { syncReconcile, addReconcile, treeReconcile, fieldLeavesOf } from './unity-sync.mjs';
 
 // Which engine runs sync and add: κ (core/reconcile.mjs) through unity-sync.mjs, or the legacy kernel
 // with request `engine: 'legacy'` or F2U_ENGINE=legacy.
@@ -52,7 +52,7 @@ const COMMANDS = {
     return {
       key: e.names[0].key,
       names: e.names,
-      fields: fields(ctx, e),
+      fields: fields(ctx, e, engineOf(req) === 'reconcile' ? fieldLeavesOf(ctx, e) : undefined),
       components: componentsAt(ctx, e),
     };
   },

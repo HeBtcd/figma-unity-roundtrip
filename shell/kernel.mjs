@@ -345,8 +345,8 @@ const refsOf = (ctx, e, c, cells) => {
   return [...new Set(keys)].map(key => ({ key, rows: rowsAt(ctx, key).filter(whole) }));
 };
 
-export const fields = (ctx, e) => {
-  const ls = landings(ctx, e);
+// `ls`: the node's landings (rows with resolved targets and values); κ supplies its own.
+export const fields = (ctx, e, ls = landings(ctx, e)) => {
   const all = cellsOf(e.node);
   const cells = new Map(all.map(x => [x.path, x.v]));
   return all.map(c => ({

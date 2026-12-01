@@ -256,7 +256,9 @@ function planOf(ctx, place = null, trust = place != null) {
   }
   // A target that cannot exist is a fault, not a need: its prefab file was read and lacks it, or
   // the editor already answered that it does not exist. Rows and records naming one are dropped.
-  const gone = id => { if (T.has(id)) return false; const g = parseGid(id); return g?.type === GID_FILE ? loaded.has(g.guid) : id in ctx.held && ctx.held[id] == null; };
+  // A component is a part of its object, not a node (κ's exists() reads parts the same way).
+  const partIds = new Set([...T.values()].flatMap(n => Object.values(n.parts ?? {})));
+  const gone = id => { if (T.has(id) || partIds.has(id)) return false; const g = parseGid(id); return g?.type === GID_FILE ? loaded.has(g.guid) : id in ctx.held && ctx.held[id] == null; };
   const absent = new Set();
   const alive = t => { if (!t.startsWith('=') || !gone(t.slice(1))) return true; absent.add(t.slice(1)); return false; };
   const tables = R.tables.map(t => t.filter(k => alive(k[2])));
@@ -268,8 +270,9 @@ function planOf(ctx, place = null, trust = place != null) {
   return { S, R, T, out };
 }
 
-export function syncReconcile(ctx) {
-  const { S, R, T, out } = planOf(ctx);
+// κ's plan and the Unity writes (μ) it implies. `trust`: see planOf.
+function leavesOf(ctx, trust = false) {
+  const { S, R, T, out } = planOf(ctx, null, trust);
 
   const counterpart = new Map(out.plan.pairs.map(([s, t]) => [s, t]));
   const namesOf = new Map(S.nodes.map(n => [n.id, n.names]));
@@ -306,12 +309,37 @@ export function syncReconcile(ctx) {
     leaves.push(leaf);
     facts[sid] ??= Object.fromEntries(cellsOf(e.node).map(x => [x.path, x.v]));
   }
+  return { S, out, leaves, facts, waiting };
+}
+
+export function syncReconcile(ctx) {
+  const { out, leaves, facts, waiting } = leavesOf(ctx);
   return {
     leaves, facts,
     needs: [...new Set([...ctx.unseen, ...out.needs, ...leaves.map(l => l.pair[2])])],
     faults: [...(ctx.faults ?? []), ...out.faults, ...[...waiting].sort().map(source => ({ kind: 'awaits-create', source }))],
     pairs: out.plan.pairs,
   };
+}
+
+// The rows that map one node's fields, each with the target and value sync writes for it when κ
+// resolves one (else the row as declared). Per slot (field, target, property), the best-ranked
+// row: name position, then table (Ax7).
+export function fieldLeavesOf(ctx, e) {
+  const sid = e.names[0].key;
+  const mine = leavesOf(ctx, true).leaves.filter(l => l.at === sid);
+  const best = new Map();
+  e.names.forEach((n, i) => {
+    for (const r of ctx.rows) {
+      if (r[0] !== n.key || r.table === ctx.recordTable || whole(r)) continue;
+      const slot = JSON.stringify([r[1], r[2], r[3]]), b = best.get(slot);
+      if (!b || i < b.i || (i === b.i && r.table < b.r.table)) best.set(slot, { i, r });
+    }
+  });
+  return [...best.values()].map(({ r }) => {
+    const l = mine.find(x => x.declared === r);
+    return { pair: l ? l.pair : r, declared: r, at: sid, ...(l && 'value' in l ? { value: l.value } : {}) };
+  });
 }
 
 // `add` through κ: the plan's creates under `top`, in the editor's `added` wire format.
