@@ -2,7 +2,8 @@
 // asset references, value codecs). Pure functions of the command's context.
 import { cellsOf, kindOf } from '../frontend/figma/figma.mjs';
 import { valueOf } from '../backend/unity/value.mjs';
-import { parseGid, gidOf, GID_REF, parseType, parentOf } from '../backend/unity/unityfile.mjs';
+import { parseGid, gidOf, GID_FILE, GID_REF, parseType, parentOf } from '../backend/unity/unityfile.mjs';
+import { fold } from '../backend/unity/ids.mjs';
 import { rowsAt, whole } from './context.mjs';
 
 // An asset reference: the first whole row at `key` naming a file object.
@@ -23,7 +24,9 @@ const frameOf = (ctx, e, target, step = () => null, w = null) => {
   const held = ctx.held[target];
   const f = !held && g ? ctx.unityFile(g.guid) : null;
   const p = !held && f ? parentOf(f.model, g, ctx.sourceOf) : null;
-  const parent = held ? held.parent : p ? gidOf(g.type, g.guid, p.object, p.prefab) : null;
+  // In a prefab file an instance member's id is its folded fileID (as ρ names it), not object+prefab.
+  const parent = held ? held.parent : !p ? null
+    : g.type === GID_FILE && p.prefab !== '0' ? gidOf(g.type, g.guid, fold([p.prefab, p.object]), '0') : gidOf(g.type, g.guid, p.object, p.prefab);
   const keys = new Set(parent ? ctx.objectsOf.get(parent) ?? [] : []);
   if (!keys.size) return { x: null, w };
   let x = e.parent;

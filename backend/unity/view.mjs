@@ -99,6 +99,28 @@ export const expandNested = (entry, sourceOf) => {
     }
   }
   for (const [fid, o] of entry.objects) if (!o.stripped || !objects.has(fid)) objects.set(fid, o);
+  // Unity composes an instance member as source + modifications − removed + added (removal is not
+  // read yet: see the todo test ρ R3). An added transform, instance root or component names its
+  // member through a stripped stand-in: hang it on the expanded member, so a walk from it finds it.
+  const standIn = ref => {
+    const s = ref != null ? entry.objects.get(`${ref}`) : undefined;
+    const src = s?.members?.m_CorrespondingSourceObject?.$ref, pi = s?.members?.m_PrefabInstance?.$ref;
+    return s?.stripped && src != null && pi != null ? fold([pi, src]) : null;
+  };
+  const hang = (fid, ref, up, list, item) => {
+    const at = standIn(ref);
+    const p = at && objects.get(at);
+    if (!p || p.stripped) return;
+    const items = p.members?.[list] ?? [];
+    if (!items.some(x => `${x?.$ref ?? x?.component?.$ref}` === fid)) objects.set(at, { ...p, members: { ...p.members, [list]: [...items, item] } });
+    const o = objects.get(fid);
+    objects.set(fid, { ...o, members: { ...o.members, [up]: { $ref: at } } });
+  };
+  for (const [fid, o] of [...objects]) {
+    if (o.stripped) continue;
+    if (o.classId === 224 || o.classId === 4) hang(fid, o.members?.m_Father?.$ref, 'm_Father', 'm_Children', { $ref: fid });
+    if (o.classId !== 1) hang(fid, o.members?.m_GameObject?.$ref, 'm_GameObject', 'm_Component', { component: { $ref: fid } });
+  }
   return { ...entry, rootGameObject, rootTransform, objects, ...(variantOf ? { variantOf } : {}) };
 };
 

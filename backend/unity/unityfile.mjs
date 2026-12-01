@@ -111,6 +111,41 @@ const unstrip = (model, id) => {
   return { object: `${m?.m_CorrespondingSourceObject?.$ref}`, prefab: `${m?.m_PrefabInstance?.$ref}` };
 };
 
+// What this file adds to its instances' members: transforms whose m_Father, instances whose
+// m_TransformParent, and components whose m_GameObject is a stripped stand-in for a member.
+// Keyed by the member (`prefab:object`), in file order.
+const addedTo = model => {
+  if (model.added) return model.added;
+  const kids = new Map(), comps = new Map();
+  const put = (m, at, v) => { const k = `${at.prefab}:${at.object}`; if (!m.has(k)) m.set(k, []); m.get(k).push(v); };
+  const stand = ref => ref != null && model.blocks.get(`${ref}`)?.stripped ? unstrip(model, ref) : null;
+  for (const [id, b] of model.blocks) {
+    if (b.stripped || b.cls === 1) continue;
+    const m = membersOf(model, id)?.members;
+    if (b.cls === 1001) {
+      const parent = stand(m?.m_Modification?.m_TransformParent?.$ref);
+      if (parent) put(kids, parent, { instance: id });
+      continue;
+    }
+    const father = b.cls === 224 || b.cls === 4 ? stand(m?.m_Father?.$ref) : null;
+    if (father) put(kids, father, { object: id });
+    const go = stand(m?.m_GameObject?.$ref);
+    if (go) put(comps, go, id);
+  }
+  model.added = { kids, comps };
+  return model.added;
+};
+
+// The components of a GameObject: its own, plus those this file adds when it is an instance member.
+export const componentsOf = (model, g, sourceOf) => {
+  const o = objectOf(model, g, sourceOf);
+  if (!o) return [];
+  const at = o.g ?? g;
+  const own = (o.members?.m_Component ?? []).map(c => `${c.component?.$ref ?? ''}`).filter(Boolean).map(object => ({ ...at, object }));
+  const added = at.prefab !== '0' ? (addedTo(model).comps.get(`${at.prefab}:${at.object}`) ?? []).map(object => ({ ...at, object, prefab: '0' })) : [];
+  return [...own, ...added];
+};
+
 export const parentOf = (model, g, sourceOf) => {
   const go = goOf(model, g, sourceOf);
   const tr = go && transformOf(model, go, sourceOf);
@@ -128,9 +163,10 @@ export const parentOf = (model, g, sourceOf) => {
     if (father == null || father === '0') return null;
     at = { ...at, object: `${father}` };
   }
+  // A father that is a stripped stand-in resolves to an instance member: keep the prefab objectOf found.
   const p = objectOf(model, at, sourceOf);
   const pgo = p?.members?.m_GameObject?.$ref;
-  return pgo ? { ...at, object: `${pgo}`, prefab: at.prefab ?? '0' } : null;
+  return pgo ? { ...at, object: `${pgo}`, prefab: p.g?.prefab ?? at.prefab ?? '0' } : null;
 };
 
 export const componentOn = (model, g, t, sourceOf) => {
@@ -154,11 +190,20 @@ export const childrenOf = (model, g, sourceOf) => {
   const t = objectOf(model, tr, sourceOf);
   const inInstance = tr.prefab !== '0' && tr.prefab !== 0;
   const out = [];
-  for (const c of t?.members?.m_Children ?? []) {
+  // An instance member's children: the source's, then the ones this file adds under it.
+  const rootOf = inst => {
+    const guid = membersOf(model, inst)?.members?.m_SourcePrefab?.guid;
+    const rt = guid ? sourceOf(guid)?.rootTransform : undefined;
+    return rt ? { $ref: rt, at: inst } : null;
+  };
+  const added = inInstance ? (addedTo(model).kids.get(`${tr.prefab}:${tr.object}`) ?? [])
+    .map(a => (a.instance ? rootOf(a.instance) : { $ref: a.object, at: '0' })).filter(Boolean) : [];
+  for (const c of [...(t?.members?.m_Children ?? []), ...added]) {
     const cid = `${c?.$ref ?? c ?? ''}`;
     if (!cid || cid === '0') continue;
     let cg;
-    if (inInstance) cg = { ...tr, object: cid };
+    if (c?.at) cg = { ...tr, object: cid, prefab: c.at };
+    else if (inInstance) cg = { ...tr, object: cid };
     else {
       const blk = model.blocks.get(cid);
       if (blk && !blk.stripped) cg = { ...tr, object: cid, prefab: '0' };

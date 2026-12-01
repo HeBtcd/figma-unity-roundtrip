@@ -265,6 +265,100 @@ test('κ sync regression (corpus n2): a nested instance the target collapses int
   } finally { w.done(); }
 });
 
+// ---- ρ: an instance member is source + modifications − removed + added ---------------------------
+// Unity names a member of a nested instance by its folded fileID; a host adds objects under a member
+// through a stripped stand-in, and removes members in the instance's modification.
+const syncOnce = (w, pairs, records = [], made = []) => {
+  const a = dispatch({ command: 'sync', project: w.proj, work: w.work, docs: [w.doc], pairs, records, made, objects: {}, refresh: true });
+  assert.equal(a.ok, true, a.error);
+  return a;
+};
+const addedWorld = (fileKey, { group = false, removes = () => [] } = {}) => {
+  const SRC = Hx(0x3a), HOST = Hx(0x3b);
+  const strip = fold(['555', '1022']);
+  const badge = textD('I1:1;3:2', 'NEW');
+  const w = world({ fileKey,
+    files: {
+      'Src.prefab': [SRC, [goY({ id: 1021, name: 'Btn', rt: 1022, children: [2711] }), goY({ id: 2710, name: 'Lbl', rt: 2711, father: 1022, comps: [1818] })].join('\n')],
+      'Host.prefab': [HOST, [goY({ id: 500, name: 'Screen', rt: 501, children: [strip] }), instY({ id: 555, src: SRC, parent: 501, stripped: strip, strippedSrc: 1022 })
+          .replace('    m_Modifications: []', ['    m_Modifications: []', ...removes(SRC)].join('\n')),
+        goY({ id: 600, name: 'Badge', rt: 601, father: strip, comps: [602] })].join('\n')],
+    },
+    page: [nodeD('1:0', 'FRAME', 'Screen', { children: [nodeD('1:1', 'INSTANCE', 'Btn', { componentId: '9:0', children: [textD('I1:1;3:1', 'HI'),
+      group ? nodeD('I1:1;3:5', 'FRAME', 'Group', { transform: { m00: 1, m01: 0, m02: 40, m10: 0, m11: 1, m12: 0 }, children: [badge] }) : badge] })] })],
+    deps: [nodeD('9:0', 'COMPONENT', 'Btn', { componentKey: 'btn_k', children: [textD('3:1', 'def'),
+      group ? nodeD('3:5', 'FRAME', 'Group', { children: [textD('3:2', 'def')] }) : textD('3:2', 'def')] })],
+    components: { '9:0': { key: 'btn_k', name: 'Btn', remote: true } } });
+  const anchor = gidX(1, HOST, fold(['555', '1021']));
+  const pairs = [[[`${fileKey};1:0`, '', gidX(1, HOST, 500), ''], [`${fileKey};1:1`, '', anchor, ''], ['btn_k', '', gidX(1, SRC, 1021), ''], ['btn_k/3:1', '', gidX(1, SRC, 2710), '']],
+    [['TEXT', 'textData.characters', `type:114:${TMPG}`, 'm_text']]];
+  return { w, SRC, HOST, anchor, pairs, badge: gidX(1, HOST, 600) };
+};
+
+test('κ sync regression (ρ R1): an object the host adds under an instance member is seen, so its record pairs it again (Ax8)', () => {
+  const { w, HOST, anchor, pairs, badge } = addedWorld('R1');
+  try {
+    // The member Badge (3:2) has no counterpart in Src.prefab; an earlier apply created 600 under the instance.
+    const a = syncOnce(w, pairs, [['R1;1:1;3:2', '', badge, '']], [anchor, badge]);
+    assert.deepEqual(a.faults, [], 'the added object was reported missing, so its node would be created again');
+    assert.deepEqual(a.pairs.find(p => p[0] === 'R1;1:1;3:2'), ['R1;1:1;3:2', badge, 'record']);
+    assert.ok(a.leaves.some(l => l.at === 'R1;1:1;3:2' && l.pair[2] === gidX(1, HOST, 602) && l.value?.characters === 'NEW'),
+      'the component added with the object took no write');
+  } finally { w.done(); }
+});
+
+test('κ sync regression (ρ R2): a node under an instance member composes the skipped Figma ancestors into its frame', () => {
+  const { w, anchor, pairs, badge } = addedWorld('R2', { group: true });
+  try {
+    pairs[0].push(['R2;1:1;3:2', 'transform.m02', 'type:224', 'm_AnchoredPosition.x']);
+    const a = syncOnce(w, pairs, [['R2;1:1;3:2', '', badge, '']], [anchor, badge]);
+    const x = a.leaves.find(l => l.at === 'R2;1:1;3:2' && l.pair[3] === 'm_AnchoredPosition.x');
+    assert.equal(x?.value, 41, 'the Group (no counterpart) offset of 40 was not folded into the frame of the instance root');
+  } finally { w.done(); }
+});
+
+// Known bug: ρ does not read removed members. Reading them names two more Unity serialization members, which
+// needs them in ENGINE_MEMBERS (core/guardrails.test.mjs): a guard change the owner reviews.
+test('κ sync regression (ρ R3): a member the host removes is not there, so nothing derives to it', { todo: 'ρ does not read removed members yet' }, () => {
+  const { w, anchor, pairs } = addedWorld('R3', { removes: SRC => ['    m_RemovedGameObjects:', `    - {fileID: 2710, guid: ${SRC}, type: 3}`] });
+  try {
+    const a = syncOnce(w, pairs, [], [anchor]);
+    const lbl = a.pairs.find(p => p[0] === 'R3;1:1;3:1');
+    assert.notEqual(lbl?.[2], 'derived', `derived to a removed member: ${JSON.stringify(lbl)}`);
+    assert.ok(a.faults.some(f => f.kind === 'underived' && f.source === 'R3;1:1;3:1'), 'the removed member is not reported');
+  } finally { w.done(); }
+});
+
+test('κ sync regression (ρ R4): what a nested prefab adds under its own instance members is seen through every level', () => {
+  // Leaf.prefab ← instanced by Mid.prefab (which adds Badge under the Leaf root) ← instanced by Host.prefab.
+  const LEAF = Hx(0x4a), MID = Hx(0x4b), HOST = Hx(0x4c);
+  const I1 = '7000000001', I2 = '8000000002';
+  const s1 = fold([I1, '1022']), s2 = fold([I2, '2022']);
+  const w = world({ fileKey: 'R4',
+    files: {
+      'Leaf.prefab': [LEAF, [goY({ id: 1021, name: 'Leaf', rt: 1022, children: [1031] }), goY({ id: 1030, name: 'Lbl', rt: 1031, father: 1022, comps: [1818] })].join('\n')],
+      'Mid.prefab': [MID, [goY({ id: 2021, name: 'Mid', rt: 2022, children: [s1] }), instY({ id: I1, src: LEAF, parent: 2022, stripped: s1, strippedSrc: 1022 }),
+        goY({ id: 650, name: 'Badge', rt: 651, father: s1, comps: [652] })].join('\n')],
+      'Host.prefab': [HOST, [goY({ id: 500, name: 'Screen', rt: 501, children: [s2] }), instY({ id: I2, src: MID, parent: 501, stripped: s2, strippedSrc: 2022 })].join('\n')],
+    },
+    page: [nodeD('1:0', 'FRAME', 'Screen', { children: [nodeD('1:1', 'INSTANCE', 'Mid', { componentId: '9:0', children: [
+      nodeD('I1:1;4:1', 'INSTANCE', 'Leaf', { componentId: '9:1', children: [textD('I1:1;4:1;3:1', 'DEEP'), textD('I1:1;4:1;3:2', 'NEW')] })] })] })],
+    deps: [nodeD('9:0', 'COMPONENT', 'Mid', { componentKey: 'mid_k', children: [nodeD('4:1', 'INSTANCE', 'Leaf', { componentId: '9:1', children: [textD('I4:1;3:1', 'def'), textD('I4:1;3:2', 'def')] })] }),
+      nodeD('9:1', 'COMPONENT', 'Leaf', { componentKey: 'leaf_k', children: [textD('3:1', 'def'), textD('3:2', 'def')] })],
+    components: { '9:0': { key: 'mid_k', name: 'Mid', remote: true }, '9:1': { key: 'leaf_k', name: 'Leaf', remote: true } } });
+  try {
+    const anchor = gidX(1, HOST, fold([I2, '2021']));
+    const badge = gidX(1, HOST, fold([I2, '650']));
+    const pairs = [[['R4;1:0', '', gidX(1, HOST, 500), ''], ['R4;1:1', '', anchor, ''], ['mid_k', '', gidX(1, MID, 2021), ''],
+      ['R4;1:1;4:1', '', gidX(1, HOST, fold([I2, fold([I1, '1021'])])), ''], ['leaf_k', '', gidX(1, LEAF, 1021), ''], ['leaf_k/3:1', '', gidX(1, LEAF, 1030), '']],
+      [['TEXT', 'textData.characters', `type:114:${TMPG}`, 'm_text']]];
+    const a = syncOnce(w, pairs, [['R4;1:1;4:1;3:2', '', badge, '']], [anchor, badge]);
+    assert.deepEqual(a.faults.filter(f => f.kind === 'missing-target'), [], 'a second-level member or the object Mid adds was reported missing');
+    assert.deepEqual(a.pairs.find(p => p[0] === 'R4;1:1;4:1;3:2')?.[2], 'record');
+    assert.ok(a.leaves.some(l => l.pair[2] === gidX(1, HOST, fold([I2, '652'])) && l.value?.characters === 'NEW'));
+  } finally { w.done(); }
+});
+
 // ---- add through κ ----------------------------------------------------------------------------
 const HOLDER = 'GlobalObjectId_V1-2-00000000000000000000000000000000-0-0';
 const addOf = (w, engine, node, pairs, made = []) => {
