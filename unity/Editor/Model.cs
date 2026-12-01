@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Linq;
 
 namespace F2U
 {
@@ -188,5 +189,40 @@ namespace F2U
             added = answer.At("added").Arr(),
             leaves = answer.At("leaves").Arr().ConvertAll(PreviewLeaf.Read),
         };
+    }
+
+    // One readable line for the faults a kernel answer carries (sync, add), or null when there are none.
+    static class FaultReport
+    {
+        static readonly Dictionary<string, string> Meaning = new Dictionary<string, string>
+        {
+            ["bad-row"] = "rule row refused",
+            ["bad-record"] = "records row refused",
+            ["underived"] = "Figma member has no counterpart in the prefab; planned as a plain object",
+            ["ambiguous"] = "several Unity objects could match; nothing was paired",
+            ["conflict"] = "rules of equal rank disagree; nothing was written or paired",
+            ["stale"] = "a record points elsewhere than the current pairing",
+            ["mismatch"] = "the instance's prefab is not the one its component is bound to",
+            ["missing-part"] = "the Unity object lacks the component a rule writes",
+            ["missing-target"] = "a rule or record names a Unity object that does not exist",
+            ["awaits-create"] = "has no Unity object yet; Generate creates it",
+            ["unplaced"] = "has no Unity object and no parent to create it under",
+        };
+
+        public static string Of(Dictionary<string, object> answer, string command)
+        {
+            var faults = answer.At("faults").Arr();
+            if (faults.Count == 0) return null;
+            var groups = faults.GroupBy(x => x.At("kind").Str() ?? "?").OrderByDescending(g => g.Count()).ThenBy(g => g.Key);
+            var lines = groups.Select(g =>
+            {
+                var where = g.Select(x => x.At("source").Str() ?? x.At("target").Str() ?? x.At("row").Arr().FirstOrDefault().Str())
+                    .Where(x => x != null).Distinct().Take(3).ToList();
+                var more = g.Count() > where.Count ? ", ..." : "";
+                var meaning = Meaning.TryGetValue(g.Key, out var m) ? " - " + m : "";
+                return "  " + g.Key + " x" + g.Count() + meaning + (where.Count > 0 ? " (" + string.Join(", ", where) + more + ")" : "");
+            });
+            return "Roundtrip " + command + ": " + faults.Count + " fault(s)\n" + string.Join("\n", lines);
+        }
     }
 }
