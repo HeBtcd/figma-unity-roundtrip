@@ -21,7 +21,7 @@
 import { reconcile } from '../core/reconcile.mjs';
 import { cellsOf, domainOf } from '../frontend/figma/figma.mjs';
 import { isMasterType } from './model.mjs';
-import { parseGid, gidOf, GID_FILE, parseType, objectOf, childrenOf, parentOf, membersOf } from '../backend/unity/unityfile.mjs';
+import { parseGid, gidOf, GID_FILE, parseType, objectOf, childrenOf, parentOf, membersOf, componentsOf as partsOf } from '../backend/unity/unityfile.mjs';
 import { fold, mintFileId } from '../backend/unity/ids.mjs';
 import { isObject, defines, whole, memberOfDef, rowsAt } from './context.mjs';
 import { valueAt, previewLeaves } from './mu.mjs';
@@ -173,13 +173,12 @@ function targetOf(ctx, seeds) {
       if (inInstance && o.guid) sources.add(o.guid);
       const id = emit(g);
       const parts = {};
-      for (const c of o.members?.m_Component ?? []) {
-        const cid = `${c.component?.$ref ?? ''}`;
-        const co = cid && objectOf(f, { ...g, object: cid }, ctx.sourceOf);
+      for (const c of partsOf(f, g, ctx.sourceOf)) {
+        const co = objectOf(f, c, ctx.sourceOf);
         if (!co) continue;
-        const cg = emit({ ...g, object: cid });
+        const cg = emit(c);
         parts[typeKey(co.classId, co.members?.m_Script?.guid ?? null)] ??= cg;
-        parts[`src:${srcOf(cid) ?? cg}`] = cg;
+        parts[`src:${(c.prefab === g.prefab && srcOf(c.object)) || cg}`] = cg;
       }
       parts[`src:${srcOf(g.object) ?? id}`] = id;
       add({ id, parent, order, from: srcOf(g.object), parts });
