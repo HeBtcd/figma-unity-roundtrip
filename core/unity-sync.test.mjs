@@ -445,3 +445,29 @@ test('κ sync regression: an explicit row to a component of a prefab object writ
     assert.deepEqual(a.leaves.map(l => l.pair[2]), [RT]);
   } finally { w.done(); }
 });
+
+// ---- preview through κ ------------------------------------------------------------------------
+const previewOf = (w, engine, pairs, node) => dispatch({ command: 'preview', project: w.proj, work: w.work, docs: [w.doc], pairs, doc: 0, node, refresh: true, engine });
+
+test('κ preview: plans exactly what κ add generates, with per-slot writes (D1)', () => {
+  const w = addWorld({ fileKey: 'P1', page: [nodeD('1:0', 'FRAME', 'Screen', { children: [nodeD('1:1', 'FRAME', 'Box')] })] });
+  try {
+    const pairs = [[['FRAME', 'size.x', 'type:224', 'm_SizeDelta.x']], [['FRAME', 'size.x', 'type:224', 'm_AnchoredPosition.x']]];
+    const p = previewOf(w, 'reconcile', pairs, '1:0'), a = addOf(w, 'reconcile', '1:0', pairs);
+    assert.deepEqual(p.added, a.added);
+    const box = p.leaves.filter(l => p.added[l.index].key === 'P1;1:1').map(l => l.property).sort();
+    assert.deepEqual(box, ['m_AnchoredPosition.x', 'm_SizeDelta.x'], 'the lower table row for another slot was hidden');
+    const legacy = previewOf(w, 'legacy', pairs, '1:0');
+    assert.deepEqual(legacy.leaves.filter(l => legacy.added[l.index].key === 'P1;1:1').map(l => l.property), ['m_SizeDelta.x']);
+  } finally { w.done(); }
+});
+
+test('κ preview: a paired node shows its counterpart; an excluded one is skipped', () => {
+  const A = `GlobalObjectId_V1-2-${Hx(0x41)}-5-0`;
+  const w = addWorld({ fileKey: 'P2', page: [nodeD('1:0', 'FRAME', 'Screen'), nodeD('2:0', 'FRAME', 'Other')] });
+  try {
+    const pairs = [[['P2;1:0', '', A, ''], ['P2;2:0', '', 'none', '']]];
+    assert.equal(previewOf(w, 'reconcile', pairs, '1:0').paired, A);
+    assert.equal(previewOf(w, 'reconcile', pairs, '2:0').skipped, true);
+  } finally { w.done(); }
+});

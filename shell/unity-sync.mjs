@@ -23,7 +23,7 @@ import { cellsOf, domainOf } from '../frontend/figma/figma.mjs';
 import { isMasterType } from './model.mjs';
 import { parseGid, gidOf, GID_FILE, parseType, objectOf, childrenOf, parentOf, membersOf } from '../backend/unity/unityfile.mjs';
 import { fold, mintFileId } from '../backend/unity/ids.mjs';
-import { prefabInstanceRoot, isObject, defines, whole, valueAt, memberOfDef, NONE } from './kernel.mjs';
+import { prefabInstanceRoot, isObject, defines, whole, valueAt, memberOfDef, NONE, previewLeaves } from './kernel.mjs';
 
 const SELF = '@self';
 const INTO = '@into';
@@ -349,6 +349,11 @@ export function fieldLeavesOf(ctx, e) {
 //     as a node for pairing; its children are placed under its parent).
 // Object ids are minted from the same seeds as the legacy generator.
 export function addReconcile(ctx, top, into) {
+  const { added, records, faults } = addPlan(ctx, top, into);
+  return { added, records, faults };
+}
+
+function addPlan(ctx, top, into) {
   const pg = parseGid(into ?? '');
   if (!pg || !(pg.type === '2' || pg.type === GID_FILE)) throw new Error(`generation needs a parent object, got ${into}`);
   const topId = top.names[0].key;
@@ -421,7 +426,7 @@ export function addReconcile(ctx, top, into) {
     unityOf.set(c.seed, unity); kind.set(c.seed, {});
   }
   // Legacy lists copy members before the copy's own record; order carries no meaning.
-  return { added, records, faults };
+  return { added, records, faults, puts: out.plan.puts };
 }
 
 // ---- tree: the editor's node list, paired as κ pairs them ---------------------------------------
@@ -452,4 +457,22 @@ export function treeReconcile(ctx, d) {
       visible: e.node.visible !== false, skip: skipOf(e),
     };
   });
+}
+
+// ---- preview: what Generate would build, for the editor's preview pane ---------------------------
+
+const HOLDER = 'GlobalObjectId_V1-2-00000000000000000000000000000000-0-0';
+
+// A paired node shows its counterpart; an excluded one is skipped. Otherwise add's plan, with the
+// type-addressed writes κ plans on each new plain object (one row per slot, Ax7) in μ's values.
+export function previewReconcile(ctx, d, top) {
+  const w = top.node.size?.x ?? 0, h = top.node.size?.y ?? 0;
+  const tree = new Map(treeReconcile(ctx, d).map(n => [n.id, n]));
+  const t = tree.get(top.node.id);
+  if (t?.unity) return { paired: t.unity, w, h, added: [], leaves: [] };
+  if (t?.skip) return { skipped: true, w: 0, h: 0, added: [], leaves: [] };
+  const { added, puts } = addPlan(ctx, top, HOLDER);
+  const rowsOf = a => puts.filter(p => p.target.seed === a.key && p.by[0][0] === a.key)
+    .map(p => ({ field: p.by[0][1], type: p.target.part ?? 'type:1', property: p.attr }));
+  return { w, h, added, leaves: previewLeaves(ctx, d, added, HOLDER, rowsOf) };
 }
