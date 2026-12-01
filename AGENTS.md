@@ -87,8 +87,8 @@ These paths are guards: `AGENTS.md`, `CLAUDE.md`, `package.json`, `.github/`, `s
 - **Hierarchy mismatch inside an instance:** a master member with no target counterpart is created as a plain node under the instance (paired, or generated as a copy), with fault `underived`. Its members are not re-attached to an ancestor (no "elide" rule).
 - **Sibling instances of one master** with no rule or record are `ambiguous`: reported, neither paired nor created. There is no ordinal fallback.
 - **Reordering existing nodes** is deferred: only new nodes get `after`.
-- **Table precedence is per Unity slot (Ax7).** A better-ranked table's row for a field does not hide a lower table's rows for that field that write other slots; each slot takes its own best row. (The legacy kernel let the best table that maps a field hide every lower row for it.)
-- **κ is the only engine.** The legacy kernel (`shell/kernel.mjs`) was removed; its answers where κ agreed are kept as recorded expectations in `core/unity-sync.legacy.json`.
+- **Table precedence is per Unity slot (Ax7).** A better-ranked table's row for a field does not hide a lower table's rows for that field that write other slots; each slot takes its own best row.
+- **κ is the only engine.**
 
 ## Open owner decisions (do not change behaviour until decided)
 
