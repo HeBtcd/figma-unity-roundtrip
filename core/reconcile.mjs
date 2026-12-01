@@ -164,6 +164,27 @@ export function reconcile(sourceIR, targetIR, rules, ownership) {
   const claims = new Set(arr(ownership?.claims).filter(c => Array.isArray(c) && isStr(c[0]) && isStr(c[1])).map(c => canon([c[0], c[1]])));
 
   const deltaStar = t => { const out = new Set(); for (let x = t; x != null && !out.has(x); x = T.nodes.get(x)?.from) out.add(x); return out; };
+  // Steps along t's derivation chain to each node it reaches (δ*: t itself is 0 steps).
+  const stepsMemo = new Map();
+  const stepsOf = t => {
+    if (stepsMemo.has(t)) return stepsMemo.get(t);
+    const out = new Map();
+    let d = 0;
+    for (let x = t; x != null && !out.has(x); x = T.nodes.get(x)?.from) out.set(x, d++);
+    stepsMemo.set(t, out);
+    return out;
+  };
+  // The targets among ts whose chain reaches m in the fewest steps (at least `min` steps).
+  const nearest = (ts, m, min) => {
+    let best = Infinity, out = [];
+    for (const t of ts) {
+      const d = stepsOf(t).get(m);
+      if (d === undefined || d < min || d > best) continue;
+      if (d < best) { best = d; out = []; }
+      out.push(t);
+    }
+    return out.sort();
+  };
   const isMember = t => {
     const n = T.nodes.get(t), pf = n?.parent != null ? T.nodes.get(n.parent).from : null;
     if (!n?.from || !pf) return false;
@@ -207,20 +228,34 @@ export function reconcile(sourceIR, targetIR, rules, ownership) {
   const taken = new Set([...state.values()].filter(st => st.paired).map(st => st.paired));
   const masterOf = s => (s.from && state.get(s.from)?.paired) || null;
   const twinsOf = (s, ok) => S.nodes.get(s.parent).kids.filter(k => ok(k) && masterOf(S.nodes.get(k)) === masterOf(s));
-  // Derived: the unique target under the parent's counterpart that derives in one step from the
-  // master's counterpart, when the node is also the only such source among its siblings.
-  // A target already bound by a rule or record is a boundary: the search neither takes it nor enters it.
+  // Derived: the target under the parent's counterpart whose derivation chain reaches the master's
+  // counterpart in the fewest steps (δ⁺), when that target is unique and the node is the only such
+  // source among its siblings. A target already bound by a rule or record is a boundary: the search
+  // neither takes it nor enters it. A target two nodes would derive to is ambiguous for both: the
+  // pass is rerun with them held until no target is shared, so the result does not depend on order.
   const unboundBelow = t => { const out = []; const stack = [...T.nodes.get(t).kids]; while (stack.length) { const x = stack.pop(); if (taken.has(x)) continue; out.push(x); stack.push(...T.nodes.get(x).kids); } return out; };
-  for (const id of S.order) {
-    if (state.has(id)) continue;
-    const s = S.nodes.get(id);
-    const master = masterOf(s), scope = s.parent && state.get(s.parent)?.paired;
-    if (master && scope) {
-      const cands = unboundBelow(scope).filter(t => T.nodes.get(t).from === master).sort();
-      if (cands.length === 1 && twinsOf(s, k => eligible.has(k)).length === 1) { state.set(id, { paired: cands[0], via: 'derived' }); continue; }
-      if (cands.length) { faults.push({ kind: 'ambiguous', source: id, targets: cands }); state.set(id, { held: true }); continue; }
+  const settled = new Set(state.keys());
+  const shared = new Map(); // source → the target it shares
+  for (;;) {
+    for (const id of [...state.keys()]) if (!settled.has(id)) state.delete(id);
+    const pass = [];
+    for (const id of S.order) {
+      if (state.has(id)) continue;
+      const s = S.nodes.get(id);
+      if (shared.has(id)) { pass.push({ kind: 'ambiguous', source: id, targets: [shared.get(id)] }); state.set(id, { held: true }); continue; }
+      const master = masterOf(s), scope = s.parent && state.get(s.parent)?.paired;
+      if (master && scope) {
+        const cands = nearest(unboundBelow(scope), master, 1);
+        if (cands.length === 1 && twinsOf(s, k => eligible.has(k)).length === 1) { state.set(id, { paired: cands[0], via: 'derived' }); continue; }
+        if (cands.length) { pass.push({ kind: 'ambiguous', source: id, targets: cands }); state.set(id, { held: true }); continue; }
+      }
+      state.set(id, { free: true });
     }
-    state.set(id, { free: true });
+    const by = new Map();
+    for (const [id, st] of state) if (st.via === 'derived') by.set(st.paired, [...(by.get(st.paired) ?? []), id]);
+    const clash = [...by].filter(([, ids]) => ids.length > 1);
+    if (!clash.length) { faults.push(...pass); break; }
+    for (const [t, ids] of clash) for (const id of ids) shared.set(id, t);
   }
 
   for (const [s, ts] of records) for (const t of ts)
@@ -247,10 +282,12 @@ export function reconcile(sourceIR, targetIR, rules, ownership) {
     const master = masterOf(s);
     const image = created.get(s.parent)?.image;
     // Implied: the parent is created as a copy of a target that already contains this node's
-    // master, so the copy brings the counterpart with it.
-    if (master && image && strictDescendants(image).includes(master) && twinsOf(s, k => state.get(k).free).length === 1) {
-      created.set(id, { image: master });
-      creates.push({ seed: id, parent, after: null, from: master, parts: partsOf(s), implied: true });
+    // master, or the nearest unique member whose chain reaches it (δ*), so the copy brings the
+    // counterpart with it.
+    const inCopy = master && image ? nearest(strictDescendants(image), master, 0) : [];
+    if (inCopy.length === 1 && twinsOf(s, k => state.get(k).free).length === 1) {
+      created.set(id, { image: inCopy[0] });
+      creates.push({ seed: id, parent, after: null, from: inCopy[0], parts: partsOf(s), implied: true });
       continue;
     }
     // Under a copy (a paired parent that derives from a master, or a parent created as a copy), a

@@ -327,7 +327,7 @@ test('κ sync regression (ρ R3): a member the host removes is not there, so not
   } finally { w.done(); }
 });
 
-test('κ sync regression (ρ R4): what a nested prefab adds under its own instance members is seen through every level', () => {
+test('κ sync regression (ρ R4, Ax4 chain): members two levels down derive, and what a nested prefab adds is seen', () => {
   // Leaf.prefab ← instanced by Mid.prefab (which adds Badge under the Leaf root) ← instanced by Host.prefab.
   const LEAF = Hx(0x4a), MID = Hx(0x4b), HOST = Hx(0x4c);
   const I1 = '7000000001', I2 = '8000000002';
@@ -348,11 +348,15 @@ test('κ sync regression (ρ R4): what a nested prefab adds under its own instan
     const anchor = gidX(1, HOST, fold([I2, '2021']));
     const badge = gidX(1, HOST, fold([I2, '650']));
     const pairs = [[['R4;1:0', '', gidX(1, HOST, 500), ''], ['R4;1:1', '', anchor, ''], ['mid_k', '', gidX(1, MID, 2021), ''],
-      ['R4;1:1;4:1', '', gidX(1, HOST, fold([I2, fold([I1, '1021'])])), ''], ['leaf_k', '', gidX(1, LEAF, 1021), ''], ['leaf_k/3:1', '', gidX(1, LEAF, 1030), '']],
+      ['leaf_k', '', gidX(1, LEAF, 1021), ''], ['leaf_k/3:1', '', gidX(1, LEAF, 1030), '']],
       [['TEXT', 'textData.characters', `type:114:${TMPG}`, 'm_text']]];
     const a = syncOnce(w, pairs, [['R4;1:1;4:1;3:2', '', badge, '']], [anchor, badge]);
     assert.deepEqual(a.faults.filter(f => f.kind === 'missing-target'), [], 'a second-level member or the object Mid adds was reported missing');
     assert.deepEqual(a.pairs.find(p => p[0] === 'R4;1:1;4:1;3:2')?.[2], 'record');
+    // Figma's innermost master is the Leaf's; Unity's members are copies of Mid's copies of the Leaf's (δ⁺, two steps).
+    assert.deepEqual(a.pairs.find(p => p[0] === 'R4;1:1;4:1'), ['R4;1:1;4:1', gidX(1, HOST, fold([I2, fold([I1, '1021'])])), 'derived']);
+    assert.deepEqual(a.pairs.find(p => p[0] === 'R4;1:1;4:1;3:1'), ['R4;1:1;4:1;3:1', gidX(1, HOST, fold([I2, fold([I1, '1030'])])), 'derived']);
+    assert.ok(a.leaves.some(l => l.at === 'R4;1:1;4:1;3:1' && l.value?.characters === 'DEEP'), 'the second-level member took no text write');
     assert.ok(a.leaves.some(l => l.pair[2] === gidX(1, HOST, fold([I2, '652'])) && l.value?.characters === 'NEW'));
   } finally { w.done(); }
 });
@@ -425,6 +429,26 @@ test('κ add: an instance of a component bound to a prefab is a template; its me
     assert.equal(inst.parent, root.unity);
     assert.equal(inst.template, SRC);
     assert.deepEqual(k.faults, []);
+  } finally { w.done(); }
+});
+
+test('κ add (Ax4 chain): an instance of a two-level nested prefab is one template; its nested members come with it', () => {
+  const LEAF = Hx(0x8a), MID = Hx(0x8b), I1 = '7000000001', s1 = fold([I1, '1022']);
+  const w = addWorld({ fileKey: 'A4',
+    files: {
+      'Leaf.prefab': [LEAF, [goY({ id: 1021, name: 'Leaf', rt: 1022, children: [1031] }), goY({ id: 1030, name: 'Lbl', rt: 1031, father: 1022, comps: [1818] })].join('\n')],
+      'Mid.prefab': [MID, [goY({ id: 2021, name: 'Mid', rt: 2022, children: [s1] }), instY({ id: I1, src: LEAF, parent: 2022, stripped: s1, strippedSrc: 1022 })].join('\n')],
+    },
+    page: [nodeD('1:0', 'FRAME', 'Screen', { children: [nodeD('1:1', 'INSTANCE', 'Mid', { componentId: '9:0', children: [
+      nodeD('I1:1;4:1', 'INSTANCE', 'Leaf', { componentId: '9:1', children: [textD('I1:1;4:1;3:1', 'DEEP')] })] })] })],
+    deps: [nodeD('9:0', 'COMPONENT', 'Mid', { componentKey: 'mid_k', children: [nodeD('4:1', 'INSTANCE', 'Leaf', { componentId: '9:1', children: [textD('I4:1;3:1', 'def')] })] }),
+      nodeD('9:1', 'COMPONENT', 'Leaf', { componentKey: 'leaf_k', children: [textD('3:1', 'def')] })],
+    components: { '9:0': { key: 'mid_k', name: 'Mid', remote: true }, '9:1': { key: 'leaf_k', name: 'Leaf', remote: true } } });
+  try {
+    const pairs = [[['mid_k', '', gidX(1, MID, 2021), ''], ['leaf_k', '', gidX(1, LEAF, 1021), ''], ['leaf_k/3:1', '', gidX(1, LEAF, 1030), '']]];
+    const k = addOf(w, undefined, '1:0', pairs);
+    assert.deepEqual(k.added.map(x => [x.key, x.template ?? null]), [['A4;1:0', null], ['A4;1:1', MID]], 'a nested member was planned as its own object');
+    assert.deepEqual(k.faults.filter(x => x.kind === 'underived'), []);
   } finally { w.done(); }
 });
 
