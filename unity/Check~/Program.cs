@@ -25,6 +25,7 @@ namespace F2U
         {
             if (args.Length < 1) { Console.Error.WriteLine("usage: F2UCheck <transcript.json>..."); return 2; }
             CheckTextCache();
+            CheckGids();
             string firstLeaves = null;
             foreach (var file in args)
             {
@@ -34,6 +35,26 @@ namespace F2U
             }
             Console.WriteLine($"F2UCheck: {args.Length} transcript(s), {failures} failures");
             return failures == 0 ? 0 : 1;
+        }
+
+        // Asset object ids the editor writes must be the ids the kernel's target view emits:
+        // the fold values below are backend/unity/ids.mjs `fold` (core/unity-sync.test.mjs ρ R4).
+        static void CheckGids()
+        {
+            const string G = "0123456789abcdef0123456789abcdef";
+            string Id(ulong file) => $"\"GlobalObjectId_V1-1-{G}-{file}-0\"";
+            Check(Gids.Fold(555, 1021) == 470, "Fold disagrees with ids.mjs fold");
+            Check(Gids.Fold(0x8000000000000001UL, 0) == 1, "Fold does not clear the sign bit");
+            Check(Gids.Asset(G, 1030, 0) == $"GlobalObjectId_V1-1-{G}-1030-0", "an object outside instances is not named by its own fileID");
+            var deep = Gids.FileId(1030, 7000000001);
+            Check(deep == Gids.Fold(7000000001, 1030), "FileId does not fold an object reached through an instance");
+            Check(Gids.Asset(G, deep, 8000000002) == $"GlobalObjectId_V1-1-{G}-2112737797-0", "a member two levels down is not named the way the kernel names it");
+            // A save renumbers instance 555 to 777 (its root's source is 1021): its members move at every depth,
+            // the one its source holds through a nested instance included; an unrelated id stays.
+            var text = "[" + Id(470) + ", " + Id(6999998508) + ", " + Id(1030) + "]";
+            var moved = Gids.MoveMembers(text, G, 470, 244, 1021, new ulong[] { 1021, deep, 0 });
+            Check(moved == "[" + Id(244) + ", " + Id(6999998734) + ", " + Id(1030) + "]", "MoveMembers did not follow the renumbered instance: " + moved);
+            Check(Gids.MoveMembers(null, G, 470, 244, 1021, new ulong[0]) == null, "MoveMembers does not pass null text through");
         }
 
         static void CheckTextCache()
