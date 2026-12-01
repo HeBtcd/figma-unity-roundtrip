@@ -4,9 +4,9 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { contextOf, docsOf, tree, fields, componentsAt, sync, generate, preview } from './kernel.mjs';
 import { DECLARATIONS } from '../frontend/figma/figma.mjs';
-import { syncReconcile } from './unity-sync.mjs';
+import { syncReconcile, addReconcile } from './unity-sync.mjs';
 
-// Which sync runs: the legacy kernel, or κ (core/reconcile.mjs) through unity-sync.mjs.
+// Which engine runs sync and add: the legacy kernel, or κ (core/reconcile.mjs) through unity-sync.mjs.
 const engineOf = req => req.engine ?? process.env.F2U_ENGINE ?? 'legacy';
 
 const adapterArgOf = argv => {
@@ -56,7 +56,7 @@ const COMMANDS = {
     };
   },
   sync: (req, opts) => { const ctx = contextOf(req, opts); return engineOf(req) === 'reconcile' ? syncReconcile(ctx) : sync(ctx); },
-  add: (req, opts) => { const ctx = contextOf(req, opts); return generate(ctx, docAt(ctx, req), nodeAt(ctx, req), req.into); },
+  add: (req, opts) => { const ctx = contextOf(req, opts); return engineOf(req) === 'reconcile' ? addReconcile(ctx, nodeAt(ctx, req), req.into) : generate(ctx, docAt(ctx, req), nodeAt(ctx, req), req.into); },
   preview: (req, opts) => { const ctx = contextOf(req, opts); return preview(ctx, docAt(ctx, req), nodeAt(ctx, req)); },
 };
 

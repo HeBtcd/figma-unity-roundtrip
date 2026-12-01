@@ -253,9 +253,10 @@ export function reconcile(sourceIR, targetIR, rules, ownership) {
       creates.push({ seed: id, parent, after: null, from: master, parts: partsOf(s), implied: true });
       continue;
     }
-    // Under a paired copy (the parent derives from a master), a create means the target's copy
-    // lacks this member: the hierarchies disagree. So does a node whose master has no counterpart.
-    if (s.from && (!master || (state.get(s.parent).paired && S.nodes.get(s.parent).from))) faults.push({ kind: 'underived', source: id });
+    // Under a copy (a paired parent that derives from a master, or a parent created as a copy), a
+    // create means the copy lacks this member: the hierarchies disagree. So does a node whose
+    // master has no counterpart.
+    if (s.from && (!master || image || (state.get(s.parent).paired && S.nodes.get(s.parent).from))) faults.push({ kind: 'underived', source: id });
     const siblings = S.nodes.get(s.parent).kids.filter(k => S.nodes.get(k).order < s.order && refOf(k));
     const after = siblings.length ? refOf(siblings[siblings.length - 1]) : null;
     created.set(id, { image: master || null });

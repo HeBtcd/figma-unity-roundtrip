@@ -129,7 +129,7 @@ const world = ({ fileKey, page, deps = [], components = {}, files = {}, store = 
   };
   const leaves = a => a.leaves.map(l => JSON.stringify([l.at, l.pair, l.value, l.box ?? null])).sort();
   const once = (engine, pairs, objects, made = []) => dispatch({ command: 'sync', project: proj, work, docs: [doc], pairs, made, objects, refresh: true, engine });
-  return { run, once, leaves, done: () => fs.rmSync(dir, { recursive: true, force: true }) };
+  return { proj, work, doc, run, once, leaves, done: () => fs.rmSync(dir, { recursive: true, force: true }) };
 };
 
 test('κ sync regression (corpus U1): a prefab rooted at a PrefabInstance (variant) contributes its members', () => {
@@ -270,5 +270,83 @@ test('κ sync regression (corpus n2): a nested instance the target collapses int
       ['inner_k', '', gidX(1, INNER, 1021), ''], ['inner_k/3:1', '', gidX(1, INNER, 2710), '']]];
     const k = w.run('reconcile', pairs, [anchor]);
     assert.deepEqual(k.faults.filter(f => f.kind === 'underived').map(f => f.source), ['N2;1:1;4:1']);
+  } finally { w.done(); }
+});
+
+// ---- add through κ ----------------------------------------------------------------------------
+const HOLDER = 'GlobalObjectId_V1-2-00000000000000000000000000000000-0-0';
+const addOf = (w, engine, node, pairs, made = []) => {
+  const a = w.add(engine, node, pairs, made);
+  assert.equal(a.ok, true, a.error);
+  return a;
+};
+const addWorld = opts => {
+  const w = world(opts);
+  w.add = (engine, node, pairs, made) => dispatch({ command: 'add', project: w.proj, work: w.work, docs: [w.doc], pairs, made, doc: 0, node, into: HOLDER, refresh: true, engine });
+  return w;
+};
+
+test('κ add: a plain tree plans the same objects, components and records as legacy', () => {
+  const TMP = 'f4688fdb7df04437aeb418b961361dc5', IMG = 'fe87c0e1cc204ed48ad3b37840f39efc';
+  const w = addWorld({ fileKey: 'A1', page: [nodeD('1:0', 'FRAME', 'Screen', { children: [nodeD('1:1', 'FRAME', 'Box'), textD('1:2', 'hi')] })] });
+  try {
+    const pairs = [[['FRAME', '', `type:114:${IMG}`, ''], ['TEXT', '', `type:114:${TMP}`, ''], ['TEXT', 'textData.characters', `type:114:${TMP}`, 'm_text'],
+      ['FRAME', 'size.x', 'type:224', 'm_SizeDelta.x']]];
+    const k = addOf(w, 'reconcile', '1:0', pairs), l = addOf(w, 'legacy', '1:0', pairs);
+    const sig = a => a.added.map(x => JSON.stringify({ ...x, components: [...x.components].sort() }));
+    assert.deepEqual(sig(k), sig(l));
+    assert.deepEqual(k.records.map(String).sort(), l.records.map(String).sort());
+    assert.deepEqual(k.added.map(x => x.key), ['A1;1:0', 'A1;1:1', 'A1;1:2'], 'parents before children, siblings in order');
+  } finally { w.done(); }
+});
+
+const instanceWorld = () => {
+  const SRC = Hx(0x7a);
+  const w = addWorld({ fileKey: 'A2',
+    files: { 'Btn.prefab': [SRC, [goY({ id: 1021, name: 'Btn', rt: 1022, children: [2711] }), goY({ id: 2710, name: 'Lbl', rt: 2711, father: 1022, comps: [1818] })].join('\n')] },
+    page: [nodeD('1:0', 'FRAME', 'Screen', { children: [nodeD('1:1', 'INSTANCE', 'Btn', { componentId: '9:0', children: [textD('I1:1;3:1', 'OK')] })] })],
+    deps: [nodeD('9:0', 'COMPONENT', 'Btn', { componentKey: 'btn_k', children: [textD('3:1', 'def')] })],
+    components: { '9:0': { key: 'btn_k', name: 'Btn', remote: true } } });
+  return { w, SRC };
+};
+
+test('κ add: an instance of a component bound to a prefab is a template; its members come with it', () => {
+  const { w, SRC } = instanceWorld();
+  try {
+    const pairs = [[['btn_k', '', gidX(1, SRC, 1021), ''], ['btn_k/3:1', '', gidX(1, SRC, 2710), '']]];
+    const k = addOf(w, 'reconcile', '1:0', pairs), l = addOf(w, 'legacy', '1:0', pairs);
+    assert.deepEqual(k.added.map(x => [x.key, x.template ?? null]), [['A2;1:0', null], ['A2;1:1', SRC]]);
+    assert.deepEqual(k.added.map(x => [x.key, x.unity, x.parent, x.template ?? null]), l.added.map(x => [x.key, x.unity, x.parent, x.template ?? null]));
+    assert.deepEqual(k.faults, []);
+  } finally { w.done(); }
+});
+
+test('κ add: a component bound to an instance inside another prefab instantiates that instance’s source', () => {
+  const BTN = Hx(0x7b), HOST = Hx(0x7c);
+  const w = addWorld({ fileKey: 'A3',
+    files: {
+      'Btn.prefab': [BTN, goY({ id: 1021, name: 'Btn', rt: 1022 })],
+      'Host.prefab': [HOST, [goY({ id: 500, name: 'Host', rt: 501, children: [556] }), instY({ id: 555, src: BTN, parent: 501, stripped: 556, strippedSrc: 1022 })].join('\n')],
+    },
+    page: [nodeD('1:0', 'FRAME', 'Screen', { children: [nodeD('1:1', 'INSTANCE', 'Btn', { componentId: '9:0' })] })],
+    deps: [nodeD('9:0', 'COMPONENT', 'Btn', { componentKey: 'btn_k' })],
+    components: { '9:0': { key: 'btn_k', name: 'Btn', remote: true } } });
+  try {
+    // A generated record looks like this: the component is known by its instance inside Host.
+    const pairs = [[['btn_k', '', gidX(1, HOST, fold(['555', '1021'])), '']]];
+    const k = addOf(w, 'reconcile', '1:0', pairs);
+    assert.equal(k.added.find(x => x.key === 'A3;1:1')?.template, BTN, 'instantiated the host file instead of the button');
+  } finally { w.done(); }
+});
+
+test('κ add: nothing is planned under an object that already exists', () => {
+  const SRC = Hx(0x7d);
+  const w = addWorld({ fileKey: 'A4',
+    files: { 'Panel.prefab': [SRC, goY({ id: 1021, name: 'Panel', rt: 1022 })] },
+    page: [nodeD('1:0', 'FRAME', 'Screen', { children: [nodeD('1:1', 'FRAME', 'Panel', { children: [nodeD('1:2', 'FRAME', 'New')] })] })] });
+  try {
+    const pairs = [[['A4;1:1', '', gidX(1, SRC, 1021), '']]];
+    const k = addOf(w, 'reconcile', '1:0', pairs);
+    assert.deepEqual(k.added.map(x => x.key), ['A4;1:0']);
   } finally { w.done(); }
 });
