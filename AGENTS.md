@@ -25,7 +25,7 @@ Every part of the repo is one of five maps:
 - **Ax1 Stratification.** `apply ∘ μ ∘ κ ∘ (λ × ρ)`. Data flows one way; domain types appear only in λ, ρ, μ and apply.
 - **Ax2 Zero domain.** κ treats every key, attribute, part name and value as an opaque label. It may compare them for equality, read rule-table order and name order, and look inside `{ $ref }`. Nothing else. *Law: relabelling commutes with κ.*
 - **Ax3 Totality.** Parsers and κ are total. Bad input becomes a fault, never an exception. Recursion follows the parent and derivation relations, never a depth limit. A partial target yields `needs`. *Law: totality on corrupted worlds.*
-- **Ax4 Pairing.** Explicit rule > record > derivation. Derivation pairs a node to the unique unbound target under its parent's counterpart that derives in one step from its master's counterpart, and only when it is the only such source among its siblings. Ties are faults (`conflict`, `ambiguous`), never guesses. Nothing pairs by name or shape. Pair rows, like `none` rows, match only a node's specific names.
+- **Ax4 Pairing.** Explicit rule > record > derivation. Derivation pairs a node to the unbound target under its parent's counterpart whose derivation chain (δ⁺, one step or more) reaches its master's counterpart in the fewest steps. It pairs only when that nearest target is unique, the node is the only such source among its siblings, and no other node derives to the same target. A target bound by a rule or record is never derived to, and the search does not enter it. Ties are faults (`conflict`, `ambiguous`), never guesses. Nothing pairs by name or shape. Pair rows, like `none` rows, match only a node's specific names.
 - **Ax5 Coverage.** Every node that is not excluded is paired, created, or blocked by a reported fault. Creates are seeded by source id and carry their parts (a whole `./p` row declares a part). A `none` row excludes only at the node's own (specific) name. *Laws: coverage, part declaration.*
 - **Ax6 Ownership.** The system owns targets whose record still matches the current pairing, plus their copied members. Rules matched through a generic name (type, shared component key) write only owned targets. Claims are never written. *Laws: no clobbering, claims, rebind.*
 - **Ax7 Resolution.** Per slot: best rank wins (name position, then table index). Different values at equal rank are a `conflict`. `unset` clears. A row with an explicit target (`=t`) writes even from a node with no counterpart. *Laws: order, precedence, retraction, explicit target.*
@@ -89,6 +89,7 @@ These paths are guards: `AGENTS.md`, `CLAUDE.md`, `package.json`, `.github/`, `s
 - **Reordering existing nodes** is deferred: only new nodes get `after`.
 - **Table precedence is per Unity slot (Ax7).** A better-ranked table's row for a field does not hide a lower table's rows for that field that write other slots; each slot takes its own best row.
 - **κ is the only engine.**
+- **Derivation follows the chain (Ax4).** A member of a nested instance derives from its innermost master through every level of nesting (δ⁺), taking the nearest target, so a one-step match always wins where one exists. Creates implied by a copy follow the same chain.
 
 ## Open owner decisions (do not change behaviour until decided)
 

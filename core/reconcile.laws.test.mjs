@@ -531,3 +531,90 @@ test('LAW Ax9 serialisation: κ reads and writes plain data, so a JSON round tri
     assert.equal(canon(clone(out)), canon(out));
   });
 });
+
+// A world with nested masters: a leaf master, a mid master holding an instance of the leaf (its
+// members derive in one step from the leaf's), and a scene of mid instances, whose leaf members are
+// two steps from the leaf. Source masters are innermost, as a frontend gives them: a scene member of
+// the nested leaf derives from the leaf master directly. Some scene targets are bound by rules to
+// other nodes (never derived to), some hold a second copy of a leaf member (a tie at the nearest
+// distance), some sources have a sibling whose master is the mid member (both nearest to one target),
+// and one scene instance has no target copy at all (it is generated, its nested members implied).
+function chainWorld(r) {
+  const T = [], S = [], rows = [[]];
+  const t = (id, parent, order, from = null) => { T.push({ id, parent, order, from, parts: {} }); return id; };
+  const s = (id, parent, order, from = null) => { S.push({ id, parent, order, from, names: [{ key: `k:${id}`, reach: 'spec' }], facts: { a1: { set: id } } }); return id; };
+  const pair = (sid, tid) => rows[0].push([`k:${sid}`, '', `=${tid}`, '']);
+  const nl = 1 + int(r, 3), js = [...Array(nl).keys()];
+  t('tL', null, 0); s('sL', null, 0); pair('sL', 'tL');
+  for (const j of js) { t(`tL.${j}`, 'tL', j); s(`sL.${j}`, 'sL', j); pair(`sL.${j}`, `tL.${j}`); }
+  t('tN', null, 1); t('tN/L', 'tN', 0, 'tL');
+  s('sN', null, 1); s('sN/L', 'sN', 0, 'sL'); pair('sN', 'tN');
+  for (const j of js) { t(`tN/L.${j}`, 'tN/L', j, `tL.${j}`); s(`sN/L.${j}`, 'sN/L', j, `sL.${j}`); }
+  t('tscene', null, 2); s('sscene', null, 2); pair('sscene', 'tscene');
+  const meta = [];
+  for (let k = 0, n = 1 + int(r, 3); k < n; k++) {
+    const ti = t(`ti${k}`, 'tscene', k, 'tN'), si = s(`si${k}`, 'sscene', k, 'sN');
+    pair(si, ti);
+    t(`${ti}/L`, ti, 0, 'tN/L'); s(`${si}/L`, si, 0, 'sL');
+    for (const j of js) { t(`${ti}/L.${j}`, `${ti}/L`, j, `tN/L.${j}`); s(`${si}/L.${j}`, `${si}/L`, j, `sL.${j}`); }
+    const m = { k, j: pick(r, js) };
+    if (chance(r, 0.25)) { m.tie = true; t(`${ti}/L.x`, `${ti}/L`, 9, `tN/L.${m.j}`); }
+    else if (chance(r, 0.25)) { m.shared = true; s(`${si}/L.m`, `${si}/L`, 9, `sN/L.${m.j}`); }
+    if (chance(r, 0.25)) { m.stolen = pick(r, js); s(`sx${k}`, 'sscene', 50 + k); pair(`sx${k}`, `${ti}/L.${m.stolen}`); }
+    meta.push(m);
+  }
+  s('sj', 'sscene', 99, 'sN'); s('sj/L', 'sj', 0, 'sL');
+  for (const j of js) s(`sj/L.${j}`, 'sj/L', j, `sL.${j}`);
+  return { S: { nodes: S }, T: { nodes: T, complete: true }, rules: rows, own: { records: [], claims: [] }, meta, js };
+}
+
+test('LAW Ax4 derivation chain: a node derives to the nearest unbound target in its parent\'s counterpart whose chain reaches its master\'s counterpart', { todo: 'κ derives in one step only' }, () => {
+  let deep = 0, tied = 0, shared = 0, stolen = 0, implied = 0;
+  forAll('derivation chain', 14, r => {
+    for (const w of [world(r), chainWorld(r)]) {
+      const out = run(w);
+      const T = new Map(w.T.nodes.map(n => [n.id, n])), S = new Map(w.S.nodes.map(n => [n.id, n]));
+      const pairOf = new Map(out.plan.pairs.map(([s, t]) => [s, t]));
+      const bound = new Set(out.plan.pairs.filter(([, , via]) => via !== 'derived').map(([, t]) => t));
+      const steps = (t, m) => { const seen = new Set(); let d = 0; for (let x = T.get(t)?.from; x != null && !seen.has(x); x = T.get(x).from) { d++; seen.add(x); if (x === m) return d; } return Infinity; };
+      const unboundBelow = p => { const out = []; const stack = w.T.nodes.filter(n => n.parent === p).map(n => n.id); while (stack.length) { const x = stack.pop(); if (bound.has(x)) continue; out.push(x); stack.push(...w.T.nodes.filter(n => n.parent === x).map(n => n.id)); } return out; };
+      const derived = out.plan.pairs.filter(([, , via]) => via === 'derived');
+      for (const [s, t] of derived) {
+        const n = S.get(s), m = pairOf.get(n.from), scope = pairOf.get(n.parent);
+        const cands = unboundBelow(scope);
+        assert.ok(m !== undefined && cands.includes(t), `${s} derived to ${t}, not an unbound target in its parent's counterpart`);
+        const d = steps(t, m);
+        assert.ok(d < Infinity, `${s} derived to ${t}, whose derivation chain does not reach ${m}`);
+        assert.deepEqual(cands.filter(c => c !== t && steps(c, m) <= d), [], `${s} derived to ${t} although another target is as near`);
+        assert.equal(derived.filter(([, t2]) => t2 === t).length, 1, `${t} is derived to by two nodes`);
+        if (d >= 2) deep++;
+      }
+      if (!w.meta) continue;
+      const ambiguous = new Set(out.faults.filter(f => f.kind === 'ambiguous').map(f => f.source));
+      for (const m of w.meta) {
+        const lbl = `si${m.k}/L.${m.j}`;
+        if (m.tie && m.stolen !== m.j) { assert.ok(ambiguous.has(lbl) && !pairOf.has(lbl), `${lbl} has two nearest targets but was not ambiguous`); tied++; }
+        if (m.shared && m.stolen !== m.j) {
+          for (const x of [lbl, `si${m.k}/L.m`]) assert.ok(ambiguous.has(x) && !pairOf.has(x), `${x} shares its nearest target with a sibling but was not ambiguous`);
+          shared++;
+        }
+        if (m.stolen !== undefined) {
+          const x = `si${m.k}/L.${m.stolen}`;
+          assert.notEqual(pairOf.get(x), `ti${m.k}/L.${m.stolen}`, `${x} took a target a rule binds`);
+          stolen++;
+        }
+        for (const j of w.js) if (j !== m.stolen && !(m.tie && j === m.j) && !(m.shared && j === m.j))
+          assert.equal(pairOf.get(`si${m.k}/L.${j}`), `ti${m.k}/L.${j}`, `si${m.k}/L.${j} did not derive two steps down`);
+      }
+      const creates = new Map(out.plan.creates.map(c => [c.seed, c]));
+      assert.ok(creates.get('sj') && !creates.get('sj').implied, 'the uncopied instance was not generated');
+      for (const x of ['sj/L', ...w.js.map(j => `sj/L.${j}`)]) {
+        assert.ok(creates.get(x)?.implied, `${x} is not implied by the generated copy of its mid master`);
+        assert.ok(!out.faults.some(f => f.kind === 'underived' && f.source === x), `${x} is reported underived`);
+      }
+      implied++;
+    }
+  });
+  assert.ok(deep > TRIALS && tied > 20 && shared > 20 && stolen > 20 && implied === TRIALS,
+    `vacuous: ${deep} two-step derivations, ${tied} ties, ${shared} shared targets, ${stolen} bound targets, ${implied} implied`);
+});
