@@ -194,11 +194,29 @@ namespace F2U
         public async Task RunSync(int group = -1, bool fresh = false)
         {
             using var busy = state.EnterBusy("Syncing", BusyDomain.Rule, BusyDomain.Unity, BusyDomain.Preview);
-            await YieldFrame();
-            w.SweepDead();
-            await Sync(group, fresh, label => busy.SetLabel(label));
-            busy.SetLabel("Reloading");
-            if (reloadCallback != null) await reloadCallback(false);
+            // Callers fire and forget this task: an exception must reach the Console, not vanish with it.
+            try
+            {
+                await YieldFrame();
+                w.SweepDead();
+                await Sync(group, fresh, label => busy.SetLabel(label));
+                busy.SetLabel("Reloading");
+                if (reloadCallback != null) await reloadCallback(false);
+            }
+            catch (Exception e)
+            {
+                Debug.LogException(e);
+                onError?.Invoke("Sync failed: " + e.Message);
+            }
+        }
+
+        // Planned writes the editor could not make (Ax3: a fault, never a silent skip), grouped by reason.
+        static string DroppedReport(List<(string why, Leaf leaf)> dropped)
+        {
+            if (dropped.Count == 0) return null;
+            var lines = dropped.GroupBy(d => d.why).OrderByDescending(g => g.Count()).Select(g =>
+                "  " + g.Key + " x" + g.Count() + " (" + string.Join(", ", g.Take(3).Select(d => d.leaf.Unity + " " + d.leaf.Property)) + (g.Count() > 3 ? ", ..." : "") + ")");
+            return "Roundtrip sync: " + dropped.Count + " planned write(s) not made in Unity\n" + string.Join("\n", lines);
         }
 
         Dictionary<string, object> Checked(Dictionary<string, object> answer)
@@ -286,6 +304,7 @@ namespace F2U
                 var overrideWrites = new List<(Object target, string path, object value)>();
                 var preWrite = new Dictionary<Leaf, object>();
                 var writtenLeaves = new HashSet<Leaf>();
+                var dropped = new List<(string why, Leaf leaf)>();
                 var dynamicChecks = new List<(Object target, string path, object pre)>();
                 using (var scratch = new Land.Scratch())
                 {
@@ -299,7 +318,11 @@ namespace F2U
                         var r = l.resolution as Land.LandedResolution;
                         if (r != null && !r.typeRule && !r.Broken && r.target != null && !string.IsNullOrEmpty(l.at))
                             seenTargets.Add((r.target, l.at));
-                        if (r == null || r.typeRule || r.Broken || r.driven || !r.Landed || r.matches) continue;
+                        if (r == null || r.typeRule || r.Broken || r.driven || !r.Landed || r.matches)
+                        {
+                            if (Land.VisibleFault(l)) dropped.Add((r.fault + (string.IsNullOrEmpty(r.detail) ? "" : ": " + r.detail), l));
+                            continue;
+                        }
                         var o = r.target;
                         if (o is Transform t && placed.Contains(l) && t != last)
                         {
@@ -307,7 +330,7 @@ namespace F2U
                             last = t;
                         }
                         var p = batch.Find(l.Unity, l.Property);
-                        if (p == null) continue;
+                        if (p == null) { dropped.Add(("no writable property", l)); continue; }
                         preWrite[l] = Apply.Read(p);
                         p.serializedObject.CopyFromSerializedProperty(r.value);
                         var targetObject = p.serializedObject.targetObject;
@@ -349,8 +372,10 @@ namespace F2U
                     var o = (l.resolution as Land.LandedResolution)?.target;
                     var rp = o != null ? new SerializedObject(o).FindProperty(l.Property) : null;
                     var now = rp != null ? Apply.Read(rp) : null;
-                    if (Json.Write(now) == Json.Write(preWrite[l])) writtenLeaves.Remove(l);
+                    if (Json.Write(now) == Json.Write(preWrite[l])) { writtenLeaves.Remove(l); dropped.Add(("write did not take", l)); }
                 }
+                faultReport = string.Join("\n", new[] { faultReport, DroppedReport(dropped) }.Where(x => x != null));
+                if (faultReport.Length == 0) faultReport = null;
 
                 var dynamicChanged = 0;
                 foreach (var (t, path, pre) in dynamicChecks)
