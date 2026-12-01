@@ -21,11 +21,12 @@
 import { reconcile } from '../core/reconcile.mjs';
 import { cellsOf, domainOf } from '../frontend/figma/figma.mjs';
 import { isMasterType } from './model.mjs';
-import { parseGid, gidOf, GID_FILE, parseType, objectOf, childrenOf, parentOf } from '../backend/unity/unityfile.mjs';
-import { fold } from '../backend/unity/ids.mjs';
+import { parseGid, gidOf, GID_FILE, parseType, objectOf, childrenOf, parentOf, membersOf } from '../backend/unity/unityfile.mjs';
+import { fold, mintFileId } from '../backend/unity/ids.mjs';
 import { prefabInstanceRoot, isObject, defines, whole, valueAt, memberOfDef, NONE } from './kernel.mjs';
 
 const SELF = '@self';
+const INTO = '@into';
 const roleKey = (role, key) => (role ? `${role}:${key}` : key);
 
 // ---- λ -------------------------------------------------------------------------------------
@@ -112,8 +113,8 @@ function rulesOf(ctx, typeKeys) {
 
 function targetOf(ctx, seeds) {
   const nodes = new Map();
-  const files = new Set();
-  const typeKey = (cls, script) => (cls === 114 ? `type:${cls}:${script}` : `type:${cls}`);
+  const files = new Set(), loaded = new Set();
+  const typeKey = (cls, script) => (cls === 114 && script ? `type:${cls}:${script}` : `type:${cls}`);
   const add = n => { if (!nodes.has(n.id)) nodes.set(n.id, n); return nodes.get(n.id); };
 
   const loadFile = guid => {
@@ -121,6 +122,7 @@ function targetOf(ctx, seeds) {
     files.add(guid);
     const f = ctx.unityFile(guid)?.model;
     if (!f) return;
+    loaded.add(guid);
     const sources = new Set();
     const emit = g => (g.prefab && g.prefab !== '0'
       ? gidOf(GID_FILE, guid, `${fold([g.prefab, g.object])}`, '0')
@@ -151,6 +153,20 @@ function targetOf(ctx, seeds) {
       const g = { type: GID_FILE, guid, object: id, prefab: '0' };
       if (!parentOf(f, g, ctx.sourceOf)) visit(g, null, order++);
     }
+    // A prefab whose root is a PrefabInstance (a variant, or a file that is just a nested
+    // instance): its roots are the source prefab's roots, seen as members of that instance.
+    for (const [id, b] of f.blocks) {
+      if (b.cls !== 1001 || b.stripped) continue;
+      const inst = membersOf(f, id)?.members;
+      const parent = inst?.m_Modification?.m_TransformParent?.$ref;
+      const src = inst?.m_SourcePrefab?.guid;
+      if ((parent != null && `${parent}` !== '0') || !src) continue;
+      loadFile(src);
+      for (const n of [...nodes.values()]) {
+        const p = parseGid(n.id);
+        if (p?.guid === src && n.parent === null) visit({ type: GID_FILE, guid, object: p.object, prefab: id }, null, order++);
+      }
+    }
     for (const s of sources) loadFile(s);
   };
 
@@ -166,8 +182,17 @@ function targetOf(ctx, seeds) {
     for (let grew = true; grew;) { grew = false; for (const n of srcNodes) if (!under.has(n.id) && under.has(n.parent)) { under.add(n.id); grew = true; } }
     for (const n of srcNodes) {
       if (!under.has(n.id)) continue;
-      const parts = {};
-      for (const [k, v] of Object.entries(n.parts)) parts[k.startsWith('src:') ? `src:${v}` : k] = rename(v);
+      const id = rename(n.id), mh = ctx.held[id];
+      let parts = null;
+      if (mh?.comps) {
+        parts = {};
+        for (const c of mh.comps) {
+          const cg = gidOf(g.type, g.guid, c.object, g.prefab);
+          parts[typeKey(c.cls, c.script ?? null)] ??= cg;
+          parts[`src:${gidOf(GID_FILE, h.source, c.object, '0')}`] = cg;
+        }
+        parts[`src:${n.id}`] = id;
+      }
       add({ id: rename(n.id), parent: n.id === rootSrc ? h.parent ?? null : rename(n.parent), order: n.order, from: n.id, parts });
     }
     return true;
@@ -180,22 +205,30 @@ function targetOf(ctx, seeds) {
     const h = ctx.held[s];
     if (!h) { ctx.unseen.add(s); continue; }
     if (g.prefab !== '0' && h.source && expandInstance(g, h)) continue;
-    const parts = {};
-    for (const c of h.comps ?? []) parts[typeKey(c.cls, c.script ?? null)] ??= gidOf(g.type, g.guid, c.object, g.prefab ?? '0');
+    let parts = null;
+    if (h.comps) { parts = {}; for (const c of h.comps) parts[typeKey(c.cls, c.script ?? null)] ??= gidOf(g.type, g.guid, c.object, g.prefab ?? '0'); }
     add({ id: s, parent: h.parent ?? null, order: 0, from: g.prefab !== '0' && h.source ? gidOf(GID_FILE, h.source, g.object, '0') : null, parts });
   }
   for (const n of nodes.values()) {
     if (n.parent != null && !nodes.has(n.parent)) n.parent = null;
     if (n.from != null && !nodes.has(n.from)) n.from = null;
   }
-  return nodes;
+  return { nodes, loaded };
 }
 
 // ---- κ, then μ --------------------------------------------------------------------------------
 
-export function syncReconcile(ctx) {
+// λ × ρ → κ. `place` (add only) roots one source node under an existing target object.
+function planOf(ctx, place = null) {
   const S = sourceOf(ctx);
   const R = rulesOf(ctx, S.typeKeys);
+  if (place) {
+    const node = S.nodes.find(n => n.id === place.node);
+    S.nodes.push({ id: INTO, parent: null, order: S.nodes.length, names: [{ key: INTO, reach: 'spec' }], facts: {} });
+    node.parent = INTO;
+    node.order = 0;
+    (R.tables[0] ??= []).push([INTO, '', `=${place.into}`, '']);
+  }
   const specOwner = new Map();
   for (const n of S.nodes) for (const x of n.names) if (x.reach === 'spec' && !specOwner.has(x.key)) specOwner.set(x.key, n.id);
   // Ownership: record rows, plus `made` (the generated gids the editor reads from records files)
@@ -210,14 +243,38 @@ export function syncReconcile(ctx) {
     ...ctx.rows.filter(r => !parseType(r[2]) && parseGid(r[2])).map(r => r[2]),
     ...(ctx.req.made ?? []), ...Object.keys(ctx.held),
   ]);
-  const T = targetOf(ctx, seeds);
-  const out = reconcile({ nodes: S.nodes }, { nodes: [...T.values()], complete: false }, R.tables, { records, claims: [] });
+  const { nodes: T, loaded } = targetOf(ctx, seeds);
+  if (place) {
+    T.set(place.into, T.get(place.into) ?? { id: place.into, parent: null, order: 0, from: null, parts: {} });
+    // `add` has no object round (the editor sends no objects): a scene object a row, record or
+    // `made` names is taken to exist, with its structure unknown.
+    for (const id of seeds) {
+      const g = parseGid(id);
+      if (g && g.type !== GID_FILE && !T.has(id) && !(id in ctx.held)) T.set(id, { id, parent: null, order: 0, from: null, parts: null });
+    }
+  }
+  // A target that cannot exist is a fault, not a need: its prefab file was read and lacks it, or
+  // the editor already answered that it does not exist. Rows and records naming one are dropped.
+  const gone = id => { if (T.has(id)) return false; const g = parseGid(id); return g?.type === GID_FILE ? loaded.has(g.guid) : id in ctx.held && ctx.held[id] == null; };
+  const absent = new Set();
+  const alive = t => { if (!t.startsWith('=') || !gone(t.slice(1))) return true; absent.add(t.slice(1)); return false; };
+  const tables = R.tables.map(t => t.filter(k => alive(k[2])));
+  const live = records.filter(([, t]) => alive(`=${t}`));
+  const out = reconcile({ nodes: S.nodes }, { nodes: [...T.values()], complete: false }, tables, { records: live, claims: [] });
+  for (const id of out.needs) if (gone(id)) absent.add(id);
+  out.needs = out.needs.filter(id => !absent.has(id));
+  out.faults.push(...[...absent].sort().map(target => ({ kind: 'missing-target', target })));
+  return { S, R, T, out };
+}
+
+export function syncReconcile(ctx) {
+  const { S, R, T, out } = planOf(ctx);
 
   const counterpart = new Map(out.plan.pairs.map(([s, t]) => [s, t]));
   const namesOf = new Map(S.nodes.map(n => [n.id, n.names]));
   const byKey = new Map();
   for (const l of R.lowered) { if (!byKey.has(l.k[0])) byKey.set(l.k[0], []); byKey.get(l.k[0]).push(l); }
-  const resolve = (k, self) => (k[2] === '.' ? self : k[2].startsWith('./') ? T.get(self)?.parts[k[2].slice(2)] ?? null : k[2].slice(1));
+  const resolve = (k, self) => (k[2] === '.' ? self : k[2].startsWith('./') ? T.get(self)?.parts?.[k[2].slice(2)] ?? null : k[2].slice(1));
   // The Unity row that won this slot: best rank among the node's rows that land on it.
   const declaredOf = (sid, attr, tattr, target) => {
     let best = null;
@@ -232,15 +289,17 @@ export function syncReconcile(ctx) {
 
   const leaves = [];
   const facts = {};
+  // sync never creates: a write aimed at a planned create waits for `add`, and says so.
+  const waiting = new Set();
   for (const p of out.plan.puts) {
     const target = p.target.node;
-    if (target === undefined) continue;
+    if (target === undefined) { waiting.add(p.target.seed); continue; }
     const [sid, attr] = p.by[0];
     const e = S.byId.get(sid);
     const declared = e && declaredOf(sid, attr, p.attr, target);
     if (!declared) continue;
     const leaf = { pair: [declared[0], declared[1], target, declared[3]], declared, at: sid };
-    if (attr === SELF) leaf.value = { $ref: counterpart.get(sid) };
+    if (attr === SELF) { if (!counterpart.has(sid)) continue; leaf.value = { $ref: counterpart.get(sid) }; }
     else Object.assign(leaf, valueAt(ctx, e, attr, target));
     if (leaf.value === undefined) continue;
     leaves.push(leaf);
@@ -249,7 +308,89 @@ export function syncReconcile(ctx) {
   return {
     leaves, facts,
     needs: [...new Set([...ctx.unseen, ...out.needs, ...leaves.map(l => l.pair[2])])],
-    faults: [...(ctx.faults ?? []), ...out.faults],
+    faults: [...(ctx.faults ?? []), ...out.faults, ...[...waiting].sort().map(source => ({ kind: 'awaits-create', source }))],
     pairs: out.plan.pairs,
   };
+}
+
+// `add` through κ: the plan's creates under `top`, in the editor's `added` wire format.
+//   - a create copied from a prefab root is a template instance; from a scene object, a copy
+//     whose implied members are listed; anything else is a plain object carrying its parts;
+//   - implied creates under a template come with it; a COMPONENT_SET is not an object (λ keeps it
+//     as a node for pairing; its children are placed under its parent).
+// Object ids are minted from the same seeds as the legacy generator.
+export function addReconcile(ctx, top, into) {
+  const pg = parseGid(into ?? '');
+  if (!pg || !(pg.type === '2' || pg.type === GID_FILE)) throw new Error(`generation needs a parent object, got ${into}`);
+  const topId = top.names[0].key;
+  if (top.internal) throw new Error(`node ${top.node.id} is internal to its document and is not generated`);
+  const { S, T, out } = planOf(ctx, { node: topId, into });
+  const under = new Set([topId]);
+  for (let grew = true; grew;) { grew = false; for (const n of S.nodes) if (!under.has(n.id) && under.has(n.parent)) { under.add(n.id); grew = true; } }
+  // Faults inside the subtree, and on the masters its instances copy (a master that cannot pair
+  // is why an instance is generated as a plain object).
+  const masters = new Set(S.nodes.filter(n => under.has(n.id) && n.from).map(n => n.from));
+  const faults = out.faults.filter(x => under.has(x.source) || masters.has(x.source));
+  if (out.plan.pairs.some(([sid]) => sid === topId)) throw new Error(`node ${top.node.id} already has a counterpart`);
+  // Parents before children, siblings in source order: the editor builds objects in list order.
+  const kids = new Map();
+  for (const n of S.nodes) if (under.has(n.id) && n.id !== topId) { if (!kids.has(n.parent)) kids.set(n.parent, []); kids.get(n.parent).push(n); }
+  const preorder = [];
+  const walk = id => { preorder.push(id); for (const k of (kids.get(id) ?? []).sort((x, y) => x.order - y.order)) walk(k.id); };
+  walk(topId);
+  const createOf = new Map(out.plan.creates.map(c => [c.seed, c]));
+  const creates = preorder.filter(id => createOf.has(id)).map(id => createOf.get(id));
+  if (!creates.some(c => c.seed === topId)) {
+    if (out.needs.length && !faults.some(x => x.source === topId)) throw new Error(`node ${top.node.id} cannot be generated until these objects are known: ${out.needs.join(', ')}`);
+    if (!faults.some(x => x.source === topId)) throw new Error(`node ${top.node.id} is marked not to generate`);
+    throw new Error(`node ${top.node.id} cannot be generated: ${faults.filter(x => x.source === topId).map(x => x.kind).join(', ')}`);
+  }
+  const sNode = new Map(S.nodes.map(n => [n.id, n]));
+  const intoAsset = pg.type === GID_FILE || /^0+$/.test(pg.guid);
+  const mint = (parent, seed) => { const g = parseGid(parent); return gidOf(g.type === GID_FILE ? GID_FILE : g.type, g.guid, `${mintFileId(seed)}`, '0'); };
+  const unityOf = new Map(), kind = new Map();
+  const added = [], records = [];
+  for (const c of creates) {
+    // Only the new tree: a create under an object that already exists is sync's work, not add's.
+    const parentUnity = c.parent.node !== undefined ? (c.parent.node === into ? into : undefined) : unityOf.get(c.parent.seed);
+    if (parentUnity === undefined) continue;
+    const parentKind = c.parent.seed !== undefined ? kind.get(c.parent.seed) : null;
+    const e = S.byId.get(c.seed);
+    if (c.implied && parentKind?.template) { kind.set(c.seed, parentKind); continue; }
+    if (c.implied && parentKind?.copy) {
+      const unity = mint(parentKind.parent, `copy:${parseGid(parentKind.copy).guid}/${c.seed}`);
+      parentKind.entry.members.push({ key: c.seed, source: c.from, unity });
+      records.push([c.seed, '', unity, '']);
+      unityOf.set(c.seed, unity); kind.set(c.seed, parentKind);
+      continue;
+    }
+    if (e?.node.type === 'COMPONENT_SET') { unityOf.set(c.seed, parentUnity); kind.set(c.seed, {}); continue; }
+    const name = e?.node.name ?? c.seed;
+    // An instance's master may be bound to a prefab root, or to an instance of one inside another
+    // prefab: follow the copy edges back to the root it was copied from.
+    // Only an instance root (its master is a component, not a member of one) is instantiated.
+    // A scene object is copied as it is.
+    const sn = sNode.get(c.seed), master = sn?.from ? sNode.get(sn.from) : null;
+    let proto = c.from && !c.implied && master && master.parent === null ? c.from : null;
+    while (proto && parseGid(proto)?.type === GID_FILE && T.get(proto)?.parent != null && T.get(proto)?.from) proto = T.get(proto).from;
+    const from = proto && (parseGid(proto)?.type !== GID_FILE || T.get(proto)?.parent == null) ? parseGid(proto) : null;
+    if (from && (from.type === GID_FILE || from.type === '2')) {
+      const unity = mint(parentUnity, `instance:${from.guid}/${c.seed}`);
+      const entry = { id: e?.node.id ?? c.seed, key: c.seed, name, unity, parent: parentUnity };
+      if (from.type === '2') { entry.copy = proto; entry.members = []; } else entry.template = from.guid;
+      added.push(entry);
+      records.push([c.seed, '', unity, '']);
+      unityOf.set(c.seed, unity);
+      kind.set(c.seed, from.type === '2' ? { copy: proto, parent: parentUnity, entry } : { template: from.guid });
+      continue;
+    }
+    const unity = mint(parentUnity, `plain:${parseGid(parentUnity).guid}/${c.seed}`);
+    const components = ['type:224', ...c.parts.filter(p => p.startsWith('type:') && p !== 'type:224' && p !== 'type:1')];
+    added.push({ id: e?.node.id ?? c.seed, key: c.seed, name, unity, parent: parentUnity, components });
+    const definition = c.seed === topId && intoAsset && e && isMasterType(e.node);
+    records.push([definition ? e.node.component : c.seed, '', unity, '']);
+    unityOf.set(c.seed, unity); kind.set(c.seed, {});
+  }
+  // Legacy lists copy members before the copy's own record; order carries no meaning.
+  return { added, records, faults };
 }

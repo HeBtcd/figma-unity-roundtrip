@@ -391,3 +391,27 @@ test('SPEC I-E12: records rank below every rule table, so an explicit row outran
     assert.deepEqual(landed([[nameRow]], [['REC;7:2', 'name', B, 'm_Name']]).faults.map(f => f.kind), ['bad-record']);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('SPEC I-E12: a rule at any of a node’s names outranks a record at a more specific name (both engines)', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'f2u-records-'));
+  try {
+    const project = path.join(dir, 'proj'), work = path.join(dir, 'work'), doc = path.join(dir, 'design.json');
+    fs.mkdirSync(path.join(project, 'Assets'), { recursive: true });
+    fs.mkdirSync(work, { recursive: true });
+    const at = { m00: 1, m01: 0, m02: 0, m10: 0, m11: 1, m12: 0 };
+    // 9:1 is a member of a local component: its names are its own key, then the component key ck/9:1.
+    fs.writeFileSync(doc, JSON.stringify({ _origin: { fileKey: 'REC' }, document: { id: '0:0', type: 'DOCUMENT', name: 'Doc', children: [
+      { id: '0:1', type: 'CANVAS', name: 'Page', children: [
+        { id: '9:0', type: 'COMPONENT', name: 'C', componentKey: 'ck', visible: true, size: { x: 50, y: 50 }, transform: at, children: [
+          { id: '9:1', type: 'TEXT', name: 'Label', visible: true, size: { x: 10, y: 20 }, transform: at, textData: { characters: 'hi' }, children: [] }] }] }] },
+    components: { '9:0': { key: 'ck', name: 'C', remote: false } } }));
+    const A = `GlobalObjectId_V1-2-${HEX}-100-0`, B = `GlobalObjectId_V1-2-${HEX}-200-0`;
+    const objects = { [A]: { comps: [] }, [B]: { comps: [] } };
+    const pairs = [[['ck/9:1', '', A, ''], ['REC;9:1', 'name', 'type:1', 'm_Name']]];
+    for (const engine of ['legacy', 'reconcile']) {
+      const ans = dispatch({ command: 'sync', project, work, docs: [doc], pairs, records: [['REC;9:1', '', B, '']], made: [A, B], objects, refresh: true, engine });
+      assert.equal(ans.ok, true, ans.error);
+      assert.deepEqual(ans.leaves.filter(l => l.pair[3] === 'm_Name').map(l => l.pair[2]), [A], `${engine}: a record outranked a rule`);
+    }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});

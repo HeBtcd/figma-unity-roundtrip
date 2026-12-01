@@ -6,8 +6,10 @@
 // and name order. Every function is total: malformed input becomes a fault, never an exception.
 //
 // SourceIR  { nodes: [{ id, parent, order, names: [{ key, reach: 'spec'|'gen' }], from?, facts: { attr: { set: v } | { unset: true } } }] }
-// TargetIR  { nodes: [{ id, parent, order, from?, parts: { part: targetId } }], complete }
+// TargetIR  { nodes: [{ id, parent, order, from?, parts: { part: targetId } | null }], complete }
 //           A loaded node's subtree is loaded: `complete: false` only hides whole subtrees.
+//           `parts: null` means the node's parts are not known yet: a missing part is then a need
+//           (on a partial graph), not a fault.
 // Rules     [[ [key, attr, target, targetAttr] ]]   (outer order = precedence)
 //           target ::= '=' targetId | '.' | './' part | 'none'
 //           ['k', '', '=t', '']  pair    ['k', '', 'none', '']  exclude    ['k', '', './p', '']  declare part
@@ -117,6 +119,7 @@ const targetOf = (raw, faults) => {
   derivationOf(nodes, 'target', faults, false);
   const partOwner = new Map();
   for (const n of nodes.values()) {
+    n.partsKnown = n.raw.parts !== null;
     n.parts = new Map(Object.entries(isObj(n.raw.parts) ? n.raw.parts : {}).filter(([, v]) => isStr(v)));
     for (const p of n.parts.values()) partOwner.set(p, n.id);
   }
@@ -250,7 +253,10 @@ export function reconcile(sourceIR, targetIR, rules, ownership) {
       creates.push({ seed: id, parent, after: null, from: master, parts: partsOf(s), implied: true });
       continue;
     }
-    if (s.from && !master) faults.push({ kind: 'underived', source: id });
+    // Under a copy (a paired parent that derives from a master, or a parent created as a copy), a
+    // create means the copy lacks this member: the hierarchies disagree. So does a node whose
+    // master has no counterpart.
+    if (s.from && (!master || image || (state.get(s.parent).paired && S.nodes.get(s.parent).from))) faults.push({ kind: 'underived', source: id });
     const siblings = S.nodes.get(s.parent).kids.filter(k => S.nodes.get(k).order < s.order && refOf(k));
     const after = siblings.length ? refOf(siblings[siblings.length - 1]) : null;
     created.set(id, { image: master || null });
@@ -295,7 +301,11 @@ export function reconcile(sourceIR, targetIR, rules, ownership) {
         const part = row.target.slice(2);
         if (self.seed) target = { seed: self.seed, part };
         else if (T.nodes.get(self.node).parts.has(part)) target = { node: T.nodes.get(self.node).parts.get(part) };
-        else { faults.push({ kind: 'missing-part', source: id, target: self.node, part }); continue; }
+        else {
+          const fault = { kind: 'missing-part', source: id, target: self.node, part };
+          if (T.nodes.get(self.node).partsKnown) faults.push(fault); else missing(self.node, fault);
+          continue;
+        }
       } else {
         const t = row.target.slice(1);
         if (!exists(t)) { missing(t, { kind: 'dead-target', source: id, target: t }); continue; }
