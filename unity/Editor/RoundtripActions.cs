@@ -177,9 +177,9 @@ namespace F2U
             Undo.IncrementCurrentGroup();
             var group = Undo.GetCurrentGroup();
             var made = new List<Object>();
+            w.SweepDead();
             await GenerateOne(0, n.id, n.name, made, new HashSet<string>(), folder ?? RoundtripSettings.Generated);
             if (made.Count == 0) return null;
-            w.SweepDead();
             busy.SetLabel("Syncing");
             await YieldFrame();
             var usedUndo = await Sync(group, true, label => busy.SetLabel(label));
