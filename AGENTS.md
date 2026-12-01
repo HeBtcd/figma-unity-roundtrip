@@ -16,7 +16,7 @@ Every part of the repo is one of five maps:
 | μ backend lowering | Plan → target edits: coordinate frames, value codecs, validation, diff | B only | `unity/Editor/` (`Land.cs`, companions), `backend/unity/value.mjs`; today also `valueAt`/`frameOf`/`composed` in `shell/kernel.mjs` |
 | apply | perform the edits | B only | `unity/Editor/` |
 
-`shell/` composes the stages: `cli.mjs` is the process surface. `sync` and `add` run κ: `shell/unity-sync.mjs` wires λ, ρ and μ around `core/reconcile.mjs`. The legacy kernel (`shell/kernel.mjs`) still answers `tree`, `fields` and `preview`, and `sync`/`add` with request `engine: 'legacy'` or `F2U_ENGINE=legacy`, until it is removed.
+`shell/` composes the stages: `cli.mjs` is the process surface. `sync`, `add`, `tree`, `preview` and the pairs in `fields` run κ: `shell/unity-sync.mjs` wires λ, ρ and μ around `core/reconcile.mjs`. The legacy kernel (`shell/kernel.mjs`) still holds μ helpers (`valueAt`, `previewLeaves`), the `fields` components and refs, and answers every command with request `engine: 'legacy'` or `F2U_ENGINE=legacy`, until it is removed.
 
 ## The reconciliation algebra
 
@@ -60,7 +60,7 @@ If you are about to write a Figma node type, a Unity class id, a script GUID, a 
 - `npm test` on Node 22: legacy tests, guardrails and the kernel laws.
 - `npm run check:editor` (needs .NET 8+): compiles the engine-free editor sources at C# 9 and replays a real `sync` needs → objects transcript from each engine through them; the final leaves must match.
 - `npm run check:adapter` (needs `npm install --no-save esbuild@0.28.2` in `figma-adapter/`): the committed adapter bundle must equal a fresh build of its sources.
-- To see what a mapping does, send one JSON request to the CLI and read the answer: `node shell/cli.mjs < request.json`. `sync` returns `leaves` (planned writes), `facts` and `needs`. `add` plans a generation. **Do not use `preview` to verify anything**: only the editor's preview pane (`PrefabPreviewPane.cs`) calls it, and its output has drifted from `sync`.
+- To see what a mapping does, send one JSON request to the CLI and read the answer: `node shell/cli.mjs < request.json`. `sync` returns `leaves` (planned writes), `facts` and `needs`. `add` plans a generation. Under κ, `preview` returns exactly `add`'s plan plus the writes κ plans on the new objects; under `engine: 'legacy'` it has drifted from `sync` and verifies nothing.
 
 ## Hard constraints
 
