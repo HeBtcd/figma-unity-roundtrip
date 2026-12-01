@@ -54,7 +54,7 @@ This ordering governs authority and dependency direction—it does not suppress 
 ### 3.2 Editor and Write-Path Invariants
 
 - **I-E1 Bulk writes bypass per-property Undo.** `RoundtripActions.UndoBatchLimit` is `64`. Passes with `leaves.Count <= 64` record Undo; larger batches execute via `Apply.Batch(..., useUndo: false)` using `ApplyModifiedPropertiesWithoutUndo()` to avoid Unity's native `PropertyUndoManager::Flush` overflow crash.
-- **I-E2 File mutations funnel through `Workspace.Change`.** Unity Undo tracks only the singleton workspace object; before/after file bytes are replayed via `Journal.edits` and `Workspace.OnUndoRedo`. Direct writes outside `Workspace.Change` are undo-invisible.
+- **I-E2 File mutations funnel through `Workspace.Change`.** Unity Undo tracks only the singleton workspace object; before/after file content is replayed through cache keys in `Journal.edits` and `Workspace.OnUndoRedo`. Direct writes outside `Workspace.Change` are undo-invisible.
 - **I-E3 Parent-first transform writes with per-target flush.** Placed transform leaves sort by ascending hierarchy depth, and `batch.Flush(last)` runs whenever the target transform changes so child anchor calculations observe updated parent state.
 - **I-E4 Persistent PrefabInstance writes become explicit overrides.** Writes to persistent prefab-instance objects are injected into the instance's `PropertyModification` list (via `PrefabUtility.Get/SetPropertyModifications`), keyed by source object and bucketed by instance handle. Values matching the source prefab are reverted to keep instances override-clean.
 - **I-E5 Driven properties are skipped.** Driven `RectTransform` properties and TextMeshPro `m_fontSize` when `m_enableAutoSizing` is enabled are never written as ordinary leaves.

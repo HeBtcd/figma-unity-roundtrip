@@ -19,8 +19,50 @@ namespace F2U
         public string selectedNode;
 
         [Serializable]
-        public class Pending { public string path; public string content; }
+        public class Pending
+        {
+            public string path;
+            public string key;
+            public bool remove;
+            [NonSerialized] public string text;
+        }
         public List<Pending> pending = new List<Pending>();
+
+        static void AssignPendingText(Pending p, string content)
+        {
+            p.text = content ?? "";
+            p.key = TextCache.Store(p.text);
+            p.remove = false;
+        }
+
+        static bool PendingContent(Pending p, out string text, out bool storageError)
+        {
+            text = null;
+            storageError = false;
+            if (p == null) return false;
+            if (p.remove) return false;
+            if (string.IsNullOrEmpty(p.key))
+            {
+                storageError = true;
+                return false;
+            }
+            if (p.text != null)
+            {
+                text = p.text;
+                return true;
+            }
+            string cached;
+            if (TextCache.TryRead(TextCache.DefaultDirectory, p.key, out cached))
+            {
+                text = p.text = cached;
+                return true;
+            }
+            storageError = true;
+            return false;
+        }
+
+        static InvalidOperationException PendingStorageException(Pending p) =>
+            new InvalidOperationException("Pending content for " + p.path + " is missing from " + TextCache.PathFor(TextCache.DefaultDirectory, p.key));
 
         public void Commit() => Save(true);
 
@@ -29,12 +71,14 @@ namespace F2U
         public void Change(string label, string path, string content, List<GameObject> made = null, List<string> ids = null, List<string> assets = null)
         {
             Undo.RegisterCompleteObjectUndo(this, label);
-            edits.Add(new Edit
+            var edit = new Edit
             {
-                group = Undo.GetCurrentGroup(), path = path, after = content,
-                before = ContentOf(path) ?? (File.Exists(path) ? File.ReadAllText(path) : null),
+                group = Undo.GetCurrentGroup(), path = path,
                 made = made, ids = ids ?? made?.Select(go => Apply.Gid(go)).ToList(), assets = assets,
-            });
+            };
+            edit.SetAfter(content);
+            edit.SetBefore(TextOf(path));
+            edits.Add(edit);
             SetPending(path, content);
         }
 
@@ -55,10 +99,15 @@ namespace F2U
             }
             if (moves.Count == 0) return;
             string Move(string text) { foreach (var m in moves) text = Apply.Move(text, m.was, m.now, m.go); return text; }
-            foreach (var e in edits) e.after = Move(e.after);
+            foreach (var e in edits)
+            {
+                var after = e.AfterText();
+                if (after != null) e.SetAfter(Move(after));
+            }
             foreach (var path in edits.Select(e => e.path).Distinct().ToList())
             {
-                var text = ContentOf(path) ?? (System.IO.File.Exists(path) ? System.IO.File.ReadAllText(path) : null);
+                var text = TextOf(path);
+                if (text == null) continue;
                 var moved = Move(text);
                 if (moved != text) SetPending(path, moved);
             }
@@ -81,15 +130,35 @@ namespace F2U
             if (dirty) w.Commit();
         }
 
+        static void SweepPendingCacheOnce(Workspace w)
+        {
+            if (!Directory.Exists(TextCache.DefaultDirectory)) return;
+            var keep = new HashSet<string>(w.pending.Where(p => p != null && !string.IsNullOrEmpty(p.key)).Select(p => p.key));
+            foreach (var e in edits) e.AddCacheKeys(keep);
+            foreach (var file in Directory.GetFiles(TextCache.DefaultDirectory, "*.tmp")) File.Delete(file);
+            foreach (var file in Directory.GetFiles(TextCache.DefaultDirectory, "*.txt"))
+            {
+                var key = Path.GetFileNameWithoutExtension(file);
+                if (!keep.Contains(key)) File.Delete(file);
+            }
+        }
+
         [InitializeOnLoadMethod]
         static void Hook()
         {
             Undo.undoRedoEvent -= OnUndoRedo;
             Undo.undoRedoEvent += OnUndoRedo;
+            var w = instance;
             if (!SessionState.GetBool("Roundtrip.undone.cleared", false))
             {
                 SessionState.SetBool("Roundtrip.undone.cleared", true);
                 if (Directory.Exists(UndoneDir)) Directory.Delete(UndoneDir, true);
+            }
+            if (!SessionState.GetBool("Roundtrip.pendingcache.swept", false))
+            {
+                SessionState.SetBool("Roundtrip.pendingcache.swept", true);
+                try { SweepPendingCacheOnce(w); }
+                catch (Exception e) { Debug.LogWarning("Roundtrip pending cache cleanup failed: " + e.Message); }
             }
         }
 
@@ -100,14 +169,16 @@ namespace F2U
             var mine = edits.Where(e => e.group == group).ToList();
             if (mine.Count == 0) return;
             foreach (var e in mine.Where(e => e.assets != null)) Park(e, info.isRedo);
-            if (info.isRedo) { foreach (var e in mine) w.Put(e.path, e.after); w.Follow(); }
-            else for (var i = mine.Count - 1; i >= 0; i--) w.Put(mine[i].path, mine[i].before);
+            if (info.isRedo) { foreach (var e in mine) w.Put(e.path, e.AfterText()); w.Follow(); }
+            else for (var i = mine.Count - 1; i >= 0; i--) w.Put(mine[i].path, mine[i].BeforeText());
             foreach (var e in mine)
-                if ((info.isRedo ? e.after : e.before) == null && File.Exists(e.path)
-                    && w.pending.All(p => p.path != e.path))
-                    w.pending.Add(new Pending { path = e.path });
+            {
+                var target = info.isRedo ? e.AfterText() : e.BeforeText();
+                if (target == null && File.Exists(e.path) && w.pending.All(p => p.path != e.path))
+                    w.pending.Add(new Pending { path = e.path, remove = true });
+            }
             for (var i = w.pending.Count - 1; i >= 0; i--)
-                if (w.pending[i].content == null && !File.Exists(w.pending[i].path)) w.pending.RemoveAt(i);
+                if (w.pending[i].remove && !File.Exists(w.pending[i].path)) w.pending.RemoveAt(i);
             if (mine.Any(e => RoundtripSettings.IsRecords(e.path)))
             {
                 if (w.WritePending(RoundtripSettings.Records))
@@ -158,18 +229,30 @@ namespace F2U
             {
                 var p = pending.Find(x => x.path == path);
                 if (p == null) pending.Add(p = new Pending { path = path });
-                p.content = content;
+                AssignPendingText(p, content);
             }
         }
 
         public string CurrentDoc => docs.Count > 0 ? docs[0] : null;
         public string ActiveDoc => CurrentDoc;
 
-        public string ContentOf(string path) => pending.Find(p => p.path == path)?.content;
+        public string ContentOf(string path)
+        {
+            var p = pending.Find(x => x.path == path);
+            string text;
+            bool storageError;
+            var hasContent = PendingContent(p, out text, out storageError);
+            if (storageError) throw PendingStorageException(p);
+            return hasContent ? text : null;
+        }
 
         public void SetPending(string path, string content) { Put(path, content); Commit(); }
 
-        public string TextOf(string path) => ContentOf(path) ?? (File.Exists(path) ? File.ReadAllText(path) : null);
+        public string TextOf(string path)
+        {
+            if (pending.Find(p => p.path == path) != null) return ContentOf(path);
+            return File.Exists(path) ? File.ReadAllText(path) : null;
+        }
 
         public static Dictionary<string, object> TableOf(string text)
         {
@@ -243,12 +326,24 @@ namespace F2U
             var paths = Directory.Exists(dir) ? Directory.GetFiles(dir, "*.json")
                 .Select(p => p.Replace('\\', '/')).Where(RoundtripSettings.IsRecords).ToList() : new List<string>();
             foreach (var p in pending)
-                if (p.content != null && RoundtripSettings.IsRecords(p.path) && !paths.Contains(p.path)) paths.Add(p.path);
+                if (RoundtripSettings.IsRecords(p.path) && !paths.Contains(p.path))
+                {
+                    string text;
+                    bool storageError;
+                    var hasContent = PendingContent(p, out text, out storageError);
+                    if (storageError) throw PendingStorageException(p);
+                    if (hasContent) paths.Add(p.path);
+                }
             paths.Sort(StringComparer.Ordinal);
             return paths;
         }
 
-        bool TablePresent(string path) => !string.IsNullOrEmpty(path) && (ContentOf(path) != null || File.Exists(path));
+        bool TablePresent(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return false;
+            if (pending.Find(p => p.path == path) != null) return ContentOf(path) != null;
+            return File.Exists(path);
+        }
 
         // The rule chain only. Records files are ownership facts and never enter it (SPEC I-E12);
         // they reach the kernel through the request's separate `records` field.
@@ -335,12 +430,25 @@ namespace F2U
         public bool WritePending(string under = null)
         {
             var wrote = false;
+            foreach (var p in pending)
+            {
+                if (!p.path.StartsWith("Assets/")) continue;
+                if (under != null && !p.path.StartsWith(under + "/") && p.path != under) continue;
+                string preflight;
+                bool preflightError;
+                PendingContent(p, out preflight, out preflightError);
+                if (preflightError) throw PendingStorageException(p);
+            }
             for (var i = pending.Count - 1; i >= 0; i--)
             {
                 var p = pending[i];
                 if (!p.path.StartsWith("Assets/")) continue;
                 if (under != null && !p.path.StartsWith(under + "/") && p.path != under) continue;
-                if (p.content == null)
+                string content;
+                bool storageError;
+                var hasContent = PendingContent(p, out content, out storageError);
+                if (storageError) throw PendingStorageException(p);
+                if (!hasContent)
                 {
                     if (!File.Exists(p.path)) { pending.RemoveAt(i); continue; }
                     File.Delete(p.path);
@@ -349,10 +457,10 @@ namespace F2U
                     wrote = true;
                     continue;
                 }
-                if (File.Exists(p.path) && File.ReadAllText(p.path) == p.content) { pending.RemoveAt(i); continue; }
+                if (File.Exists(p.path) && File.ReadAllText(p.path) == content) { pending.RemoveAt(i); continue; }
                 if (File.Exists(p.path) && (File.GetAttributes(p.path) & FileAttributes.ReadOnly) != 0) continue;
                 Directory.CreateDirectory(Path.GetDirectoryName(p.path));
-                File.WriteAllText(p.path, p.content);
+                File.WriteAllText(p.path, content);
                 pending.RemoveAt(i);
                 wrote = true;
             }

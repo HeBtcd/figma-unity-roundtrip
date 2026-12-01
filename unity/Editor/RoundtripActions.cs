@@ -363,9 +363,11 @@ namespace F2U
                 var passWritten = writtenLeaves.Count + dynamicChanged;
                 trace.Mark("write-summary", pass, passWritten);
 
-                if (passUndo && group < 0)
-                    Undo.CollapseUndoOperations(passGroup);
-                Journal.Collapse(passGroup);
+                if (passUndo)
+                {
+                    if (group < 0) Undo.CollapseUndoOperations(passGroup);
+                    Journal.Collapse(passGroup);
+                }
                 w.Commit();
 
                 if (passWritten == 0) break;

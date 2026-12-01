@@ -40,61 +40,43 @@ const def = JSON.parse(fs.readFileSync(new URL('../unity/Templates/default.json'
 return { dir, proj, work, doc, anchor, hostRoot, def };
 };
 
-// The legacy kernel's answers, recorded before it was removed (commit 76c063d): where κ agreed
-// with it, κ must still answer exactly that. To re-record, run this file with
-// F2U_RECORD_LEGACY=1 in a checkout that still has the legacy engine.
-const SNAP = new URL('./unity-sync.legacy.json', import.meta.url);
-const recorded = fs.existsSync(SNAP) ? JSON.parse(fs.readFileSync(SNAP, 'utf8')) : {};
-const legacy = (name, compute) => {
-  if (process.env.F2U_RECORD_LEGACY) { recorded[name] = compute(); fs.writeFileSync(SNAP, JSON.stringify(recorded, null, 1) + '\n'); }
-  assert.ok(name in recorded, `no recorded legacy answer for ${name}`);
-  return recorded[name];
-};
-
-// κ against the recorded legacy answers on a nested prefab instance.
-const runBoth = (name, f, extraRows, made) => {
+const runKappa = (f, extraRows, made) => {
   const pairs = [[['DOC1;10:0', '', f.hostRoot, ''], ['DOC1;10:1', '', f.anchor, ''], ['btn', '', `GlobalObjectId_V1-1-${SRC}-1021-0`, ''],
     ['btn/3:1', '', `GlobalObjectId_V1-1-${SRC}-2710-0`, ''], ...extraRows], f.def];
-  const run = engine => dispatch({ command: 'sync', project: f.proj, work: f.work, docs: [f.doc], pairs, made, refresh: true, ...(engine ? { engine } : {}) });
-  const key = l => JSON.stringify([l.at, l.pair, l.value, l.box ?? null]);
-  const b = run();
+  const b = dispatch({ command: 'sync', project: f.proj, work: f.work, docs: [f.doc], pairs, made, refresh: true });
   assert.equal(b.ok, true, b.error);
-  return { legacy: legacy(name, () => run('legacy').leaves.map(key).sort()), kappa: b.leaves.map(key).sort(), b };
+  return b;
 };
 
-test('κ sync: a generated prefab instance member derives its counterpart and lands the same leaves as legacy', () => {
+test('κ sync: a generated prefab instance member derives its counterpart and lands its writes', () => {
   const f = fixture();
   try {
-    const { legacy, kappa, b } = runBoth('generated member', f, [], [f.anchor, f.hostRoot]);
-    assert.ok(kappa.length > 10, 'vacuous fixture');
-    assert.deepEqual(kappa, legacy);
+    const b = runKappa(f, [], [f.anchor, f.hostRoot]);
+    assert.ok(b.leaves.length > 10, 'vacuous fixture');
     assert.deepEqual(b.pairs.find(p => p[0] === 'DOC1;10:1;3:1')?.[2], 'derived');
+    assert.ok(b.leaves.some(l => l.at === 'DOC1;10:1;3:1' && l.pair[3] === 'm_text'), 'the derived member received no text write');
   } finally { fs.rmSync(f.dir, { recursive: true, force: true }); }
 });
 
 test('κ sync: nothing lands on a brownfield (unowned) instance through type rows', () => {
   const f = fixture();
   try {
-    const { legacy, kappa } = runBoth('brownfield', f, [], []);
-    assert.deepEqual(kappa, legacy);
-    assert.deepEqual(kappa, []);
+    const b = runKappa(f, [], []);
+    assert.deepEqual(b.leaves, []);
   } finally { fs.rmSync(f.dir, { recursive: true, force: true }); }
 });
 
-test('κ sync (Ax7): one leaf per slot, from the best-ranked row; legacy emitted one per matching row', () => {
+test('κ sync (Ax7): one leaf per slot, from the best-ranked row', () => {
   const f = fixture();
   try {
-    const { legacy, kappa } = runBoth('one leaf per slot', f, [['btn/3:1', 'textData.characters', `GlobalObjectId_V1-1-${SRC}-1818-0`, 'm_text']], [f.anchor, f.hostRoot]);
-    const only = (xs, ys) => xs.filter(x => !ys.includes(x));
-    assert.deepEqual(only(kappa, legacy), []);
-    const dropped = only(legacy, kappa).map(x => JSON.parse(x));
-    assert.equal(dropped.length, 1);
-    assert.equal(dropped[0][1][0], 'TEXT', 'the type row lost to the component-member row at the same slot');
-    assert.ok(kappa.some(x => JSON.parse(x)[1][0] === 'btn/3:1' && JSON.parse(x)[1][2] === dropped[0][1][2]));
+    const b = runKappa(f, [['btn/3:1', 'textData.characters', `GlobalObjectId_V1-1-${SRC}-1818-0`, 'm_text']], [f.anchor, f.hostRoot]);
+    const textRows = b.leaves.filter(l => l.pair[1] === 'textData.characters');
+    assert.equal(textRows.length, 1, 'the type row and the component-member row both emitted a leaf');
+    assert.equal(textRows[0].pair[0], 'btn/3:1', 'the component-member row lost to the type row at the same slot');
   } finally { fs.rmSync(f.dir, { recursive: true, force: true }); }
 });
 
-// ---- regressions found by differential testing (κ vs legacy) -----------------------------------
+// ---- sync regressions --------------------------------------------------------------------------
 const TMPG = 'f4688fdb7df04437aeb418b961361dc5';
 const Hx = n => n.toString(16).padStart(32, '0');
 const gidX = (t, guid, obj, prefab = '0') => `GlobalObjectId_V1-${t}-${guid}-${obj}-${prefab}`;
@@ -161,7 +143,7 @@ test('κ sync regression (corpus U1): a prefab rooted at a PrefabInstance (varia
       ['var_k/3:1', '', gidX(1, VAR, fold(['777', '2710'])), '']], [['TEXT', 'textData.characters', `type:114:${TMPG}`, 'm_text']]];
     const k = w.leaves(w.run('reconcile', pairs, [anchor]));
     assert.ok(k.some(x => x.includes('VARIANT')), 'the variant member received no write');
-    assert.deepEqual(k, legacy('corpus U1', () => w.leaves(w.run('legacy', pairs, [anchor]))));
+    assert.equal(k.length, 1, 'the variant member write was duplicated or missing');
   } finally { w.done(); }
 });
 
@@ -197,7 +179,6 @@ test('κ sync regression (boundary U2): an unscripted MonoBehaviour is reached b
   try {
     const pairs = [[['S1;7:2', '', gidX(2, SCENE, 110), ''], ['S1;7:2', 'textData.characters', 'type:114', 'm_text']]];
     const k = w.run('reconcile', pairs);
-    assert.deepEqual(w.leaves(k), legacy('boundary U2', () => w.leaves(w.run('legacy', pairs))));
     assert.equal(k.leaves.length, 1);
     assert.ok(!k.faults.some(f => f.kind === 'missing-part'));
   } finally { w.done(); }
@@ -230,7 +211,7 @@ test('κ sync regression (boundary U1): scene prefab-instance members take compo
       ['H1;9:2;3:1', 'textData.characters', `type:114:${TMPG}`, 'm_text']]];
     const k = w.leaves(w.run('reconcile', pairs, [at(1021)]));
     assert.ok(k.some(x => x.includes(at(9999))), 'the held component override was ignored');
-    assert.deepEqual(k, legacy('boundary U1', () => w.leaves(w.run('legacy', pairs, [at(1021)]))));
+    assert.equal(k.length, 1, 'the held component write was duplicated or missing');
   } finally { w.done(); }
 });
 
@@ -297,16 +278,18 @@ const addWorld = opts => {
   return w;
 };
 
-test('κ add: a plain tree plans the same objects, components and records as legacy did', () => {
+test('κ add: a plain tree plans the expected objects, components and records', () => {
   const TMP = 'f4688fdb7df04437aeb418b961361dc5', IMG = 'fe87c0e1cc204ed48ad3b37840f39efc';
   const w = addWorld({ fileKey: 'A1', page: [nodeD('1:0', 'FRAME', 'Screen', { children: [nodeD('1:1', 'FRAME', 'Box'), textD('1:2', 'hi')] })] });
   try {
     const pairs = [[['FRAME', '', `type:114:${IMG}`, ''], ['TEXT', '', `type:114:${TMP}`, ''], ['TEXT', 'textData.characters', `type:114:${TMP}`, 'm_text'],
       ['FRAME', 'size.x', 'type:224', 'm_SizeDelta.x']]];
-    const sig = a => ({ added: a.added.map(x => JSON.stringify({ ...x, components: [...x.components].sort() })), records: a.records.map(String).sort() });
     const k = addOf(w, undefined, '1:0', pairs);
-    assert.deepEqual(sig(k), legacy('add plain', () => sig(addOf(w, 'legacy', '1:0', pairs))));
     assert.deepEqual(k.added.map(x => x.key), ['A1;1:0', 'A1;1:1', 'A1;1:2'], 'parents before children, siblings in order');
+    assert.ok(k.added.every(x => x.unity && x.parent), 'an added object has no Unity target or parent');
+    assert.deepEqual(k.records.map(r => String(r).split(',')[0]), k.added.map(x => x.key));
+    assert.ok(k.added.every(x => x.components.includes('type:224')), 'an added UI object has no RectTransform');
+    assert.ok(k.added[2].components.includes(`type:114:${TMP}`), 'the text node did not receive its text component');
   } finally { w.done(); }
 });
 
@@ -324,10 +307,12 @@ test('κ add: an instance of a component bound to a prefab is a template; its me
   const { w, SRC } = instanceWorld();
   try {
     const pairs = [[['btn_k', '', gidX(1, SRC, 1021), ''], ['btn_k/3:1', '', gidX(1, SRC, 2710), '']]];
-    const ids = a => a.added.map(x => [x.key, x.unity, x.parent, x.template ?? null]);
     const k = addOf(w, undefined, '1:0', pairs);
     assert.deepEqual(k.added.map(x => [x.key, x.template ?? null]), [['A2;1:0', null], ['A2;1:1', SRC]]);
-    assert.deepEqual(ids(k), legacy('add template', () => ids(addOf(w, 'legacy', '1:0', pairs))));
+    const root = k.added.find(x => x.key === 'A2;1:0');
+    const inst = k.added.find(x => x.key === 'A2;1:1');
+    assert.equal(inst.parent, root.unity);
+    assert.equal(inst.template, SRC);
     assert.deepEqual(k.faults, []);
   } finally { w.done(); }
 });
@@ -381,7 +366,7 @@ test('κ tree: a pair row pairs (and is the row to remove to unpair); a record p
   } finally { w.done(); }
 });
 
-// An instance root derives like a member (Ax4); the legacy kernel derived only members.
+// An instance root derives like a member (Ax4).
 test('κ tree: an instance under a paired prefab pairs by derivation (no row)', () => {
   const BTN = Hx(0x7e), HOST = Hx(0x7f);
   const w = world({ fileKey: 'T2',

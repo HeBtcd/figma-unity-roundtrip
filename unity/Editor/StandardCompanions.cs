@@ -263,7 +263,6 @@ namespace F2U
         static string ToTmpText(string figmaKind, object v)
         {
             if (v is string raw) return Esc(raw);
-            if (v.At("rich") is string legacyRich) return legacyRich;
             var chars = v.At("characters").Str() ?? v.At("text").Str() ?? "";
             if (figmaKind == "string") return Esc(chars);
 
