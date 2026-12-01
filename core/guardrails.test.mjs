@@ -175,13 +175,16 @@ test('GUARD G10: every emitted write target parses as a gid or type: address, an
     let emitted = 0, rejected = 0;
     for (let trial = 0; trial < 60; trial++) {
       const pairs = [Array.from({ length: 4 }, () => ['G10;1:2', pick(r, ['name', 'size.x', 'visible']), pick(r, [...good, ...bad]), 'm_X'])];
-      const ans = dispatch({ command: 'sync', project, work, docs: [doc], pairs, refresh: trial === 0 });
-      assert.equal(ans.ok, true, ans.error);
-      for (const l of ans.leaves) assert.ok(parseGid(l.pair[2]) || parseType(l.pair[2]), `unparsed target emitted: ${l.pair[2]}`);
-      emitted += ans.leaves.length;
-      const badRows = pairs[0].filter(p => bad.includes(p[2]));
-      assert.deepEqual(ans.faults.map(x => JSON.stringify(x.row)).sort(), badRows.map(p => JSON.stringify(p)).sort(), 'a bad target was not reported as a fault');
-      rejected += badRows.length;
+      // Both engines. The answer's faults also carry pairing faults; the row faults are exactly the bad rows.
+      for (const engine of ['legacy', 'reconcile']) {
+        const ans = dispatch({ command: 'sync', project, work, docs: [doc], pairs, refresh: trial === 0, engine });
+        assert.equal(ans.ok, true, ans.error);
+        for (const l of ans.leaves) assert.ok(parseGid(l.pair[2]) || parseType(l.pair[2]), `${engine}: unparsed target emitted: ${l.pair[2]}`);
+        emitted += ans.leaves.length;
+        const badRows = pairs[0].filter(p => bad.includes(p[2]));
+        assert.deepEqual(ans.faults.filter(x => x.row !== undefined).map(x => JSON.stringify(x.row)).sort(), badRows.map(p => JSON.stringify(p)).sort(), `${engine}: a bad target was not reported as a fault`);
+        rejected += badRows.length;
+      }
     }
     assert.ok(emitted > 20 && rejected > 20, `vacuous: ${emitted} leaves emitted, ${rejected} bad rows`);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
