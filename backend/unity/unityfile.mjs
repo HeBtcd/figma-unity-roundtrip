@@ -53,12 +53,16 @@ export const membersOf = (model, id) => {
 
 const modsOf = members => members?.m_Modification?.m_Modifications ?? [];
 
+// Source objects an instance removes (m_RemovedComponents, m_RemovedGameObjects): they are not there.
+const removedBy = (inst, guid) => new Set([...(inst?.m_Modification?.m_RemovedComponents ?? []), ...(inst?.m_Modification?.m_RemovedGameObjects ?? [])]
+  .filter(r => r?.guid === guid && r.$ref != null).map(r => `${r.$ref}`));
+
 const instanceMembers = (model, prefab, object, sourceOf) => {
   const inst = membersOf(model, prefab)?.members;
   const guid = inst?.m_SourcePrefab?.guid;
   const src = guid ? sourceOf(guid) : undefined;
   const base = src?.objects?.get(`${object}`);
-  if (!base) return undefined;
+  if (!base || removedBy(inst, guid).has(`${object}`)) return undefined;
   let members = base.members;
   for (const m of modsOf(inst)) {
     if (`${m.target?.$ref}` !== `${object}` || m.target?.guid !== guid) continue;

@@ -317,9 +317,7 @@ test('κ sync regression (ρ R2): a node under an instance member composes the s
   } finally { w.done(); }
 });
 
-// Known bug: ρ does not read removed members. Reading them names two more Unity serialization members, which
-// needs them in ENGINE_MEMBERS (core/guardrails.test.mjs): a guard change the owner reviews.
-test('κ sync regression (ρ R3): a member the host removes is not there, so nothing derives to it', { todo: 'ρ does not read removed members yet' }, () => {
+test('κ sync regression (ρ R3): a member the host removes is not there, so nothing derives to it', () => {
   const { w, anchor, pairs } = addedWorld('R3', { removes: SRC => ['    m_RemovedGameObjects:', `    - {fileID: 2710, guid: ${SRC}, type: 3}`] });
   try {
     const a = syncOnce(w, pairs, [], [anchor]);
@@ -356,6 +354,25 @@ test('κ sync regression (ρ R4): what a nested prefab adds under its own instan
     assert.deepEqual(a.faults.filter(f => f.kind === 'missing-target'), [], 'a second-level member or the object Mid adds was reported missing');
     assert.deepEqual(a.pairs.find(p => p[0] === 'R4;1:1;4:1;3:2')?.[2], 'record');
     assert.ok(a.leaves.some(l => l.pair[2] === gidX(1, HOST, fold([I2, '652'])) && l.value?.characters === 'NEW'));
+  } finally { w.done(); }
+});
+
+test('κ sync regression (ρ R5): a member a nested prefab removes is not there one level up', () => {
+  const LEAF = Hx(0x5a), MID = Hx(0x5b), HOST = Hx(0x5c);
+  const I1 = '7000000001', I2 = '8000000002';
+  const s1 = fold([I1, '1022']), s2 = fold([I2, '2022']);
+  const w = world({ fileKey: 'R5',
+    files: {
+      'Leaf.prefab': [LEAF, [goY({ id: 1021, name: 'Leaf', rt: 1022, children: [1031] }), goY({ id: 1030, name: 'Lbl', rt: 1031, father: 1022, comps: [1818] })].join('\n')],
+      'Mid.prefab': [MID, [goY({ id: 2021, name: 'Mid', rt: 2022, children: [s1] }), instY({ id: I1, src: LEAF, parent: 2022, stripped: s1, strippedSrc: 1022 })
+        .replace('    m_Modifications: []', ['    m_Modifications: []', '    m_RemovedGameObjects:', `    - {fileID: 1030, guid: ${LEAF}, type: 3}`].join('\n'))].join('\n')],
+      'Host.prefab': [HOST, [goY({ id: 500, name: 'Screen', rt: 501, children: [s2] }), instY({ id: I2, src: MID, parent: 501, stripped: s2, strippedSrc: 2022 })].join('\n')],
+    },
+    page: [nodeD('1:0', 'FRAME', 'Screen', { children: [textD('1:2', 'X')] })] });
+  try {
+    const kept = gidX(1, HOST, fold([I2, fold([I1, '1021'])])), gone = gidX(1, HOST, fold([I2, fold([I1, '1030'])]));
+    const a = syncOnce(w, [[['R5;1:0', '', gidX(1, HOST, 500), ''], ['R5;1:2', 'name', kept, 'm_Name'], ['R5;1:2', 'name', gone, 'm_Name']]]);
+    assert.deepEqual(a.faults.filter(f => f.kind === 'missing-target').map(f => f.target), [gone]);
   } finally { w.done(); }
 });
 

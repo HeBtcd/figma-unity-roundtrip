@@ -65,7 +65,8 @@ export const instancesOf = entry => {
       const parent = o.members.m_Modification?.m_TransformParent?.$ref;
       out.push({ fid, guid: o.members.m_SourcePrefab.guid,
         parent: parent == null || parent === '0' ? null : `${parent}`,
-        mods: o.members.m_Modification?.m_Modifications ?? [] });
+        mods: o.members.m_Modification?.m_Modifications ?? [],
+        removed: [...(o.members.m_Modification?.m_RemovedComponents ?? []), ...(o.members.m_Modification?.m_RemovedGameObjects ?? [])] });
     }
   return out;
 };
@@ -99,9 +100,9 @@ export const expandNested = (entry, sourceOf) => {
     }
   }
   for (const [fid, o] of entry.objects) if (!o.stripped || !objects.has(fid)) objects.set(fid, o);
-  // Unity composes an instance member as source + modifications − removed + added (removal is not
-  // read yet: see the todo test ρ R3). An added transform, instance root or component names its
-  // member through a stripped stand-in: hang it on the expanded member, so a walk from it finds it.
+  // Unity composes an instance member as source + modifications − removed + added. An added
+  // transform, instance root or component names its member through a stripped stand-in: hang it on
+  // the expanded member, so a walk from it finds it. A removed member is dropped (its subtree with it).
   const standIn = ref => {
     const s = ref != null ? entry.objects.get(`${ref}`) : undefined;
     const src = s?.members?.m_CorrespondingSourceObject?.$ref, pi = s?.members?.m_PrefabInstance?.$ref;
@@ -121,6 +122,8 @@ export const expandNested = (entry, sourceOf) => {
     if (o.classId === 224 || o.classId === 4) hang(fid, o.members?.m_Father?.$ref, 'm_Father', 'm_Children', { $ref: fid });
     if (o.classId !== 1) hang(fid, o.members?.m_GameObject?.$ref, 'm_GameObject', 'm_Component', { component: { $ref: fid } });
   }
+  for (const via of insts)
+    for (const r of via.removed) if (r?.guid === via.guid && r.$ref != null) objects.delete(fold([via.fid, `${r.$ref}`]));
   return { ...entry, rootGameObject, rootTransform, objects, ...(variantOf ? { variantOf } : {}) };
 };
 
