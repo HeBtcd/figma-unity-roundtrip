@@ -1,86 +1,42 @@
 # figma-unity-roundtrip
 
-**figma-unity-roundtrip** is an open-source, table-driven Figma-to-Unity UI generation and non-destructive roundtrip sync umbrella repository for Unity 2022.3+ (uGUI, TextMeshPro, and Prefabs). Unlike one-way importers that rebuild and overwrite hierarchies on every re-import, it maps Figma nodes and fields to your existing Unity prefabs and components through declarative JSON **rule tables**—so design updates **sync** in place without breaking scripts, bindings, or prefab structure.
+Node.js ESM reconciliation engine and Unity 2022.3 C# Editor plugin (`F2U.Editor`) for deterministic, non-destructive Figma-to-Unity UI and Prefab roundtrip synchronization (`apply ∘ μ ∘ κ ∘ (λ × ρ)`).
 
-## Capabilities
+## Architecture
 
-| Mode | What it does |
-|---|---|
-| **Generate** | Turns unbound Figma frames into Unity uGUI/TextMeshPro GameObjects or nested Prefab instances with deterministic fileIDs, tracking ownership in a separate records file. |
-| **Sync** | Updates text, layout, transforms, visibility, and fills in place on paired scene objects or Prefab instances (as explicit `PropertyModification` overrides), preserving prefab internals and engineering scripts. |
-| **Preview** | Renders deterministic Figma visual previews inside the Unity Editor (`render/figma-render.mjs`) and optionally transpiles Figma intermediate representation (IR) into UIToolkit C# (`render/ir-to-uitk.mjs`). |
-
-## Quick Start (3 Minutes)
-
-**Requirements:** Unity 2022.3+ (`com.unity.ugui`, `com.unity.textmeshpro`), Node.js 22+.
-
-### 1. Clone and install via Unity Package Manager (UPM)
-
-```bash
-git clone --recursive https://github.com/HeBtcd/figma-unity-roundtrip.git
-```
-
-In Unity, open **Window → Package Manager → `+` → Add package from disk...** and select `figma-unity-roundtrip/unity/package.json`.
-
-> **Why `--recursive`?** The Unity Editor runs sibling scripts in `core/`, `figma-adapter/` (submodule), and `render/` through Node.js. If `node` is not on your editor's `PATH`, set the `Roundtrip.Node` `EditorPrefs` key to your Node binary path.
-
-### 2. Run the built-in demo
-
-1. Open **Window → Roundtrip** (first launch copies `unity/Templates/default.json` to `Assets/Roundtrip/default.json`).
-2. In the toolbar document menu, click **Default** to open the bundled sample archive (`unity/Templates/default.zip`).
-3. Select a frame in the left tree and click **Generate Prefab** (prefab icon) to create it, or **Sync** (refresh icon) to push updates.
-
-### 3. Export your own designs from Figma Desktop
-
-1. In Figma Desktop, open **Plugins → Development → Import plugin from manifest...** and pick `figma-adapter/plugin/manifest.json` (**Roundtrip Export**).
-2. Select one or more frames, run **Roundtrip Export**, and click **Export** to save a plugin-exported `.zip` (`design.json`, images, and optional `selection.fig`). Bare `.fig` files are not accepted directly.
-3. Open the `.zip` in Unity via **Window → Roundtrip → Open...**.
-
-## Rule Table Format
-
-A **rule table** is a JSON file whose `"pairs"` array holds 4-string rows: `[figmaKey, field, unityTarget, property]`. Whole-object or component-type rows leave `field` and `property` empty (`""`).
-
-```json
-{
-  "pairs": [
-    ["TEXT", "", "type:114:f4688fdb7df04437aeb418b961361dc5", ""],
-    ["TEXT", "textData.characters", "type:114:f4688fdb7df04437aeb418b961361dc5", "m_text"],
-    ["FRAME", "size.x", "type:224", "m_SizeDelta.x"]
-  ]
-}
-```
-
-Project tables layer on top of `default.json` without modifying the kernel. See [spec/SPEC.md](spec/SPEC.md) for rule precedence, field-domain encapsulation, and identity contracts.
-
-## Repository Layout
-
-### Core Pipeline
-
-| Directory | Purpose |
-|---|---|
-| `unity/` | Unity UPM package (`com.roundtrip`): Editor window, Inspector/Preview panes, Prefab write path, and `Templates/` (`default.zip`, `default.json`). |
-| `core/` | Dependency-free Node ESM kernel (`cli.mjs`): `.zip` ingestion, Unity YAML/GlobalObjectId resolution, rule evaluation, generation, and sync planning. |
-| `figma-adapter/` | Submodule ([HeBtcd/figma-adapter](https://github.com/HeBtcd/figma-adapter)): Figma Desktop export plugin (`plugin/manifest.json`) and `.fig`/design JSON translator (`translator/translator.bundle.mjs`). |
-| `render/` | Deterministic Figma-to-IR renderer (`figma-render.mjs`) and IR-to-UIToolkit C# transpiler (`ir-to-uitk.mjs`). |
-| `spec/` | Public technical specification ([spec/SPEC.md](spec/SPEC.md)). |
-
-### Companion Submodules
-
-| Submodule | Upstream | Purpose |
+| Stage | Purpose | Location |
 |---|---|---|
-| `figma-layers-uitk/` | [HeBtcd/figma-layers-uitk](https://github.com/HeBtcd/figma-layers-uitk) | Measurement-driven pipeline generating Unity UI Toolkit C# views from live Figma layers-tree and inspector captures. |
-| `live-graph/` | [HeBtcd/live-graph](https://github.com/HeBtcd/live-graph) | Engine-free C# Unity package (`com.roundtrip.live-graph`) implementing deterministic vector meshing, paint, mask, and layers-panel rules. |
-| `okdiff/` | [HeBtcd/okdiff](https://github.com/HeBtcd/okdiff) | Zero-dependency Zig SIMD PNG diff and perceptual Oklab pixel-measurement CLI for visual regression pipelines. |
-| `pantograph/` | [HeBtcd/pantograph](https://github.com/HeBtcd/pantograph) | Unity 6 UI Toolkit conversion workspace and reference map for Unity Editor Console, Hierarchy, and Inspector panels. |
-| `simulator/` | [HeBtcd/unity-editor-simulator](https://github.com/HeBtcd/unity-editor-simulator) | Unity 2022.3 package (`com.hebtcd.editor-simulator`) inspecting live EditorWindow UI Toolkit trees and injecting deterministic input gestures. |
-| `tsx2y/` | [HeBtcd/tsx2y](https://github.com/HeBtcd/tsx2y) | Rust CLI/library frontend parsing TypeScript/TSX components and embedded CSS templates into deterministic JSON IR. |
+| λ Frontend lowering | Figma `.json`/`.zip`/`.fig` normalization into `SourceIR` | `frontend/figma/`, `figma-adapter/` |
+| ρ Target adapter | Unity YAML & scene index into `TargetIR` | `backend/unity/` (`unityfile.mjs`, `view.mjs`, `yaml.mjs`, `cells.mjs`, `ids.mjs`) |
+| κ Reconciliation kernel | Domain-free pairing, ownership, precedence, and fault planner | `core/reconcile.mjs`, `core/rows.mjs` |
+| μ Backend & Editor apply | Value codecs, coordinate transforms, canonical diff, and Inspector apply | `backend/unity/value.mjs`, `shell/mu.mjs`, `unity/Editor/` (`F2U.Editor`) |
+| Shell CLI | Single-process JSON command dispatcher (`status`, `tree`, `fields`, `sync`, `add`, `preview`) | `shell/cli.mjs`, `shell/context.mjs`, `shell/unity-sync.mjs` |
+| Render | Standalone document-to-IR normalizer (`figma-render.mjs`) | `render/` |
 
-## Tests
+## Commands
 
-```bash
-npm test
-```
+- Run kernel, guardrails, laws, adapter, and render tests:
+  ```bash
+  npm test
+  ```
+- Compile engine-free C# 9 editor sources and replay wire transcript:
+  ```bash
+  npm run check:editor
+  ```
+- Verify committed adapter bundle parity (requires `esbuild@0.28.2` in `figma-adapter/`):
+  ```bash
+  npm run check:adapter
+  ```
+- Check Ax10 commit separation against base ref:
+  ```bash
+  npm run check:guards -- origin/main
+  ```
+- Dispatch one JSON request over stdin:
+  ```bash
+  node shell/cli.mjs < request.json
+  ```
 
-## License
+## Requirements & Docs
 
-[MIT](LICENSE)
+- **Host requirements**: Node.js `>= 20` (CI runs Node 22); `.NET 8+` SDK for `unity/Check~` (`check:editor`); Unity `2022.3+` Editor for full `F2U.Editor` package UI & AssetDatabase apply; `figma-adapter/` uses `esbuild@0.28.2` when rebuilding bundles.
+- **Contracts**: [AGENTS.md](AGENTS.md) defines the 5-map axioms (Ax1–Ax10) and guard boundaries; [spec/SPEC.md](spec/SPEC.md) defines the wire protocol and invariants.

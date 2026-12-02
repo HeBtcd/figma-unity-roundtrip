@@ -345,8 +345,6 @@ namespace F2U
             return File.Exists(path);
         }
 
-        // The rule chain only. Records files are ownership facts and never enter it (SPEC I-E12);
-        // they reach the kernel through the request's separate `records` field.
         public List<string> Tables()
         {
             var paths = new List<string>();

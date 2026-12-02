@@ -100,9 +100,6 @@ export const expandNested = (entry, sourceOf) => {
     }
   }
   for (const [fid, o] of entry.objects) if (!o.stripped || !objects.has(fid)) objects.set(fid, o);
-  // Unity composes an instance member as source + modifications − removed + added. An added
-  // transform, instance root or component names its member through a stripped stand-in: hang it on
-  // the expanded member, so a walk from it finds it. A removed member is dropped (its subtree with it).
   const standIn = ref => {
     const s = ref != null ? entry.objects.get(`${ref}`) : undefined;
     const src = s?.members?.m_CorrespondingSourceObject?.$ref, pi = s?.members?.m_PrefabInstance?.$ref;
