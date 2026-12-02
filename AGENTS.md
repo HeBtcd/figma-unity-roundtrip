@@ -58,7 +58,7 @@ If you are about to write a Figma node type, a Unity class id, a script GUID, a 
 ## Verifying a change
 
 - `npm test` on Node 22: the shell and SPEC tests, guardrails and the kernel laws.
-- `npm run check:editor` (needs .NET 8+): compiles the engine-free editor sources at C# 9 and replays a real `sync` needs → objects transcript from each engine through them; the final leaves must match.
+- `npm run check:editor` (needs .NET 8+): compiles the engine-free editor sources at C# 9 and replays a real `sync` needs → objects transcript through them.
 - `npm run check:adapter` (needs `npm install --no-save esbuild@0.28.2` in `figma-adapter/`): the committed adapter bundle must equal a fresh build of its sources.
 - To see what a mapping does, send one JSON request to the CLI and read the answer: `node shell/cli.mjs < request.json`. `sync` returns `leaves` (planned writes), `facts` and `needs`. `add` plans a generation. `preview` returns exactly `add`'s plan plus the writes κ plans on the new objects.
 

@@ -1,9 +1,4 @@
 #!/usr/bin/env node
-// Records a kernel wire transcript for the engine-free editor check (unity/Check~).
-// Drives `sync` through the same needs → objects rounds the editor runs (RoundtripActions.Sync),
-// answering object requests from a fake object store, and writes every answer line verbatim.
-// Usage: node scripts/wire-transcript.mjs <out.json> [engine]   (engine: omitted = the CLI default)
-// This file is a guard: change it only in a guard-only commit (AGENTS.md "Hard constraints").
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';

@@ -1,8 +1,3 @@
-// Guardrails for AGENTS.md: keep core/ mechanism-only and pin the contract agents rely on.
-// Static checks fail when core/ or a stage folder grows new special-case vocabulary, or when an
-// import crosses a stage boundary the wrong way. This file is a guard: widen an
-// allowlist only in a guard-only commit (AGENTS.md "Hard constraints").
-// Tests marked `todo` encode known bugs: fix the code, then drop `todo` in a guard-only commit.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -15,25 +10,21 @@ import { parseGid, parseType } from '../backend/unity/unityfile.mjs';
 import { dispatch } from '../shell/cli.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-// Stage folders (AGENTS.md five-map table). Every file in them is scanned, wherever it lives.
 const STAGES = ['core', 'frontend/figma', 'backend/unity', 'shell'];
 const SOURCES = STAGES.flatMap(d => (fs.existsSync(path.join(ROOT, d)) ? fs.readdirSync(path.join(ROOT, d)) : [])
   .filter(f => f.endsWith('.mjs') && !f.endsWith('.test.mjs')).map(f => `${d}/${f}`)).sort();
-// The kernel files carry no domain vocabulary at all and import nothing but each other.
 const KERNEL = ['core/reconcile.mjs', 'core/rows.mjs'];
 const source = f => fs.readFileSync(path.join(ROOT, f), 'utf8');
 const base = f => path.posix.basename(f);
 const found = (text, re) => [...new Set([...text.matchAll(re)].map(m => m[1]))].sort();
 const extra = (have, allowed) => have.filter(x => !allowed.includes(x));
 
-// --- static: vocabulary ratchets -------------------------------------------------
 
 const STRUCTURAL_TYPES = ['CANVAS', 'COMPONENT', 'COMPONENT_SET', 'INSTANCE', 'SYMBOL'];
 const ERRNO = ['EACCES', 'ENOENT', 'EPERM', 'EROFS'];
-// Keyed by file name, so a file keeps (and never widens) its allowance when it moves.
 const CAPS_BY_FILE = {
-  'figma.mjs': ['TEXT'], // grandfathered: text cells are read only on TEXT nodes
-  'value.mjs': ['BOTTOM', 'CENTER', 'HEIGHT', 'IMAGE', 'JUSTIFIED', 'LEFT', 'NONE', 'RIGHT', 'TOP', 'TRUNCATE', 'WIDTH_AND_HEIGHT'], // Figma enum vocabulary
+  'figma.mjs': ['TEXT'],
+  'value.mjs': ['BOTTOM', 'CENTER', 'HEIGHT', 'IMAGE', 'JUSTIFIED', 'LEFT', 'NONE', 'RIGHT', 'TOP', 'TRUNCATE', 'WIDTH_AND_HEIGHT'],
   'yaml.mjs': ['FALSE', 'NULL', 'TRUE'],
 };
 
@@ -45,7 +36,6 @@ test('GUARD vocabulary: no new uppercase literals (Figma node types, enums) in c
   }
 });
 
-// Unity serialization members core/ must read to walk files, prefab instances, and hierarchy.
 const ENGINE_MEMBERS = [
   'm_Children', 'm_Component', 'm_CorrespondingSourceObject', 'm_Father', 'm_GameObject', 'm_Modification',
   'm_Modifications', 'm_Name', 'm_PrefabInstance', 'm_RemovedComponents', 'm_RemovedGameObjects', 'm_Script',
@@ -76,9 +66,6 @@ test('GUARD core: core/ holds only the domain-free kernel', () => {
   assert.ok(!fs.existsSync(path.join(ROOT, 'core', 'compiler')), 'core/compiler/ is gone; do not bring it back');
 });
 
-// Imports flow one way (Ax1): the kernel files import nothing but each other; core/ imports only
-// core/; frontend/ (λ) and backend/ (ρ, μ) import only themselves and core/, never each other or
-// shell/; shell/ composes everything. Only node: built-ins come from outside the repo.
 const MAY_IMPORT = {
   'core/': ['core/'],
   'frontend/': ['frontend/', 'core/'],
@@ -102,7 +89,6 @@ test('GUARD boundary: imports respect the stage order, and only cli.mjs loads co
   }
 });
 
-// --- dynamic: contract properties ------------------------------------------------
 
 const HEX = '0123456789abcdef0123456789abcdef';
 const PREFAB_GUID = 'f'.repeat(32);
@@ -116,8 +102,6 @@ const textNode = (id, extra = {}) => ({
 });
 const TYPE_TARGETS = ['type:1', 'type:224', `type:114:${HEX}`];
 
-// A world through the real command: a plain TEXT node bound to a scene object, and an instance of
-// component TOK (bound to Src.prefab) whose member TEXT derives into the scene instance.
 const SCENE = 'e'.repeat(32);
 const sceneGid = (object, prefab = '0') => `GlobalObjectId_V1-2-${SCENE}-${object}-${prefab}`;
 const fileGid = object => `GlobalObjectId_V1-1-${PREFAB_GUID}-${object}-0`;
@@ -152,7 +136,6 @@ const kWorld = () => {
   return { ask, done: () => fs.rmSync(dir, { recursive: true, force: true }) };
 };
 const BINDS = [['G;1:2', '', OBJ, ''], ['G;2:1', '', INST, ''], ['TOK', '', fileGid(1), ''], ['TOK/3:1', '', fileGid(11), '']];
-// A leaf lands on an object when it targets the object or one of its components.
 const on = (gid, leaf) => { const g = parseGid(gid), t = parseGid(leaf.pair[2]); return !!t && t.guid === g.guid && t.prefab === g.prefab && OBJECTS[gid].comps.some(c => c.object === t.object); };
 
 test('GUARD SPEC I-K1 property: type rows never write objects outside generation ownership, and only content into generated Prefab internals', () => {
@@ -167,11 +150,9 @@ test('GUARD SPEC I-K1 property: type rows never write objects outside generation
       const pairs = [[...BINDS, ...typeRows]];
       const typeLeaves = a => { assert.equal(a.ok, true, a.error); return a.leaves.filter(l => l.declared[0] === 'TEXT'); };
 
-      // Plain object bound by an artist (brownfield) vs the same object generated by the tool.
       assert.deepEqual(typeLeaves(w.ask('sync', pairs, [], { refresh: trial === 0 })).filter(l => on(OBJ, l)), [], 'brownfield object received a type-row write');
       generatedWrites += typeLeaves(w.ask('sync', pairs, [OBJ])).filter(l => on(OBJ, l)).length;
 
-      // Member of a generated Prefab instance: only content-domain type rows may land.
       const inGen = typeLeaves(w.ask('sync', pairs, [INST])).filter(l => on(MEMBER, l));
       for (const l of inGen) assert.equal(domainOf(l.declared[1]), 'content', `non-content field ${l.declared[1]} leaked into a Prefab internal`);
       memberWrites += inGen.length;
@@ -181,8 +162,6 @@ test('GUARD SPEC I-K1 property: type rows never write objects outside generation
   } finally { w.done(); }
 });
 
-// Through the real command: rows reach sync only via the boundary parser, so a malformed target
-// is reported as a fault and is never emitted as a write target.
 test('GUARD G10: every emitted write target parses as a gid or type: address, and every bad target is a fault', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'f2u-g10-'));
   try {
@@ -197,8 +176,6 @@ test('GUARD G10: every emitted write target parses as a gid or type: address, an
     let emitted = 0, rejected = 0;
     for (let trial = 0; trial < 60; trial++) {
       const pairs = [Array.from({ length: 4 }, () => ['G10;1:2', pick(r, ['name', 'size.x', 'visible']), pick(r, [...good, ...bad]), 'm_X'])];
-      // The answer's faults also carry pairing faults; the row faults are exactly the bad rows.
-      // The editor answers its object round; κ writes an explicit scene target only once it is known.
       const objects = Object.fromEntries([5, 6].map(o => [`GlobalObjectId_V1-2-${HEX}-${o}-0`, { parent: null, comps: [] }]));
       const ans = dispatch({ command: 'sync', project, work, docs: [doc], pairs, objects, refresh: trial === 0 });
       assert.equal(ans.ok, true, ans.error);
@@ -212,8 +189,6 @@ test('GUARD G10: every emitted write target parses as a gid or type: address, an
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
-// The editor runs one process per command, but the CLI keeps caches (workspace, project view,
-// parsed files) for the life of a process: no answer may depend on which commands ran before it.
 test('GUARD G9: an answer does not depend on which commands ran first in the process', () => {
   const pairs = [[...BINDS, ['TEXT', 'textData.characters', `type:114:${HEX}`, 'm_text']]];
   const commands = [['tree', {}], ['fields', { node: 'I2:1;3:1' }], ['sync', {}], ['preview', { node: '1:2' }], ['fields', { node: '1:2' }]];
