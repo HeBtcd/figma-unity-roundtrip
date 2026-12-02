@@ -1,9 +1,4 @@
 #!/usr/bin/env node
-// Fails when figma-adapter's committed bundle differs from what its sources build to, so the
-// tests that import the bundle test the sources. Needs esbuild in <adapter>/node_modules:
-//   cd figma-adapter && npm install --no-save --no-audit --no-fund esbuild@0.28.2
-// Usage: node scripts/check-adapter-bundle.mjs [adapter-dir]   (default: figma-adapter)
-// This file is a guard: change it only in a guard-only commit (AGENTS.md "Hard constraints").
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';

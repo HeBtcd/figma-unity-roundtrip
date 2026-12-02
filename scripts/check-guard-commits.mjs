@@ -1,9 +1,4 @@
 #!/usr/bin/env node
-// Ax10: every commit in <base>..HEAD touches only guard files or no guard files. A guard (a law,
-// an allowlist, a check, CI, the agent rules) cannot change in the same commit as the code it
-// guards, so each guard change is a separate commit the owner reviews on its own.
-// Usage: node scripts/check-guard-commits.mjs <base-ref>
-// This file is a guard: change it only in a guard-only commit (AGENTS.md "Hard constraints").
 import { execFileSync } from 'node:child_process';
 
 export const GUARDS = [

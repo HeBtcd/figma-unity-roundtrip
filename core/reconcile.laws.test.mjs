@@ -1,14 +1,9 @@
-// Laws of the reconciliation kernel κ (AGENTS.md "Reconciliation algebra", Ax2–Ax9).
-// Domain-free: every world here is generated from opaque labels. Each law names its axiom,
-// runs on seeded random worlds, and counts the cases that make it non-vacuous.
-// This file is a guard: change it only in a guard-only commit (AGENTS.md "Hard constraints").
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { reconcile, canon } from './reconcile.mjs';
 
 const TRIALS = 300;
 
-// ---- seeded generation ---------------------------------------------------------------------
 
 const rng = seed => () => { seed |= 0; seed = (seed + 0x6d2b79f5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
 const int = (r, n) => Math.floor(r() * n);
@@ -22,10 +17,6 @@ const TATTRS = ['b1', 'b2'];
 const PARTS = ['pa', 'pb'];
 const TYPES = ['A', 'B', 'C'];
 
-// A brownfield world. Target: master trees (assets), a scene holding copies of masters and
-// hand-built nodes. Source: masters mirroring the target masters, a scene with instances
-// (derived members) and plain nodes. Derivation is realistic: masters hold no instances, and
-// each master member appears once per instance.
 function world(r) {
   const T = [], S = [];
   const tNode = (id, parent, order, from = null) => { const n = { id, parent, order, from, parts: {} }; T.push(n); return n; };
@@ -51,7 +42,7 @@ function world(r) {
     tInstances[i].push(id);
   }
   for (let k = 0, n = 1 + int(r, 3); k < n; k++) withParts(tNode(`tx${k}`, chance(r, 0.3) && k ? `tx${k - 1}` : 'tscene', order++));
-  if (tInstances.flat().length && chance(r, 0.3)) tNode('tadd', `${pick(r, tInstances.flat())}`, 99); // artist-added child
+  if (tInstances.flat().length && chance(r, 0.3)) tNode('tadd', `${pick(r, tInstances.flat())}`, 99);
 
   const sNode = (id, parent, order, from = null) => { const n = { id, parent, order, from, names: [{ key: `k:${id}`, reach: 'spec' }], facts: {} }; S.push(n); return n; };
   const rows = [[], [], []];
@@ -62,9 +53,9 @@ function world(r) {
       const id = m.id.replace(/^tm/, 'sm');
       map.set(m.id, id);
       sNode(id, m.parent === null ? null : map.get(m.parent), m.order);
-      if (m.parent === null || chance(r, 0.85)) pairRow(id, m.parent !== null && chance(r, 0.2) ? pick(r, masters[i].slice(1)).id : m.id); // some members mismatched
+      if (m.parent === null || chance(r, 0.85)) pairRow(id, m.parent !== null && chance(r, 0.2) ? pick(r, masters[i].slice(1)).id : m.id);
     }
-    if (chance(r, 0.3)) sNode(`sm${i}.x`, `sm${i}`, 9); // a master member with no target counterpart
+    if (chance(r, 0.3)) sNode(`sm${i}.x`, `sm${i}`, 9);
   }
   sNode('sscene', null, 0);
   pairRow('sscene', 'tscene');
@@ -102,9 +93,9 @@ function world(r) {
   for (let n = 0, m = 6 + int(r, 10); n < m; n++)
     rows[int(r, 3)].push([pick(r, keys), pick(r, ATTRS), pick(r, ['.', '.', './pa', './pb', `=${pick(r, tIds)}`]), pick(r, TATTRS)]);
   for (let n = 0, m = int(r, 3); n < m; n++) rows[int(r, 3)].push([`k:${pick(r, sIds)}`, '', 'none', '']);
-  for (let n = 0, m = int(r, 3); n < m; n++) rows[int(r, 3)].push([pick(r, keys), '', `./${pick(r, PARTS)}`, '']); // part declarations
+  for (let n = 0, m = int(r, 3); n < m; n++) rows[int(r, 3)].push([pick(r, keys), '', `./${pick(r, PARTS)}`, '']);
   const generic = keys.filter(k => !k.startsWith('k:'));
-  for (let n = 0, m = int(r, 2); n < m; n++) rows[int(r, 3)].push([pick(r, generic), '', `=${pick(r, T).id}`, '']); // pair rows on shared names
+  for (let n = 0, m = int(r, 2); n < m; n++) rows[int(r, 3)].push([pick(r, generic), '', `=${pick(r, T).id}`, '']);
 
   const records = [];
   for (let n = 0, m = int(r, 3); n < m; n++) records.push([pick(r, sIds), chance(r, 0.3) ? 'tgone' : pick(r, T).id]);
@@ -117,10 +108,6 @@ function world(r) {
 const run = w => reconcile(w.S, w.T, w.rules, w.own);
 const clone = x => JSON.parse(JSON.stringify(x));
 
-// ---- identity backend: μ and apply over an in-memory target ---------------------------------
-// The target is { nodes, values, records }. Minted ids are '+seed'; a copied member of x is 'x~member'.
-// An implied create binds only to a copied member: a node whose derivation lies inside its
-// parent's derivation. Nodes added under a copy (even copies themselves) are not members.
 
 const backendOf = w => ({ nodes: new Map(w.T.nodes.map(n => [n.id, clone(n)])), values: new Map(), records: clone(w.own.records) });
 const targetIR = B => ({ nodes: [...B.nodes.values()].map(clone), complete: true });
@@ -182,7 +169,6 @@ function apply(B, plan) {
   return { nodes, values, records, ids };
 }
 
-// μ's change count under the canonicaliser c = canon (Ax8): what applying the plan would change.
 const changes = (B, plan) => {
   const { at, value } = resolverOf(B.nodes, new Map());
   return plan.creates.length
@@ -190,7 +176,6 @@ const changes = (B, plan) => {
     + plan.clears.filter(c => B.values.has(canon([at(c.target), c.attr]))).length;
 };
 
-// The writes a plan asserts, resolved to concrete target slots.
 const asserted = (B, ids, plan) => {
   const { at, value } = resolverOf(B.nodes, ids);
   return [...plan.puts.map(p => canon(['put', at(p.target), p.attr, value(p.v)])), ...plan.clears.map(c => canon(['clear', at(c.target), c.attr]))].sort();
@@ -201,7 +186,6 @@ const step = (w, B) => {
   return { out, B: apply(B, out.plan) };
 };
 
-// ---- relabelling (Ax2) ---------------------------------------------------------------------
 
 const SORTS = ['S', 'T', 'K', 'A', 'B', 'P', 'V'];
 function labelsOf(w) {
@@ -268,14 +252,12 @@ const relabelOut = (out, h) => {
   };
 };
 
-// Outputs compared as canonical sets: the kernel may order by labels for presentation only.
 const asSets = out => canon({
   plan: Object.fromEntries(Object.entries(out.plan).map(([k, xs]) => [k, xs.map(x => canon(x.by ? { ...x, by: x.by.map(canon).sort() } : x.parts ? { ...x, parts: [...x.parts].sort() } : x)).sort()])),
   faults: out.faults.map(f => canon(f.targets ? { ...f, targets: [...f.targets].sort() } : f.refs ? { ...f, refs: [...f.refs].sort() } : f)).sort(),
   needs: [...out.needs].sort(),
 });
 
-// ---- laws ----------------------------------------------------------------------------------
 
 test('LAW Ax3 totality: κ returns a plan and faults for any input, never throws', () => {
   const junk = r => pick(r, [null, undefined, 0, 'x', [], {}, { nodes: 5 }, [[1, 2]], { nodes: [null, { id: 3 }] }]);
@@ -283,9 +265,9 @@ test('LAW Ax3 totality: κ returns a plan and faults for any input, never throws
     const w = world(r);
     const S = w.S.nodes, T = w.T.nodes;
     for (let n = 0, m = 1 + int(r, 6); n < m; n++) switch (int(r, 10)) {
-      case 0: S.push(clone(pick(r, S))); break; // duplicate id
-      case 1: { const a = pick(r, S), b = pick(r, S); a.parent = b.id; b.parent = a.id; break; } // parent cycle
-      case 2: { const a = pick(r, S), b = pick(r, S); a.from = b.id; b.from = a.id; break; } // derivation cycle
+      case 0: S.push(clone(pick(r, S))); break;
+      case 1: { const a = pick(r, S), b = pick(r, S); a.parent = b.id; b.parent = a.id; break; }
+      case 2: { const a = pick(r, S), b = pick(r, S); a.from = b.id; b.from = a.id; break; }
       case 3: pick(r, S).from = 'nowhere'; break;
       case 4: pick(r, T).parent = 'nowhere'; break;
       case 5: { const a = pick(r, T), b = pick(r, T); a.from = b.id; b.from = a.id; break; }
@@ -352,7 +334,6 @@ test('LAW Ax6 no clobbering: rules matched through generic names never touch a t
     const full = run(w), spec = run(specOnly(w));
     assert.equal(onNodes(full), onNodes(spec), 'with no records, generic rows changed a write on an existing target');
     if (canon(full.plan) !== canon(spec.plan)) blocked++;
-    // After one apply, created targets are owned: generic rows must now land on them.
     const once = step(w, backendOf(w)).B;
     const again = reconcile(w.S, targetIR(once), w.rules, { records: once.records, claims: w.own.claims });
     const againSpec = reconcile(w.S, targetIR(once), specOnly(w).rules, { records: once.records, claims: w.own.claims });
@@ -514,7 +495,7 @@ test('LAW Ax7 explicit target: a "=t" row matched at a specific name writes t wh
       for (const name of n.names.filter(k => k.reach === 'spec'))
         for (const [k, a, tg, b] of w.rules.flat()) {
           if (k !== name.key || a === '' || tg[0] !== '=' || !n.facts[a] || !tIds.has(tg.slice(1)) || claimed.has(canon([tg.slice(1), b]))) continue;
-          if (n.facts[a].set !== undefined && JSON.stringify(n.facts[a].set).includes('$ref')) continue; // may be an unpaired-ref fault
+          if (n.facts[a].set !== undefined && JSON.stringify(n.facts[a].set).includes('$ref')) continue;
           assert.ok(settled.has(slot(tg.slice(1), b)), `${n.id} lost its explicit write to ${tg} ${b}`);
           if (!placed.has(n.id)) unplaced++;
         }
@@ -532,13 +513,6 @@ test('LAW Ax9 serialisation: κ reads and writes plain data, so a JSON round tri
   });
 });
 
-// A world with nested masters: a leaf master, a mid master holding an instance of the leaf (its
-// members derive in one step from the leaf's), and a scene of mid instances, whose leaf members are
-// two steps from the leaf. Source masters are innermost, as a frontend gives them: a scene member of
-// the nested leaf derives from the leaf master directly. Some scene targets are bound by rules to
-// other nodes (never derived to), some hold a second copy of a leaf member (a tie at the nearest
-// distance), some sources have a sibling whose master is the mid member (both nearest to one target),
-// and one scene instance has no target copy at all (it is generated, its nested members implied).
 function chainWorld(r) {
   const T = [], S = [], rows = [[]];
   const t = (id, parent, order, from = null) => { T.push({ id, parent, order, from, parts: {} }); return id; };
