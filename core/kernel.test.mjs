@@ -1,6 +1,3 @@
-// Ownership (Ax6, SPEC I-K1/I-K7) through the real command: rows matched through a generic name
-// write only targets the system owns: objects it generated (`made`, bound by a specific pair row)
-// or whose record still matches the pairing. A hand-paired object is never written that way.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -46,7 +43,6 @@ test('a hand-paired object is not owned: no record and not made, so generic type
   const w = world();
   try {
     assert.deepEqual(w.typeWrites({ pairs: [[['OWN;1:2', '', OBJ, ''], typeRow]] }), []);
-    // `made` alone is not ownership: a specific pair row must bind the node to the generated object.
     assert.deepEqual(w.typeWrites({ pairs: [[typeRow]], made: [OBJ] }), []);
   } finally { w.done(); }
 });

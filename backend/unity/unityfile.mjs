@@ -18,8 +18,6 @@ export const parseType = s => {
   return m ? { cls: Number(m[1]), script: m[2] ?? null } : null;
 };
 
-// Rule-target families this backend accepts (core/rows.mjs). A bare address is a GlobalObjectId;
-// 'type:<cls>[:<script guid>]' names a component type on the counterpart.
 export const FAMILIES = { unity: a => !!parseGid(a), type: a => !!parseType(`type:${a}`) };
 export const DEFAULT_FAMILY = 'unity';
 export const targetText = t => (t.none ? 'none' : t.family === 'type' ? `type:${t.address}` : t.address);
@@ -53,7 +51,6 @@ export const membersOf = (model, id) => {
 
 const modsOf = members => members?.m_Modification?.m_Modifications ?? [];
 
-// Source objects an instance removes (m_RemovedComponents, m_RemovedGameObjects): they are not there.
 const removedBy = (inst, guid) => new Set([...(inst?.m_Modification?.m_RemovedComponents ?? []), ...(inst?.m_Modification?.m_RemovedGameObjects ?? [])]
   .filter(r => r?.guid === guid && r.$ref != null).map(r => `${r.$ref}`));
 
@@ -115,9 +112,6 @@ const unstrip = (model, id) => {
   return { object: `${m?.m_CorrespondingSourceObject?.$ref}`, prefab: `${m?.m_PrefabInstance?.$ref}` };
 };
 
-// What this file adds to its instances' members: transforms whose m_Father, instances whose
-// m_TransformParent, and components whose m_GameObject is a stripped stand-in for a member.
-// Keyed by the member (`prefab:object`), in file order.
 const addedTo = model => {
   if (model.added) return model.added;
   const kids = new Map(), comps = new Map();
@@ -140,7 +134,6 @@ const addedTo = model => {
   return model.added;
 };
 
-// The components of a GameObject: its own, plus those this file adds when it is an instance member.
 export const componentsOf = (model, g, sourceOf) => {
   const o = objectOf(model, g, sourceOf);
   if (!o) return [];
@@ -167,7 +160,6 @@ export const parentOf = (model, g, sourceOf) => {
     if (father == null || father === '0') return null;
     at = { ...at, object: `${father}` };
   }
-  // A father that is a stripped stand-in resolves to an instance member: keep the prefab objectOf found.
   const p = objectOf(model, at, sourceOf);
   const pgo = p?.members?.m_GameObject?.$ref;
   return pgo ? { ...at, object: `${pgo}`, prefab: p.g?.prefab ?? at.prefab ?? '0' } : null;
@@ -194,7 +186,6 @@ export const childrenOf = (model, g, sourceOf) => {
   const t = objectOf(model, tr, sourceOf);
   const inInstance = tr.prefab !== '0' && tr.prefab !== 0;
   const out = [];
-  // An instance member's children: the source's, then the ones this file adds under it.
   const rootOf = inst => {
     const guid = membersOf(model, inst)?.members?.m_SourcePrefab?.guid;
     const rt = guid ? sourceOf(guid)?.rootTransform : undefined;

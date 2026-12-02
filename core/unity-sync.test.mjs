@@ -76,7 +76,6 @@ test('κ sync (Ax7): one leaf per slot, from the best-ranked row', () => {
   } finally { fs.rmSync(f.dir, { recursive: true, force: true }); }
 });
 
-// ---- sync regressions --------------------------------------------------------------------------
 const TMPG = 'f4688fdb7df04437aeb418b961361dc5';
 const Hx = n => n.toString(16).padStart(32, '0');
 const gidX = (t, guid, obj, prefab = '0') => `GlobalObjectId_V1-${t}-${guid}-${obj}-${prefab}`;
@@ -95,7 +94,6 @@ const instY = ({ id, src, parent, stripped, strippedSrc }) => [
 const nodeD = (id, type, name, extra = {}) => ({ id, type, name, size: { x: 50, y: 20 }, transform: { m00: 1, m01: 0, m02: 1, m10: 0, m11: 1, m12: 2 }, children: [], ...extra });
 const textD = (id, chars, extra = {}) => nodeD(id, 'TEXT', 'Lbl', { textData: { characters: chars }, fontSize: 16, ...extra });
 
-// Runs an engine through the editor's needs -> objects rounds; `store` answers object requests.
 const world = ({ fileKey, page, deps = [], components = {}, files = {}, store = {} }) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'f2u-kreg-'));
   const proj = path.join(dir, 'proj'), work = path.join(dir, 'work'), doc = path.join(dir, 'design.json');
@@ -219,7 +217,6 @@ test('κ sync regression (fuzz F1): a reference row on a node without a counterp
   const store = { [gidX(2, SCENE, 100)]: { comps: [] }, [gidX(2, SCENE, 300)]: { comps: [{ cls: 114, object: '301', script: TMPG }] } };
   const w = sceneW(store, 'F1');
   try {
-    // 7:2 has no counterpart (κ plans a create); its reference row names an explicit target.
     const pairs = [[['F1;7:1', '', gidX(2, SCENE, 100), ''], ['F1;7:2', '', gidX(2, SCENE, 300), 'm_Target']]];
     const k = w.run('reconcile', pairs);
     for (const l of k.leaves) assert.ok(!(l.value && typeof l.value === 'object' && '$ref' in l.value && l.value.$ref == null), JSON.stringify(l));
@@ -242,7 +239,6 @@ test('κ sync regression (fuzz #13): a target its prefab file lacks is a missing
 });
 
 test('κ sync regression (corpus n2): a nested instance the target collapses into its parent is created with an underived fault', () => {
-  // Figma: Outer wraps an instance of Inner. Unity: Outer.prefab's root IS the Inner instance (one level fewer).
   const INNER = Hx(0xd1), OUTER = Hx(0xd2), HOST = Hx(0xd3);
   const outerRoot = fold(['777', '1021']);
   const anchor = gidX(1, HOST, fold(['555', outerRoot]));
@@ -265,9 +261,6 @@ test('κ sync regression (corpus n2): a nested instance the target collapses int
   } finally { w.done(); }
 });
 
-// ---- ρ: an instance member is source + modifications − removed + added ---------------------------
-// Unity names a member of a nested instance by its folded fileID; a host adds objects under a member
-// through a stripped stand-in, and removes members in the instance's modification.
 const syncOnce = (w, pairs, records = [], made = []) => {
   const a = dispatch({ command: 'sync', project: w.proj, work: w.work, docs: [w.doc], pairs, records, made, objects: {}, refresh: true });
   assert.equal(a.ok, true, a.error);
@@ -298,7 +291,6 @@ const addedWorld = (fileKey, { group = false, removes = () => [] } = {}) => {
 test('κ sync regression (ρ R1): an object the host adds under an instance member is seen, so its record pairs it again (Ax8)', () => {
   const { w, HOST, anchor, pairs, badge } = addedWorld('R1');
   try {
-    // The member Badge (3:2) has no counterpart in Src.prefab; an earlier apply created 600 under the instance.
     const a = syncOnce(w, pairs, [['R1;1:1;3:2', '', badge, '']], [anchor, badge]);
     assert.deepEqual(a.faults, [], 'the added object was reported missing, so its node would be created again');
     assert.deepEqual(a.pairs.find(p => p[0] === 'R1;1:1;3:2'), ['R1;1:1;3:2', badge, 'record']);
@@ -328,7 +320,6 @@ test('κ sync regression (ρ R3): a member the host removes is not there, so not
 });
 
 test('κ sync regression (ρ R4, Ax4 chain): members two levels down derive, and what a nested prefab adds is seen', () => {
-  // Leaf.prefab ← instanced by Mid.prefab (which adds Badge under the Leaf root) ← instanced by Host.prefab.
   const LEAF = Hx(0x4a), MID = Hx(0x4b), HOST = Hx(0x4c);
   const I1 = '7000000001', I2 = '8000000002';
   const s1 = fold([I1, '1022']), s2 = fold([I2, '2022']);
@@ -353,7 +344,6 @@ test('κ sync regression (ρ R4, Ax4 chain): members two levels down derive, and
     const a = syncOnce(w, pairs, [['R4;1:1;4:1;3:2', '', badge, '']], [anchor, badge]);
     assert.deepEqual(a.faults.filter(f => f.kind === 'missing-target'), [], 'a second-level member or the object Mid adds was reported missing');
     assert.deepEqual(a.pairs.find(p => p[0] === 'R4;1:1;4:1;3:2')?.[2], 'record');
-    // Figma's innermost master is the Leaf's; Unity's members are copies of Mid's copies of the Leaf's (δ⁺, two steps).
     assert.deepEqual(a.pairs.find(p => p[0] === 'R4;1:1;4:1'), ['R4;1:1;4:1', gidX(1, HOST, fold([I2, fold([I1, '1021'])])), 'derived']);
     assert.deepEqual(a.pairs.find(p => p[0] === 'R4;1:1;4:1;3:1'), ['R4;1:1;4:1;3:1', gidX(1, HOST, fold([I2, fold([I1, '1030'])])), 'derived']);
     assert.ok(a.leaves.some(l => l.at === 'R4;1:1;4:1;3:1' && l.value?.characters === 'DEEP'), 'the second-level member took no text write');
@@ -380,7 +370,6 @@ test('κ sync regression (ρ R5): a member a nested prefab removes is not there 
   } finally { w.done(); }
 });
 
-// ---- add through κ ----------------------------------------------------------------------------
 const HOLDER = 'GlobalObjectId_V1-2-00000000000000000000000000000000-0-0';
 const addOf = (w, engine, node, pairs, made = []) => {
   const a = w.add(engine, node, pairs, made);
@@ -463,7 +452,6 @@ test('κ add: a component bound to an instance inside another prefab instantiate
     deps: [nodeD('9:0', 'COMPONENT', 'Btn', { componentKey: 'btn_k' })],
     components: { '9:0': { key: 'btn_k', name: 'Btn', remote: true } } });
   try {
-    // A generated record looks like this: the component is known by its instance inside Host.
     const pairs = [[['btn_k', '', gidX(1, HOST, fold(['555', '1021'])), '']]];
     const k = addOf(w, 'reconcile', '1:0', pairs);
     assert.equal(k.added.find(x => x.key === 'A3;1:1')?.template, BTN, 'instantiated the host file instead of the button');
@@ -482,7 +470,6 @@ test('κ add: nothing is planned under an object that already exists', () => {
   } finally { w.done(); }
 });
 
-// ---- tree through κ ---------------------------------------------------------------------------
 const treeOf = (w, engine, pairs, records = []) => {
   const a = dispatch({ command: 'tree', project: w.proj, work: w.work, docs: [w.doc], pairs, records, doc: 0, refresh: true, engine });
   return new Map(a.nodes.map(n => [n.id, n]));
@@ -501,7 +488,6 @@ test('κ tree: a pair row pairs (and is the row to remove to unpair); a record p
   } finally { w.done(); }
 });
 
-// An instance root derives like a member (Ax4).
 test('κ tree: an instance under a paired prefab pairs by derivation (no row)', () => {
   const BTN = Hx(0x7e), HOST = Hx(0x7f);
   const w = world({ fileKey: 'T2',
@@ -530,7 +516,6 @@ test('κ tree: none skips a node and its subtree only at a specific name (Ax5)',
   } finally { w.done(); }
 });
 
-// ---- fields through κ -------------------------------------------------------------------------
 const fieldsOf = (w, engine, pairs, node) => {
   const a = dispatch({ command: 'fields', project: w.proj, work: w.work, docs: [w.doc], pairs, doc: 0, node, refresh: true, engine });
   assert.equal(a.ok ?? true, true, a.error);
@@ -574,7 +559,6 @@ test('κ sync regression: an explicit row to a component of a prefab object writ
   } finally { w.done(); }
 });
 
-// ---- preview through κ ------------------------------------------------------------------------
 const previewOf = (w, engine, pairs, node) => dispatch({ command: 'preview', project: w.proj, work: w.work, docs: [w.doc], pairs, doc: 0, node, refresh: true, engine });
 
 test('κ preview: plans exactly what κ add generates, with per-slot writes (D1)', () => {

@@ -1,14 +1,8 @@
-// One command's world: the request's rows (parsed at the boundary), the loaded documents, the
-// Unity project view, and the editor's answers about scene objects. Built once per command.
 import fs from 'node:fs';
 import { workspace, projectView, framesOf } from './model.mjs';
 import { FAMILIES, DEFAULT_FAMILY, targetText, parseGid, GID_FILE, fileModel } from '../backend/unity/unityfile.mjs';
 import { parseRows, tablesOf } from '../core/rows.mjs';
 
-// Rows are parsed once at the boundary (core/rows.mjs): a row the Unity backend cannot address
-// becomes a fault and never reaches a write.
-// Records ([key, '', gid, ''], request `records`) are ownership facts, not rules: they rank below
-// every rule table, so an explicit row always outranks a record (owner decision; SPEC I-E12).
 const rowsOf = (pairs, records) => {
   const tables = tablesOf(pairs);
   const { rows, faults } = parseRows([...tables, Array.isArray(records) ? records : []], FAMILIES, DEFAULT_FAMILY);
@@ -18,7 +12,7 @@ const rowsOf = (pairs, records) => {
       faults.push({ kind: 'bad-record', row: r.raw, reason: 'a record is [key, "", gid, ""]' });
       continue;
     }
-    out.push(Object.assign([r.key, r.field, targetText(r.target), r.property], { table: r.table }));
+    out.push(Object.assign([r.key, r.field, targetText(r.target), r.property], { table: r.table, target: r.target }));
   }
   return { rows: out, faults, recordTable: tables.length };
 };
@@ -50,10 +44,9 @@ export const contextOf = (req, opts = {}) => {
     files.set(guid, f);
     return f;
   };
-  // The Figma keys each object is bound to by a whole row: μ finds a node's frame through them.
   const objectsOf = new Map();
   for (const r of rows)
-    if (whole(r) && isObject({ view: () => view }, r[2])) {
+    if (whole(r) && r.target.family === 'unity' && isObject({ view: () => view }, r[2])) {
       if (!objectsOf.has(r[2])) objectsOf.set(r[2], []);
       objectsOf.get(r[2]).push(r[0]);
     }
@@ -73,7 +66,6 @@ export const memberOfDef = (def, key) => {
   return (def.scope?.all ?? []).find(x => x.node.address === want) ?? null;
 };
 
-// A name the node defines: its own, or the component name of a node inside that component's definition.
 export const defines = (ctx, e, n) => {
   if (n.at === 'own' || n.at === 'only') return true;
   if (n.at !== 'component') return false;

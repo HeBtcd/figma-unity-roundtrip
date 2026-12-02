@@ -83,8 +83,6 @@ namespace F2U
 
         static ulong Fold(ulong a, ulong b) => Gids.Fold(a, b);
 
-        // An asset object reached through a nested instance is named by its folded fileID (Gids.Asset),
-        // the id the kernel's target view gives it; Unity's own text carries the instance id instead.
         static string Text(GlobalObjectId id) =>
             id.identifierType == 1 && id.targetPrefabId != 0 ? Gids.Asset(id.assetGUID.ToString(), id.targetObjectId, id.targetPrefabId) : id.ToString();
 

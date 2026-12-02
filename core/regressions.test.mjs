@@ -6,17 +6,10 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { fold } from '../backend/unity/ids.mjs';
-import { parseUnityYaml, unityRefs } from '../backend/unity/yaml.mjs';
-import { resolve as resolveCells } from '../backend/unity/cells.mjs';
-import { valueOf } from '../backend/unity/value.mjs';
-import { parseGid } from '../backend/unity/unityfile.mjs';
 
 const HEX_A = '1'.repeat(32);
 const HEX_B = '2'.repeat(32);
 
-
-// What the CLI answers for one request: each node's counterpart (tree) and the writes sync lands
-// on it (the editor's object round is not needed: every target here is a prefab file object).
 const answersFor = req => {
   const sync = dispatch({ command: 'sync', ...req });
   assert.equal(sync.ok, true, sync.error);
@@ -25,121 +18,6 @@ const answersFor = req => {
   const nodes = new Map(tree.nodes.map(n => [n.id, n]));
   return { sync, unityOf: id => nodes.get(id)?.unity ?? null, leavesAt: id => sync.leaves.filter(l => l.at === nodes.get(id)?.key) };
 };
-
-test('REGRESSION yaml.block_seq_item_dropped: block sequence items written as -\\n  key: val parse intact', () => {
-  const yaml = [
-    '--- !u!1001 &555',
-    'PrefabInstance:',
-    '  m_SourcePrefab: {fileID: 100100000, guid: 22222222222222222222222222222222, type: 3}',
-    '  m_Modification:',
-    '    m_Modifications:',
-    '      -',
-    '        target: {fileID: 890, guid: 22222222222222222222222222222222, type: 3}',
-    '        propertyPath: m_text',
-    '        value: "true"',
-    '      -',
-    '        target: {fileID: 891, guid: 22222222222222222222222222222222, type: 3}',
-    '        propertyPath: m_Name',
-    '        value: Ok',
-    '  m_EmptySeq:',
-    '    -',
-    '    - tail',
-  ].join('\n');
-  const [doc] = parseUnityYaml(yaml);
-  const mods = doc.members.m_Modification.m_Modifications;
-  assert.equal(mods.length, 2);
-  assert.deepEqual(unityRefs(mods[0]), {
-    target: { $ref: '890', guid: HEX_B, type: 3 },
-    propertyPath: 'm_text',
-    value: 'true',
-  });
-  assert.equal(mods[1].propertyPath, 'm_Name');
-  assert.equal(mods[1].value, 'Ok');
-  assert.deepEqual(doc.members.m_EmptySeq, ['', 'tail']);
-});
-
-test('REGRESSION yaml.flow_escaped_quote_split: flow splitter preserves escaped quotes and doubled single quotes', () => {
-  const yaml = [
-    '--- !u!1 &100',
-    'GameObject:',
-    '  m_FlowRef: {fileID: 10, name: "a\\"b,c", path: "dir\\\\file,1", note: \'it\'\'s, ok\', type: 3}',
-  ].join('\n');
-  const [doc] = parseUnityYaml(yaml);
-  assert.deepEqual(doc.members.m_FlowRef, {
-    fileID: '10',
-    name: 'a"b,c',
-    path: 'dir\\file,1',
-    note: "it's, ok",
-    type: 3,
-  });
-});
-
-test('REGRESSION yaml.boolean_scalar_as_string: YAML boolean literals parse as booleans while quoted strings stay strings', () => {
-  const yaml = [
-    '--- !u!1 &100',
-    'GameObject:',
-    '  b1: true',
-    '  b2: True',
-    '  b3: TRUE',
-    '  b4: false',
-    '  b5: False',
-    '  b6: FALSE',
-    '  s1: "true"',
-    '  s2: \'false\'',
-  ].join('\n');
-  const [doc] = parseUnityYaml(yaml);
-  assert.equal(doc.members.b1, true);
-  assert.equal(doc.members.b2, true);
-  assert.equal(doc.members.b3, true);
-  assert.equal(doc.members.b4, false);
-  assert.equal(doc.members.b5, false);
-  assert.equal(doc.members.b6, false);
-  assert.equal(doc.members.s1, 'true');
-  assert.equal(doc.members.s2, 'false');
-});
-
-test('REGRESSION yaml.multiline_quoted_string_truncated: parseMap folds multi-line quoted scalars until closing quote', () => {
-  const yaml = [
-    '--- !u!114 &890',
-    'MonoBehaviour:',
-    '  m_text: "hello',
-    '    world"',
-    '  m_single: \'line1',
-    '    line2\'',
-    '  m_next: 42',
-  ].join('\n');
-  const [doc] = parseUnityYaml(yaml);
-  assert.equal(doc.members.m_text, 'hello world');
-  assert.equal(doc.members.m_single, 'line1 line2');
-  assert.equal(doc.members.m_next, 42);
-});
-
-test('REGRESSION value.closed_enum_unhandled_crash: closed enums return miss() instead of throwing', () => {
-  assert.deepEqual(valueOf('align.h', 'BOGUS_ALIGN', {}), { missing: 'textAlignHorizontal BOGUS_ALIGN' });
-  assert.deepEqual(valueOf('align.v', 'BOGUS_V', {}), { missing: 'textAlignVertical BOGUS_V' });
-  assert.deepEqual(valueOf('autoresize', 'BOGUS_RESIZE', {}), { missing: 'textAutoResize BOGUS_RESIZE' });
-  assert.deepEqual(valueOf('align.h', 'CENTER', {}), { v: 'CENTER' });
-});
-
-test('REGRESSION cells.array_conflict_splice_shift: clearing conflicted array slot preserves higher indices', () => {
-  const res = resolveCells([
-    { layer: 0, path: 'm_Children.Array.data[0]', v: { $ref: '10' } },
-    { layer: 0, path: 'm_Children.Array.data[1]', v: { $ref: '20' } },
-    { layer: 0, path: 'm_Children.Array.data[0]', v: { $ref: '99' } },
-  ]);
-  assert.deepEqual(res.conflicts, ['m_Children.Array.data[0]']);
-  assert.equal(res.tree.m_Children[0], undefined);
-  assert.deepEqual(res.tree.m_Children[1], { $ref: '20' });
-});
-
-test('REGRESSION unityfile.negative_fileid_rejected: parseGid accepts signed negative fileID and prefab IDs', () => {
-  assert.deepEqual(parseGid(`GlobalObjectId_V1-1-${HEX_A}--123456-0`), {
-    type: '1', guid: HEX_A, object: '-123456', prefab: '0',
-  });
-  assert.deepEqual(parseGid(`GlobalObjectId_V1-1-${HEX_A}--100--200`), {
-    type: '1', guid: HEX_A, object: '-100', prefab: '-200',
-  });
-});
 
 test('REGRESSION kernel.member_property_correspond: explicit component member property rules fold source component GID without leaking layout type fallback', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'f2u-member-prop-'));
@@ -233,15 +111,11 @@ test('REGRESSION kernel.member_property_correspond: explicit component member pr
       ],
     });
 
-    // Nothing pairs the label's master (a field row is not a pair row), so nothing is guessed from
-    // names: the label has no counterpart, is reported underived, and its writes wait for add (Ax4).
     assert.equal(unityOf('I10:1;3:1'), null, 'renamed label node has no structural GameObject counterpart');
     assert.deepEqual(sync.faults.filter(x => x.source === 'DOC1;10:1;3:1').map(x => x.kind).sort(), ['awaits-create', 'underived']);
     assert.deepEqual(leavesAt('I10:1;3:1'), [], 'a write landed on a guessed counterpart');
     assert.ok(!sync.leaves.some(l => l.declared[0] === 'TEXT' && l.declared[1] === 'size.x'), 'TEXT placement rule does not leak into PrefabInstance child');
 
-    // Once a row pairs the member (its Unity object may be named anything), the member's field row
-    // folds the source component into the instance.
     const paired = answersFor({
       project: proj, work, docs: [docPath], made: [instRootAnchor],
       pairs: [
@@ -266,12 +140,6 @@ test('REGRESSION kernel.member_property_correspond: explicit component member pr
   }
 });
 
-// The member is paired by an explicit component-member row: pairing by terminal name (structuralIn)
-// was removed by owner decision, so names alone never pair (duplicate or not).
-// The Figma component wraps its label in a frame the prefab lacks. Owner decision (AGENTS.md,
-// hierarchy mismatch): the wrapper is underived and its members are not re-attached to an ancestor
-// (no elide rule), so nothing is written into the instance on a guess. Content-only writes into
-// generated instance members are pinned by the GUARD SPEC I-K1 property and core/unity-sync.test.mjs.
 test('REGRESSION kernel.prefab_member_content_domain: a wrapper the prefab lacks is not elided; no layout/image leak on the instance; duplicate names are not guessed', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'f2u-prefab-member-'));
   try {

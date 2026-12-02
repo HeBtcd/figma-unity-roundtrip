@@ -7,8 +7,6 @@ import { fieldsOf } from './mu.mjs';
 import { DECLARATIONS } from '../frontend/figma/figma.mjs';
 import { syncReconcile, addReconcile, treeReconcile, fieldLeavesOf, previewReconcile, componentsOf } from './unity-sync.mjs';
 
-// κ (core/reconcile.mjs, through unity-sync.mjs) is the only engine. A request that names another
-// (the legacy kernel was removed) is refused rather than silently answered by κ.
 const ENGINE = 'reconcile';
 const engineError = req => {
   const engine = req.engine ?? process.env.F2U_ENGINE;

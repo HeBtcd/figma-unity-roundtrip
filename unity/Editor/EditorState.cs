@@ -22,29 +22,6 @@ namespace F2U
         public bool Current(int t) => t == seq;
     }
 
-    sealed class ExportPreviewData
-    {
-        public string nodeId;
-        public string nodeName;
-        public bool alreadyPaired;
-        public List<ExportAddedNode> added = new List<ExportAddedNode>();
-        public List<ExportNeedNode> needs = new List<ExportNeedNode>();
-        public List<Leaf> pendingLeaves = new List<Leaf>();
-        public string error;
-    }
-
-    sealed class ExportAddedNode
-    {
-        public string id, key, name, unity, parent, template, copy;
-        public List<string> components = new List<string>();
-    }
-
-    sealed class ExportNeedNode
-    {
-        public int doc;
-        public string node, key, name;
-    }
-
     sealed class EditorState
     {
         public readonly Ticket reloadQ = new Ticket();

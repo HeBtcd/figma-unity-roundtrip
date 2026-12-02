@@ -194,7 +194,6 @@ namespace F2U
         public async Task RunSync(int group = -1, bool fresh = false)
         {
             using var busy = state.EnterBusy("Syncing", BusyDomain.Rule, BusyDomain.Unity, BusyDomain.Preview);
-            // Callers fire and forget this task: an exception must reach the Console, not vanish with it.
             try
             {
                 await YieldFrame();
@@ -210,7 +209,6 @@ namespace F2U
             }
         }
 
-        // Planned writes the editor could not make (Ax3: a fault, never a silent skip), grouped by reason.
         static string DroppedReport(List<(string why, Leaf leaf)> dropped)
         {
             if (dropped.Count == 0) return null;

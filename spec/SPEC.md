@@ -4,7 +4,7 @@ This document specifies the architecture, invariants, platform constraints, and 
 
 ## 1. Purpose and Scope
 
-- **System boundary.** The system comprises a Unity Editor package (`unity/`), a dependency-free Node ESM kernel (`core/`), a Figma Desktop export plugin and `.fig`/design translator (`figma-adapter/`, mounted as a git submodule), and a deterministic preview/transpiler pipeline (`render/`). The editor supplies live Unity object facts that the kernel cannot read from disk, and the kernel returns resolved writes and object-lookup requests (`needs`) back to the editor.
+- **System boundary.** The system comprises a Unity Editor package (`unity/`), a dependency-free Node ESM kernel (`core/`), a Figma Desktop export plugin and `.fig`/design translator (`figma-adapter/`, mounted as a git submodule), and a deterministic render-IR normalizer (`render/`). The editor supplies live Unity object facts that the kernel cannot read from disk, and the kernel returns resolved writes and object-lookup requests (`needs`) back to the editor.
 - **Two write modes: Generate and Sync.**
   - **Generate** materializes unbound Figma nodes into Unity GameObjects or nested Prefab instances and records generation ownership. Generation refuses any node that already has a counterpart (`already has a counterpart`).
   - **Sync** materializes leaf property writes for already paired or generated targets and converges Unity serialized state toward the rule-table interpretation of the Figma document.
@@ -96,7 +96,7 @@ This ordering governs authority and dependency direction—it does not suppress 
 - **REST override preservation.** `frontend/figma/session.mjs` re-applies `overrides[].overriddenFields` (including `characters` → `textData` coupling) after `resolveDesign`.
 - **Paint stack ordering.** Figma paints composite bottom-to-top; `fillPaints.N` addresses single layer `N` (0 at the bottom).
 - **TextMeshPro rich-text mapping.** Uppercase, lowercase, underline, and strikethrough map to TMP tags (`TITLE`/`SMALL_CAPS` are unsupported); pixel letter spacing emits raw `cspace`, percent emits `em` (`value / 100`), and literal `<` escapes to `<noparse><</noparse>`. Enum writes target exact TMP member names (`Normal`, `NoWrap`, `Left`/`Center`/`Right`/`Justified`, `Top`/`Middle`/`Bottom`).
-- **Render determinism.** `render/figma-render.mjs` and `render/ir-to-uitk.mjs` produce byte-identical output for identical input bytes: no clock, randomness, or filesystem ordering; recursively sorted object keys; IR numbers fixed to `1e-6` and C# literals fixed to `1e-4` with `-0` normalized.
+- **Render determinism.** `render/figma-render.mjs` produces byte-identical output for identical input bytes: no clock, randomness, or filesystem ordering; recursively sorted object keys; IR numbers fixed to `1e-6`.
 
 ## 5. Vocabulary and Data Contracts
 
@@ -162,7 +162,6 @@ This ordering governs authority and dependency direction—it does not suppress 
 - **Plugin export archive (`figma-adapter`):** `plugin/manifest.json` registers **Roundtrip Export** (`documentAccess: "dynamic-page"`, no network access). Exported `.zip` files use stored (method 0) or raw-deflate (method 8) entries containing `design.json`, sniffed image binaries, 2× PNG rasters under `rasters/` for vector/filled shapes, capped-width previews, and optional `selection.fig`.
 - **Translator (`figma-adapter/translator/translator.bundle.mjs`):** Unified ESM bundle exporting `{ fig2design, resolveDesign }`. Parses binary `fig-kiwi` or JSON `.fig`, decodes `_carry.` pluginData, resolves component masters/overrides/rescales, and retains uncovered wire fields under `_fig.uncovered`.
 - **Render IR (`render/figma-render.mjs`):** Accepts `pages`, REST `document.children`, or single-node inputs; skips `internalOnly` / `0:dependencies` canvases; outputs `ir: "figma-render/1"` in document preorder (paint order) with local and composed visibility/opacity/transforms, explicit unsupported ops/warnings, and bounded instance expansion (max depth 16, cycle-guarded).
-- **UIToolkit transpiler (`render/ir-to-uitk.mjs`):** Emits deterministic C# (`F2U.Render.FigmaRender.Build()`) targeting Unity 2022+ UIElements, decomposing rigid transforms and emitting `BindImage`, `BindFont`, `BindTextRuns`, and `PaintStub` hooks for assets and unsupported features.
 
 ## 6. Design Rationale and Rejected Approaches
 

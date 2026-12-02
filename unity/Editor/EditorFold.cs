@@ -333,24 +333,6 @@ namespace F2U
             return state;
         }
 
-        public (bool Ok, int FirstDivergentTick, EditorFoldState Final) Synctest()
-        {
-            var first = Trace(this);
-            var second = Trace(this);
-            var half = Count / 2;
-            var resumed = Seek(half);
-            var tick = 0;
-            if (!EditorFold.Same(first[0], second[0])) return (false, 0, first[Count]);
-            foreach (var cmd in this)
-            {
-                if (tick >= half) resumed = EditorFold.Step(resumed, cmd);
-                tick++;
-                if (!EditorFold.Same(first[tick], second[tick])) return (false, tick, first[Count]);
-                if (tick > half && !EditorFold.Same(first[tick], resumed)) return (false, tick, first[Count]);
-            }
-            return (true, -1, first[Count]);
-        }
-
         static EditorFoldState[] Trace(EditorLog log)
         {
             var states = new EditorFoldState[log.Count + 1];

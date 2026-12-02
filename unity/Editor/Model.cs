@@ -191,7 +191,6 @@ namespace F2U
         };
     }
 
-    // One readable line for the faults a kernel answer carries (sync, add), or null when there are none.
     static class FaultReport
     {
         static readonly Dictionary<string, string> Meaning = new Dictionary<string, string>

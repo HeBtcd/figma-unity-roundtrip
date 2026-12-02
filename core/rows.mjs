@@ -1,18 +1,3 @@
-// Rule rows: the one format policy is written in. Total and domain-free.
-//
-// A row is four strings [key, field, target, property]. A table is a list of rows; a request
-// carries an ordered list of tables (earlier outranks later) or a single flat table.
-//
-//   target ::= 'none' | family ':' address | address        (a bare address uses the default family)
-//
-// Backends own the families: `families` maps a family name to a predicate that accepts its
-// addresses. This parser never interprets an address. A row it cannot accept becomes a fault,
-// never an exception, and never a write target.
-//
-// Shapes: a whole row has field '' and property ''. A field row has both non-empty. A reference
-// row has field '' and a property: it writes a reference to the node's own counterpart.
-// A field without a property is malformed. 'none' is only meaningful on a whole row.
-
 const isStr = x => typeof x === 'string';
 const FAMILY = /^([a-z][a-z0-9-]*):(.*)$/s;
 
@@ -33,7 +18,6 @@ export const targetOf = (text, families, fallback) => {
   return { family, address };
 };
 
-// → { rows: [{ key, field, property, table, target: { none } | { family, address }, raw }], faults }
 export const parseRows = (input, families, fallback) => {
   const rows = [], faults = [];
   tablesOf(input).forEach((table, t) => (Array.isArray(table) ? table : []).forEach(raw => {

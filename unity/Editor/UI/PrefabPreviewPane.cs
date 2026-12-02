@@ -304,7 +304,6 @@ namespace F2U
             SceneManager.MoveGameObjectToScene(camGo, scene);
             var cam = camGo.GetComponent<Camera>();
             cam.scene = scene;
-            // URP skips WorldSpace CanvasRenderer pass on CameraType.Preview; cam.scene already isolates the preview scene.
             cam.cameraType = CameraType.Game;
             cam.orthographic = true;
             cam.clearFlags = CameraClearFlags.SolidColor;
