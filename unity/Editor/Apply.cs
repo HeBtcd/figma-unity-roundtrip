@@ -119,6 +119,17 @@ namespace F2U
             return map.TryGetValue(gid, out var found) ? found : null;
         }
 
+        // Whether the prefab instance `o` is part of overrides `path` (or a field under it).
+        public static bool IsOverridden(Object o, string path)
+        {
+            var source = PrefabUtility.GetCorrespondingObjectFromSource(o);
+            var mods = PrefabUtility.GetPropertyModifications(o);
+            return source != null && mods != null && mods.Any(m => m.target == source && Under(m.propertyPath, path));
+        }
+
+        public static bool Under(string propertyPath, string path) =>
+            propertyPath == path || propertyPath.StartsWith(path + ".", System.StringComparison.Ordinal);
+
         public static Object Resolve(string gid)
         {
             if (string.IsNullOrEmpty(gid) || !GlobalObjectId.TryParse(gid, out var id)) return null;
@@ -249,6 +260,77 @@ namespace F2U
                     if (!it.NextVisible(false)) break;
                 }
             return d;
+        }
+
+        // A serialized property as a slot of the structural map (Mirror.cs).
+        public sealed class PropertySlot : IMirrorSlot
+        {
+            static readonly string[] XY = { "x", "y" }, XYZ = { "x", "y", "z" }, XYZW = { "x", "y", "z", "w" };
+            readonly SerializedProperty p;
+
+            public PropertySlot(SerializedProperty p) { this.p = p; }
+
+            public MirrorShape Shape
+            {
+                get
+                {
+                    switch (p.propertyType)
+                    {
+                        case SerializedPropertyType.Float: return MirrorShape.Number;
+                        case SerializedPropertyType.Integer: return MirrorShape.Integer;
+                        case SerializedPropertyType.Boolean: return MirrorShape.Bool;
+                        case SerializedPropertyType.String: return MirrorShape.String;
+                        case SerializedPropertyType.Enum: return MirrorShape.Enum;
+                        case SerializedPropertyType.Color: return MirrorShape.Color;
+                        case SerializedPropertyType.Vector2: case SerializedPropertyType.Vector3: case SerializedPropertyType.Vector4: return MirrorShape.Vector;
+                        case SerializedPropertyType.Generic: return p.isArray ? MirrorShape.List : MirrorShape.Struct;
+                        default: return MirrorShape.Other;
+                    }
+                }
+            }
+
+            public IReadOnlyList<string> Names
+            {
+                get
+                {
+                    switch (p.propertyType)
+                    {
+                        case SerializedPropertyType.Enum: return p.enumNames;
+                        case SerializedPropertyType.Vector2: return XY;
+                        case SerializedPropertyType.Vector3: return XYZ;
+                        case SerializedPropertyType.Vector4: return XYZW;
+                    }
+                    var names = new List<string>();
+                    var it = p.Copy();
+                    var end = p.GetEndProperty();
+                    if (it.NextVisible(true))
+                        while (!SerializedProperty.EqualContents(it, end))
+                        {
+                            names.Add(it.name);
+                            if (!it.NextVisible(false)) break;
+                        }
+                    return names;
+                }
+            }
+
+            public IMirrorSlot Field(string name) => new PropertySlot(p.FindPropertyRelative(name));
+            public IMirrorSlot Element(int index) => new PropertySlot(p.GetArrayElementAtIndex(index));
+            public void Resize(int count) => p.arraySize = count;
+            public void SetNumber(double value) { if (p.propertyType == SerializedPropertyType.Integer) p.longValue = (long)value; else p.doubleValue = value; }
+            public void SetBool(bool value) => p.boolValue = value;
+            public void SetString(string value) => p.stringValue = value;
+            public void SetMember(int index) => p.enumValueIndex = index;
+            public void SetColor(double r, double g, double b, double a) => p.colorValue = new Color((float)r, (float)g, (float)b, (float)a);
+
+            public void SetVector(double[] c)
+            {
+                switch (p.propertyType)
+                {
+                    case SerializedPropertyType.Vector2: p.vector2Value = new Vector2((float)c[0], (float)c[1]); break;
+                    case SerializedPropertyType.Vector3: p.vector3Value = new Vector3((float)c[0], (float)c[1], (float)c[2]); break;
+                    default: p.vector4Value = new Vector4((float)c[0], (float)c[1], (float)c[2], (float)c[3]); break;
+                }
+            }
         }
 
         public static bool Write(SerializedProperty p, object v)
@@ -430,7 +512,7 @@ namespace F2U
             return Builtin.TryGetValue(cls, out var t) ? t : null;
         }
 
-        static Transform Counterpart(Transform srcRoot, Transform srcPart, Transform copyRoot)
+        public static Transform Counterpart(Transform srcRoot, Transform srcPart, Transform copyRoot)
         {
             var path = new List<int>();
             for (var t = srcPart; t != srcRoot; t = t.parent)
@@ -447,30 +529,39 @@ namespace F2U
             return c;
         }
 
-        public static string Add(Dictionary<string, object> answer, string records, Transform holder, out List<GameObject> made, out List<string> kernels, out string problem)
+        public static string Add(Dictionary<string, object> answer, string records, Transform holder, out List<GameObject> made, out List<string> kernels, out string problem, Dictionary<string, GameObject> known = null)
         {
             made = new List<GameObject>();
             kernels = new List<string>();
-            problem = null;
-            var byKernel = new Dictionary<string, GameObject>();
+            // Every entry that is not made as planned is reported (Ax3), even when others are made.
+            var problems = new List<string>();
+            // `known`: objects to put entries under in place of the ones their ids name (an object of a
+            // prefab, opened for editing).
+            var byKernel = known != null ? new Dictionary<string, GameObject>(known) : new Dictionary<string, GameObject>();
             foreach (var entry in answer.At("added").Arr())
             {
                 var parentGid = entry.At("parent").Str();
-                var parent = byKernel.TryGetValue(parentGid, out var m) ? m : Resolve(parentGid) as GameObject ?? holder.gameObject;
+                // The holder, an object made earlier in this answer (or a place in an instance), or an
+                // existing object; a parent that is none of these is reported, never replaced by the holder.
+                GameObject parent;
+                if (byKernel.TryGetValue(parentGid ?? "", out var m)) parent = m;
+                else if (parentGid == Holder) parent = holder.gameObject;
+                else if (Resolve(parentGid) is GameObject existing) parent = existing;
+                else { problems.Add($"{entry.At("key").Str()}: its parent {parentGid} was not made; not made"); continue; }
                 GameObject go;
                 var template = entry.At("template").Str();
                 var copy = entry.At("copy").Str();
                 if (copy != null)
                 {
                     var src = Resolve(copy) as GameObject;
-                    if (src == null) { problem = "copy"; continue; }
+                    if (src == null) { problems.Add($"{entry.At("key").Str()}: the object to copy does not exist; not made"); continue; }
                     go = Object.Instantiate(src, parent.transform, false);
                     go.name = entry.At("name").Str() ?? src.name;
                     foreach (var member in entry.At("members").Arr())
                     {
                         var part = Resolve(member.At("source").Str()) as GameObject;
                         var mine = part != null ? Counterpart(src.transform, part.transform, go.transform) : null;
-                        if (mine == null) continue;
+                        if (mine == null) { problems.Add($"{member.At("key").Str()}: no counterpart in the copy; not made"); continue; }
                         made.Add(mine.gameObject);
                         kernels.Add(member.At("unity").Str());
                     }
@@ -478,8 +569,28 @@ namespace F2U
                 else if (template != null)
                 {
                     var src = AssetDatabase.LoadAssetAtPath<GameObject>(AssetDatabase.GUIDToAssetPath(template));
-                    if (src == null) { problem = "template"; continue; }
+                    if (src == null) { problems.Add($"{entry.At("key").Str()}: template {template} does not exist; not made"); continue; }
                     go = (GameObject)PrefabUtility.InstantiatePrefab(src, parent.transform);
+                    // κ planned a copy of `planned`. When that is an instance of the template nested in
+                    // another prefab, the copy carries that prefab's overrides on it, not the bare template.
+                    var planned = entry.At("planned").Str();
+                    var at = planned != null ? Resolve(planned) as GameObject : null;
+                    if (at != null && at != src && PrefabUtility.IsPartOfPrefabInstance(at))
+                    {
+                        var why = CopyOverrides(at, src, go);
+                        if (why != null) problems.Add($"{entry.At("key").Str()}: {why}");
+                    }
+                    // Members of the instance that other entries go under, found by the object each copies.
+                    // One that cannot be found is reported only by the entries that needed it.
+                    foreach (var place in entry.At("places").Arr())
+                    {
+                        var part = Resolve(place.At("source").Str()) as GameObject;
+                        Transform mine = null;
+                        if (part != null)
+                            foreach (var root in new[] { at, src })
+                                if (root != null && (mine = Counterpart(root.transform, part.transform, go.transform)) != null) break;
+                        if (mine != null) byKernel[place.At("unity").Str()] = mine.gameObject;
+                    }
                 }
                 else
                 {
@@ -489,7 +600,7 @@ namespace F2U
                     {
                         var t = TypeOf(addr);
                         if (t == null || t == typeof(RectTransform) || t == typeof(Transform) || t == typeof(GameObject)) continue;
-                        try { go.AddComponent(t); } catch { problem = "component"; }
+                        try { go.AddComponent(t); } catch (System.Exception e) { problems.Add($"{entry.At("key").Str()}: component {addr} not added: {e.Message}"); }
                     }
                 }
                 var kernelId = entry.At("unity").Str();
@@ -497,7 +608,57 @@ namespace F2U
                 made.Add(go);
                 kernels.Add(kernelId);
             }
+            problem = problems.Count > 0 ? string.Join("\n", problems) : null;
             return records;
+        }
+
+        // The overrides the prefab holding `at` makes on its instance of `template`, applied to `go`, a
+        // new instance of the same template. A reference to an object inside `at` is mapped to its
+        // counterpart in `go`; a modification that cannot be carried over exactly is not applied and is
+        // named. → null when every one was carried.
+        static string CopyOverrides(GameObject at, GameObject template, GameObject go)
+        {
+            var mods = PrefabUtility.GetPropertyModifications(at);
+            if (mods == null || mods.Length == 0) return null;
+            var templatePath = AssetDatabase.GetAssetPath(template);
+            var kept = new List<PropertyModification>();
+            var lost = new List<string>();
+            foreach (var m in mods)
+            {
+                if (m.target == null || AssetDatabase.GetAssetPath(m.target) != templatePath) { lost.Add(m.propertyPath); continue; }
+                // A reference into `at` maps to the copy; any other object of the prefab holding `at`
+                // has no counterpart outside it; an asset of its own (a sprite, a material) is kept.
+                if (m.objectReference != null && IsUnder(m.objectReference, at))
+                {
+                    var mapped = Mapped(m.objectReference, at, go);
+                    if (mapped == null) { lost.Add(m.propertyPath); continue; }
+                    m.objectReference = mapped;
+                }
+                else if (m.objectReference != null && AssetDatabase.GetAssetPath(m.objectReference) == AssetDatabase.GetAssetPath(at)) { lost.Add(m.propertyPath); continue; }
+                kept.Add(m);
+            }
+            PrefabUtility.SetPropertyModifications(go, kept.ToArray());
+            return lost.Count == 0 ? null : $"overrides of its nested instance not carried over: {string.Join(", ", lost.Distinct())}";
+        }
+
+        static bool IsUnder(Object o, GameObject root)
+        {
+            var t = (o as GameObject)?.transform ?? (o as Component)?.transform;
+            return t != null && (t == root.transform || t.IsChildOf(root.transform));
+        }
+
+        // The object in `go` at the place `o` has in `at` (same path, same component index).
+        static Object Mapped(Object o, GameObject at, GameObject go)
+        {
+            if (!IsUnder(o, at)) return null;
+            var t = (o as GameObject)?.transform ?? ((Component)o).transform;
+            var mine = Counterpart(at.transform, t, go.transform);
+            if (mine == null) return null;
+            if (o is GameObject) return mine.gameObject;
+            var all = t.GetComponents(o.GetType());
+            var i = System.Array.IndexOf(all, o);
+            var theirs = mine.GetComponents(o.GetType());
+            return i >= 0 && i < theirs.Length ? theirs[i] : null;
         }
 
         public const string Holder = "GlobalObjectId_V1-2-00000000000000000000000000000000-0-0";

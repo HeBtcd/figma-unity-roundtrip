@@ -97,7 +97,7 @@ const targetOf = (raw, faults) => {
 };
 
 const rulesOf = (raw, faults) => {
-  const pairs = new Map(), excludes = new Set(), writes = new Map(), parts = new Map();
+  const pairs = new Map(), excludes = new Set(), writes = new Map(), parts = new Map(), places = new Map();
   const add = (m, k, v) => { if (!m.has(k)) m.set(k, []); m.get(k).push(v); };
   arr(raw).forEach((table, t) => arr(table).forEach(row => {
     const [key, attr, target, tattr] = arr(row);
@@ -105,11 +105,12 @@ const rulesOf = (raw, faults) => {
     if (ok && attr === '' && tattr === '' && target === 'none') excludes.add(key);
     else if (ok && attr === '' && tattr === '' && target.length > 1 && target[0] === '=') add(pairs, key, { table: t, target: target.slice(1) });
     else if (ok && attr === '' && tattr === '' && target.startsWith('./') && target.length > 2) add(parts, key, { table: t, target });
+    else if (ok && attr === '' && tattr === '' && target.length > 1 && target[0] === '^') add(places, key, { table: t, target: target.slice(1) });
     else if (ok && attr !== '' && tattr !== '' && (target === '.' || (target.startsWith('./') && target.length > 2) || (target.length > 1 && target[0] === '=')))
       add(writes, key, { table: t, attr, tattr, target });
     else faults.push({ kind: 'bad-row', row: arr(row) });
   }));
-  return { pairs, excludes, writes, parts };
+  return { pairs, excludes, writes, parts, places };
 };
 
 
@@ -187,10 +188,23 @@ export function reconcile(sourceIR, targetIR, rules, ownership) {
     const e = evidence(id);
     if (e) state.set(id, e);
   }
+  // A place row (`^t`, at a node's specific name) gives a node with no counterpart a place: it is
+  // created under t when its parent has no counterpart, and derives below t as below a parent's.
+  const placeOf = new Map();
+  for (const id of S.nodes.keys()) {
+    if (excluded.has(id) || state.get(id)?.paired) continue;
+    const ms = matches(S.nodes.get(id), R.places).filter(m => m.reach === 'spec');
+    if (!ms.length) continue;
+    const live = ms.filter(m => { if (T.nodes.has(m.row.target)) return true; missing(m.row.target, { kind: 'dead-target', source: id, target: m.row.target }); return false; });
+    const best = live.reduce((b, m) => (b === null || lexLess(m.rank, b) ? m.rank : b), null);
+    const targets = [...new Set(live.filter(m => sameRank(m.rank, best)).map(m => m.row.target))].sort();
+    if (targets.length > 1) { faults.push({ kind: 'conflict', source: id, targets }); state.set(id, { held: true }); continue; }
+    if (targets.length === 1) placeOf.set(id, targets[0]);
+  }
   const eligible = new Set([...S.nodes.keys()].filter(id => !state.has(id)));
   const taken = new Set([...state.values()].filter(st => st.paired).map(st => st.paired));
   const masterOf = s => (s.from && state.get(s.from)?.paired) || null;
-  const twinsOf = (s, ok) => S.nodes.get(s.parent).kids.filter(k => ok(k) && masterOf(S.nodes.get(k)) === masterOf(s));
+  const twinsOf = (s, ok) => (placeOf.has(s.id) || s.parent === null ? [s.id] : S.nodes.get(s.parent).kids).filter(k => ok(k) && masterOf(S.nodes.get(k)) === masterOf(s));
   const unboundBelow = t => { const out = []; const stack = [...T.nodes.get(t).kids]; while (stack.length) { const x = stack.pop(); if (taken.has(x)) continue; out.push(x); stack.push(...T.nodes.get(x).kids); } return out; };
   const settled = new Set(state.keys());
   const shared = new Map();
@@ -201,7 +215,7 @@ export function reconcile(sourceIR, targetIR, rules, ownership) {
       if (state.has(id)) continue;
       const s = S.nodes.get(id);
       if (shared.has(id)) { pass.push({ kind: 'ambiguous', source: id, targets: [shared.get(id)] }); state.set(id, { held: true }); continue; }
-      const master = masterOf(s), scope = s.parent && state.get(s.parent)?.paired;
+      const master = masterOf(s), scope = (s.parent && state.get(s.parent)?.paired) || placeOf.get(id);
       if (master && scope) {
         const cands = nearest(unboundBelow(scope), master, 1);
         if (cands.length === 1 && twinsOf(s, k => eligible.has(k)).length === 1) { state.set(id, { paired: cands[0], via: 'derived' }); continue; }
@@ -233,19 +247,22 @@ export function reconcile(sourceIR, targetIR, rules, ownership) {
   for (const id of preorder) {
     const s = S.nodes.get(id);
     if (!state.get(id).free) continue;
-    if (s.parent === null) { faults.push({ kind: 'unplaced', source: id }); continue; }
-    const parent = refOf(s.parent);
+    const place = placeOf.get(id);
+    const own = s.parent !== null ? refOf(s.parent) : null;
+    if (place && own?.node && own.node !== place) { faults.push({ kind: 'conflict', source: id, targets: [own.node, place].sort() }); continue; }
+    if (s.parent === null && !place) { faults.push({ kind: 'unplaced', source: id }); continue; }
+    const parent = place ? { node: place } : own;
     if (!parent) continue;
     const master = masterOf(s);
-    const image = created.get(s.parent)?.image;
+    const image = place ? undefined : created.get(s.parent)?.image;
     const inCopy = master && image ? nearest(strictDescendants(image), master, 0) : [];
     if (inCopy.length === 1 && twinsOf(s, k => state.get(k).free).length === 1) {
       created.set(id, { image: inCopy[0] });
       creates.push({ seed: id, parent, after: null, from: inCopy[0], parts: partsOf(s), implied: true });
       continue;
     }
-    if (s.from && (!master || image || (state.get(s.parent).paired && S.nodes.get(s.parent).from))) faults.push({ kind: 'underived', source: id });
-    const siblings = S.nodes.get(s.parent).kids.filter(k => S.nodes.get(k).order < s.order && refOf(k));
+    if (s.from && (!master || image || (!place && state.get(s.parent).paired && S.nodes.get(s.parent).from))) faults.push({ kind: 'underived', source: id });
+    const siblings = place ? [] : S.nodes.get(s.parent).kids.filter(k => S.nodes.get(k).order < s.order && refOf(k));
     const after = siblings.length ? refOf(siblings[siblings.length - 1]) : null;
     created.set(id, { image: master || null });
     creates.push({ seed: id, parent, after, from: master || null, parts: partsOf(s), implied: false });

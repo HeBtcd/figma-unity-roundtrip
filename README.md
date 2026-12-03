@@ -55,7 +55,9 @@ node shell/cli.mjs --adapter figma-adapter/translator/translator.bundle.mjs < re
 | shell composition | One-shot JSON CLI and stage wiring | `shell/` |
 | render utility | Standalone document-to-IR normalizer | `render/` |
 
-The repository keeps three pinned submodules. `figma-adapter` is the runtime adapter. `unity-editor-simulator` is test-only infrastructure for kernel-level gesture decisions. `stylus` is media-only infrastructure used to regenerate demo evidence; the tests do not require Rust.
+Figma strokes on rectangle-like nodes bind to `F2U.FigmaStroke` (`unity/Runtime/Stroke`), a mirror component whose fields carry the Figma field names. It compiles only when the separate [live-graph](https://github.com/HeBtcd/live-graph) package (`com.roundtrip.live-graph`) is installed in the Unity project.
+
+The repository keeps one runtime submodule: `figma-adapter`. `unity-editor-simulator` is pinned test-only infrastructure and `stylus` is pinned media-only infrastructure; the test and demo scripts clone those exact tool revisions into the ignored `.work/tools/` cache on demand, so they are not repository submodules. Root tests do not require Rust.
 
 ## Headless closed-loop evidence
 
@@ -65,10 +67,9 @@ The repository keeps three pinned submodules. `figma-adapter` is the runtime ada
 
 This loop does not execute `AssetDatabase`, a Unity `EditorWindow`, rendering, or a Unity license. It is a regression floor for the portable reconciliation plane; the real Unity host remains a separate host-gated validation target.
 
-The committed walk, frames, pointer projection, media, and manifest live in `media/closed-loop/`. To regenerate them exactly from the current sources, build the pinned media tool and run the reproduction script:
+The committed walk, frames, pointer projection, media, and manifest live in `media/closed-loop/`. To regenerate them exactly from the current sources, run the reproduction script. It clones the pinned `stylus` revision into `.work/tools/stylus` and builds it with Cargo when needed:
 
 ```bash
-cargo build --release --locked --manifest-path stylus/Cargo.toml
 node e2e/render-demo.mjs
 ```
 
@@ -84,7 +85,7 @@ npm run check:adapter       # prove the committed adapter bundle matches its sou
 npm run check:guards -- origin/main
 ```
 
-Run `npm --prefix figma-adapter ci` before `npm test` or `npm run check:adapter`; CI uses the adapter lockfile rather than an ad-hoc esbuild install. The simulator closed-loop test also requires the .NET 8 SDK.
+Run `npm --prefix figma-adapter ci` before `npm test` or `npm run check:adapter`; CI uses the adapter lockfile rather than an ad-hoc esbuild install. The simulator closed-loop test also requires the .NET 8 SDK and network access the first time it populates `.work/tools/unity-editor-simulator`.
 
 ## Contracts
 

@@ -10,6 +10,6 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="Program.cs" />
-    <Compile Include="../../unity-editor-simulator/Editor/Core/*.cs" Link="Core\%(Filename)%(Extension)" />
+    <Compile Include="../../.work/tools/unity-editor-simulator/Editor/Core/*.cs" Link="Core\%(Filename)%(Extension)" />
   </ItemGroup>
 </Project>

@@ -49,6 +49,7 @@ namespace F2U
         {
             public Object target;
             public SerializedProperty value;
+            public bool clear;
             public override bool Landed => value != null;
         }
 
@@ -76,6 +77,13 @@ namespace F2U
                 return new LandedResolution { fault = LeafFault.DeadTarget, detail = "target object id is dead" };
             if (!resolved.TryGetValue(u, out var o) || o == null)
                 return new LandedResolution { fault = LeafFault.DeadTarget, detail = "target object does not exist" };
+            if (l.clear)
+            {
+                var cp = new SerializedObject(o).FindProperty(l.Property);
+                if (cp == null) return new LandedResolution { target = o, fault = LeafFault.NoPath, detail = $"property '{l.Property}' not found on {o.GetType().Name}" };
+                if (!PrefabUtility.IsPartOfPrefabInstance(o)) return new LandedResolution { target = o, fault = LeafFault.Domain, detail = "the value is cleared, but the object is not part of a prefab instance and has nothing to take" };
+                return new LandedResolution { target = o, value = cp, clear = true, matches = !Apply.IsOverridden(o, l.Property) };
+            }
             var r = One(l, kindOf(l.FieldPath), o, scratch);
             r.target = o;
             r.driven = !r.Broken && RoundtripCompanions.IsLocked(o, l.Property, nodeFacts);
@@ -107,6 +115,7 @@ namespace F2U
         {
             if (why == "figma") return "figma value type does not fit the property";
             if (why != null && why.StartsWith("image:", StringComparison.Ordinal)) return "no sprite bound for image " + why.Substring(6);
+            if (why != null && why.StartsWith("mirror: ", StringComparison.Ordinal)) return "figma value does not have the mirror field's shape: " + why.Substring(8);
             return "value cannot be written to this property";
         }
 
@@ -279,7 +288,7 @@ namespace F2U
         {
             var out_ = new HashSet<Leaf>();
             foreach (var l in leaves)
-                if (l.Unity != null && resolved.TryGetValue(l.Unity, out var o) && o is Transform t
+                if (!l.clear && l.Unity != null && resolved.TryGetValue(l.Unity, out var o) && o is Transform t
                     && Placed.TryGetValue(l.Property ?? "", out var k) && kindOf(l.FieldPath) == k)
                 {
                     scratch.Fact(t, l.Property, l.value, l.box);

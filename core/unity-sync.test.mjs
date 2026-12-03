@@ -167,6 +167,56 @@ test('κ sync regression (corpus U2): a write held back for a planned create is 
   } finally { w.done(); }
 });
 
+// Item 5, case-neutral: a mirror component's property has the name and shape of a Figma field, so
+// any field binds by a row naming it twice, and the value arrives as Figma has it. Nothing here is
+// about strokes: `zzFuture` stands for a field no code has heard of.
+const MIRROR = '514c65f340d84c17288acecd63342375';
+const mirrorW = (fileKey, extra) => world({ fileKey,
+  store: { [gidX(2, 'c'.repeat(32), 400)]: { comps: [{ cls: 224, object: '401' }, { cls: 114, object: '402', script: MIRROR }] } },
+  page: [nodeD('8:1', 'FRAME', 'Card', extra)] });
+const mirrorRows = (key, fields) => [[key, '', gidX(2, 'c'.repeat(32), 400), ''], ...fields.map(x => [key, x, `type:114:${MIRROR}`, x])];
+const byProp = k => Object.fromEntries(k.leaves.map(l => [l.pair[3], l.value]));
+
+test('κ sync (item 5): any Figma field binds to the mirror property of its name, and lands as Figma has it', () => {
+  const zzFuture = { mode: 'SOMETHING_NEW', stops: [{ at: 0.5, color: { r: 1, g: 0, b: 0, a: 1 } }], nested: { flag: true } };
+  const strokePaints = [{ type: 'GRADIENT_LINEAR', visible: true, opacity: 0.5, blendMode: 'MULTIPLY', color: { r: 0, g: 0, b: 1, a: 1 } }];
+  const w = mirrorW('M1', { zzFuture, strokePaints, strokeWeight: 3, strokeAlign: 'OFFSET' });
+  try {
+    const k = w.run('reconcile', [mirrorRows('M1;8:1', ['zzFuture', 'strokePaints', 'strokeWeight', 'strokeAlign'])]);
+    assert.deepEqual(k.faults.filter(x => x.kind === 'unencodable'), []);
+    assert.deepEqual(byProp(k), { zzFuture, strokePaints, strokeWeight: 3, strokeAlign: 'OFFSET' });
+    assert.ok(k.leaves.every(l => l.pair[2] === gidX(2, 'c'.repeat(32), 402)), 'every write lands on the mirror component');
+  } finally { w.done(); }
+});
+
+test('κ sync (item 5): with stroke.json before default.json, a stroke-only rectangle enables its Image', () => {
+  const table = name => JSON.parse(fs.readFileSync(new URL(`../unity/Templates/${name}.json`, import.meta.url), 'utf8')).pairs;
+  const IMG = 'fe87c0e1cc204ed48ad3b37840f39efc', KEY = 'M3;8:1', GO = gidX(2, 'c'.repeat(32), 400);
+  const at = rows => rows.filter(r => r[0] === 'RECTANGLE').map(r => [KEY, r[1], r[2], r[3]]);
+  const w = world({ fileKey: 'M3',
+    store: { [GO]: { comps: [{ cls: 224, object: '401' }, { cls: 114, object: '402', script: MIRROR }, { cls: 114, object: '403', script: IMG }] } },
+    page: [nodeD('8:1', 'RECTANGLE', 'Card', { fillPaints: [], strokeWeight: 2,
+      strokePaints: [{ type: 'SOLID', visible: true, opacity: 1, blendMode: 'NORMAL', color: { r: 1, g: 0, b: 0, a: 1 } }] })] });
+  try {
+    const enabled = tables => w.run('reconcile', tables).leaves.filter(l => l.pair[3] === 'm_Enabled').map(l => [l.declared[1], l.value]);
+    // The editor's chain puts a project's added tables before default.json.
+    assert.deepEqual(enabled([[[KEY, '', GO, ''], ...at(table('stroke'))], at(table('default'))]), [['drawn', true]]);
+    // Without it, the Image follows the fill alone (μ's paint codec decides from the layers).
+    assert.deepEqual(enabled([[[KEY, '', GO, '']], at(table('default'))]).map(x => x[0]), ['fillPaints']);
+  } finally { w.done(); }
+});
+
+test('κ sync: a planned write μ cannot encode is an unencodable fault, not a silent skip', () => {
+  const store = { [gidX(2, 'c'.repeat(32), 110)]: { comps: [{ cls: 224, object: '112' }, { cls: 114, object: '113', script: TMPG }] } };
+  const w = world({ fileKey: 'F5', store, page: [textD('7:2', 'hi', { fontName: { family: 'Nowhere', style: 'Bold' } })] });
+  try {
+    const k = w.run('reconcile', [[['F5;7:2', '', gidX(2, 'c'.repeat(32), 110), ''], ['F5;7:2', 'fontName', `type:114:${TMPG}`, 'm_fontAsset']]]);
+    assert.deepEqual(k.faults.filter(x => x.kind === 'unencodable').map(x => [x.source, x.field, x.property, x.missing]),
+      [['F5;7:2', 'fontName', 'm_fontAsset', 'font:Nowhere/Bold']]);
+    assert.ok(!k.leaves.some(l => l.declared[1] === 'fontName'));
+  } finally { w.done(); }
+});
+
 const SCENE = 'c'.repeat(32);
 const sceneW = (store, fileKey = 'S1') => world({ fileKey, store,
   page: [nodeD('7:1', 'FRAME', 'Panel', { children: [textD('7:2', 'hi')] })] });
@@ -594,5 +644,170 @@ test('κ preview: a paired node shows its counterpart; an excluded one is skippe
     const pairs = [[['P2;1:0', '', A, ''], ['P2;2:0', '', 'none', '']]];
     assert.equal(previewOf(w, 'reconcile', pairs, '1:0').paired, A);
     assert.equal(previewOf(w, 'reconcile', pairs, '2:0').skipped, true);
+  } finally { w.done(); }
+});
+
+// A library component bound to a hand-made prefab. The consuming document carries the master's copy
+// on its dependency canvas; the library document holds the master itself, in a component set.
+// Popup.prefab: Popup(100) → [Button(110) →] btn(120).
+const LIBP = 'a'.repeat(32), LIBH = 'b'.repeat(32);
+const libWorld = ({ wrapper }) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'f2u-lib-'));
+  const proj = path.join(dir, 'proj'), work = path.join(dir, 'work');
+  fs.mkdirSync(path.join(proj, 'Assets'), { recursive: true }); fs.mkdirSync(work);
+  const go = (id, name, father, kids) => goY({ id, name, rt: id + 1, father, children: kids });
+  fs.writeFileSync(path.join(proj, 'Assets', 'Popup.prefab'), [...YH, ...(wrapper
+    ? [go(100, 'Popup', 0, [111]), go(110, 'Button', 101, [121]), go(120, 'btn', 111, [])]
+    : [go(100, 'Popup', 0, [121]), go(120, 'btn', 101, [])])].join('\n') + '\n');
+  fs.writeFileSync(path.join(proj, 'Assets', 'Popup.prefab.meta'), `fileFormatVersion: 2\nguid: ${LIBP}\n`);
+  const master = () => nodeD('20:0', 'COMPONENT', 'Size=M', { componentKey: 'popk', children: [nodeD('5:1', 'FRAME', 'btn', { children: [textD('5:2', 'ok')] })] });
+  const consumer = path.join(dir, 'consumer.json'), library = path.join(dir, 'library.json');
+  fs.writeFileSync(consumer, JSON.stringify({ _origin: { fileKey: 'CONS' }, document: { id: '0:0', type: 'DOCUMENT', name: 'C', children: [
+    { id: '0:1', type: 'CANVAS', name: 'Page', children: [nodeD('1:0', 'FRAME', 'Screen', { children: [
+      nodeD('1:1', 'INSTANCE', 'Popup', { componentId: '20:0', children: [nodeD('I1:1;5:1', 'FRAME', 'btn', { children: [textD('I1:1;5:2', 'ok')] })] })] })] },
+    { id: '0:dependencies', type: 'CANVAS', name: 'Dependencies', internalOnly: true, children: [master()] }] },
+    components: { '20:0': { key: 'popk', name: 'Size=M', remote: true, componentSetId: '19:0' } }, componentSets: { '19:0': { key: 'popset', name: 'Popup' } } }));
+  fs.writeFileSync(library, JSON.stringify({ _origin: { fileKey: 'LIB' }, document: { id: '0:0', type: 'DOCUMENT', name: 'L', children: [
+    { id: '0:1', type: 'CANVAS', name: 'Lib', children: [nodeD('19:0', 'COMPONENT_SET', 'Popup', { key: 'popset', children: [master()] })] }] } }));
+  const root = gidX(1, LIBP, 100), btn = gidX(1, LIBP, 120);
+  const ask = (command, docs, rows, extra = {}) => {
+    const a = dispatch({ command, project: proj, work, docs, pairs: [rows], records: [], doc: 0, node: '1:0', refresh: true, ...extra });
+    assert.equal(a.ok, true, a.error);
+    return a;
+  };
+  const add = (docs, rows) => ask('add', docs, rows, { into: HOLDER_GID });
+  return { dir, proj, work, consumer, library, root, btn, ask, add, done: () => fs.rmSync(dir, { recursive: true, force: true }) };
+};
+const HOLDER_GID = 'GlobalObjectId_V1-2-00000000000000000000000000000000-0-0';
+const shape = a => a.added.map(x => [x.key, x.template ?? null]);
+const kinds = a => a.faults.map(x => `${x.kind}:${x.source}`).sort();
+
+test('κ add: an instance of a library component stays a template instance when the library document is loaded', () => {
+  const w = libWorld({ wrapper: false });
+  try {
+    const rows = [['popk', '', w.root, '']];
+    const alone = w.add([w.consumer], rows), both = w.add([w.consumer, w.library], rows);
+    assert.equal(alone.added.find(x => x.key === 'CONS;1:1')?.template, LIBP);
+    // The library's master sits in a component set: where a definition sits does not decide
+    // whether its instances are template instances.
+    assert.deepEqual(shape(both), shape(alone));
+    assert.deepEqual(kinds(both), kinds(alone));
+  } finally { w.done(); }
+});
+
+test('κ add: a master member with no counterpart is underived and plain, even when a target child has its name', () => {
+  const w = libWorld({ wrapper: false });
+  try {
+    for (const docs of [[w.consumer], [w.consumer, w.library]]) {
+      const a = w.add(docs, [['popk', '', w.root, '']]);
+      assert.deepEqual(shape(a).map(x => x[0]), ['CONS;1:0', 'CONS;1:1', 'CONS;1:1;5:1', 'CONS;1:1;5:2'], 'btn is not paired to the prefab child named btn');
+      assert.deepEqual(kinds(a), ['underived:CONS;1:1;5:1', 'underived:CONS;1:1;5:2']);
+      const p = w.ask('preview', docs, [['popk', '', w.root, '']]);
+      assert.deepEqual(kinds(p), kinds(a), 'preview shows the faults add will have');
+    }
+  } finally { w.done(); }
+});
+
+test('κ add: a master-member row binds through a target wrapper; the member is then part of the template', () => {
+  const w = libWorld({ wrapper: true });
+  try {
+    for (const docs of [[w.consumer], [w.consumer, w.library]]) {
+      const a = w.add(docs, [['popk', '', w.root, ''], ['popk/5:1', '', w.btn, '']]);
+      assert.deepEqual(shape(a), [['CONS;1:0', null], ['CONS;1:1', LIBP], ['CONS;1:1;5:2', null]], 'btn is the template copy of Popup/Button/btn');
+      // Lbl has no counterpart in btn: it is made, under btn's place in the new instance.
+      assert.deepEqual(kinds(a), ['underived:CONS;1:1;5:2']);
+      const inst = a.added.find(x => x.key === 'CONS;1:1');
+      const btn = inst.places.find(p => p.key === 'CONS;1:1;5:1');
+      assert.equal(btn?.source, w.btn, 'btn is found in the instance by the object it copies');
+      assert.equal(a.added.find(x => x.key === 'CONS;1:1;5:2').parent, btn.unity);
+    }
+  } finally { w.done(); }
+});
+
+test('κ sync: a record from an earlier fallback keeps its pairing; a member row added later reports the mismatch', () => {
+  const w = libWorld({ wrapper: true });
+  try {
+    fs.writeFileSync(path.join(w.proj, 'Assets', 'Host.prefab'), [...YH,
+      goY({ id: 500, name: 'Screen', rt: 501, children: [556] }), instY({ id: 555, src: LIBP, parent: 501, stripped: 556, strippedSrc: 101 }),
+      goY({ id: 600, name: 'btn', rt: 601, father: 556 })].join('\n') + '\n');
+    fs.writeFileSync(path.join(w.proj, 'Assets', 'Host.prefab.meta'), `fileFormatVersion: 2\nguid: ${LIBH}\n`);
+    const records = [['CONS;1:0', '', gidX(1, LIBH, 500), ''], ['CONS;1:1', '', gidX(1, LIBH, fold(['555', '100'])), ''], ['CONS;1:1;5:1', '', gidX(1, LIBH, 600), '']];
+    const sync = rows => {
+      const a = dispatch({ command: 'sync', project: w.proj, work: w.work, docs: [w.consumer], pairs: [rows], records, made: [], refresh: true });
+      assert.equal(a.ok, true, a.error);
+      return a;
+    };
+    for (const rows of [[['popk', '', w.root, '']], [['popk', '', w.root, ''], ['popk/5:1', '', w.btn, '']]]) {
+      const a = sync(rows);
+      assert.deepEqual(a.pairs.find(p => p[0] === 'CONS;1:1;5:1'), ['CONS;1:1;5:1', gidX(1, LIBH, 600), 'record'], 'the record is not clobbered');
+      assert.equal(a.faults.some(x => x.kind === 'mismatch' && x.source === 'CONS;1:1;5:1'), rows.length === 2);
+    }
+  } finally { w.done(); }
+});
+
+// Whether a planned copy is a prefab instance is a fact of its target alone (κ plans `from`; ρ says
+// what that object is), never of where its source sits.
+test('κ add: a create copying a prefab root is an instance of it; one copying an inner object is uninstantiable', () => {
+  const w = libWorld({ wrapper: false });
+  try {
+    const O = 'c'.repeat(32);
+    fs.writeFileSync(path.join(w.proj, 'Assets', 'Other.prefab'), [...YH, goY({ id: 300, name: 'Other', rt: 301, children: [311] }), goY({ id: 310, name: 'Inner', rt: 311, father: 301 })].join('\n') + '\n');
+    fs.writeFileSync(path.join(w.proj, 'Assets', 'Other.prefab.meta'), `fileFormatVersion: 2\nguid: ${O}\n`);
+    for (const docs of [[w.consumer], [w.consumer, w.library]]) {
+      const root = w.add(docs, [['popk', '', w.root, ''], ['popk/5:1', '', gidX(1, O, 300), '']]);
+      assert.equal(root.added.find(x => x.key === 'CONS;1:1;5:1')?.template, O, 'btn, bound to Other\'s root, is an instance of Other');
+      assert.ok(!kinds(root).some(k => k.startsWith('uninstantiable')));
+      const inner = w.add(docs, [['popk', '', w.root, ''], ['popk/5:1', '', gidX(1, O, 310), '']]);
+      assert.equal(inner.added.find(x => x.key === 'CONS;1:1;5:1')?.template, undefined);
+      assert.ok(kinds(inner).includes('uninstantiable:CONS;1:1;5:1'), 'an inner prefab object cannot be instantiated: reported, not silently plain');
+    }
+  } finally { w.done(); }
+});
+
+test('λ (Aλ2): a field the adapter omits at one value reads back as that value, and only where the node has it', async () => {
+  const { cellsOf, PRINTED_UNLESS } = await import('../frontend/figma/figma.mjs');
+  const src = fs.readFileSync(new URL('../figma-adapter/plugin/src/export-doc.mjs', import.meta.url), 'utf8');
+  // Every print guarded by its own value: `d.x = true` (absent means false), `….length) d.x =` (absent means empty).
+  const guarded = new Set([...src.matchAll(/d\.(\w+) = true;/g), ...src.matchAll(/\.length\) d\.(\w+) = /g)].map(m => m[1]));
+  assert.ok(guarded.size >= 4, `vacuous: ${[...guarded]}`);
+  const table = new Map(PRINTED_UNLESS.map(([k, v, g]) => [k, { v, g }]));
+  for (const k of guarded) assert.ok(table.has(k), `${k} is printed only away from one value, but λ does not read its absence back`);
+  const at = (node, k) => cellsOf({ id: '1:1', type: 'X', ...node }).find(c => c.path === k);
+  for (const [k, { v, g }] of table) {
+    assert.deepEqual(at({ [g]: 1 }, k)?.v, v, `${k} absent beside ${g}`);
+    assert.deepEqual(at({ [g]: 1, [k]: 'given' }, k)?.v, 'given', `${k} given`);
+    if (g !== 'name') assert.equal(at({}, k), undefined, `${k} invented on a node without ${g}`);
+  }
+});
+
+test('λ (Aλ1): a component name reads back through its token, whatever the token holds', async () => {
+  const { componentName, relOf } = await import('../shell/model.mjs');
+  const tokens = ['k1', '~doc/20:1', '~a/b/c', 'set/x'], rels = ['', '30:1', '30:1;31:2', 'a/b'];
+  for (const t of tokens) for (const r of rels) assert.equal(relOf({ key: componentName(t, r), token: t }), r, `${t} ${r}`);
+  assert.equal(relOf({ key: 'other/30:1', token: 'k1' }), null, 'a name under another token is not this one\'s');
+});
+
+test('μ clear: a planned clear reverts an instance member\'s override, and is a fault on an object that inherits nothing', async () => {
+  const { contextOf } = await import('../shell/context.mjs');
+  const { planOf, leavesOf } = await import('../shell/unity-sync.mjs');
+  const w = libWorld({ wrapper: true });
+  try {
+    fs.writeFileSync(path.join(w.proj, 'Assets', 'Host.prefab'), [...YH,
+      goY({ id: 500, name: 'Screen', rt: 501, children: [556] }), instY({ id: 555, src: LIBP, parent: 501, stripped: 556, strippedSrc: 101 })].join('\n') + '\n');
+    fs.writeFileSync(path.join(w.proj, 'Assets', 'Host.prefab.meta'), `fileFormatVersion: 2\nguid: ${LIBH}\n`);
+    const screen = gidX(1, LIBH, 500), inst = gidX(1, LIBH, fold(['555', '100']));
+    const records = [['CONS;1:0', '', screen, ''], ['CONS;1:1', '', inst, '']];
+    const rows = [['popk', '', w.root, ''], ['CONS;1:0', 'name', screen, 'm_Name'], ['CONS;1:1', 'name', inst, 'm_Name']];
+    const ctx = contextOf({ project: w.proj, work: w.work, docs: [w.consumer], pairs: [rows], records, made: [], refresh: true });
+    const planned = planOf(ctx, null, true);
+    // λ emits no unset today; turn the planned writes of `name` into clears.
+    const mine = planned.out.plan.puts.filter(p => p.attr === 'm_Name' && [screen, inst].includes(p.target.node));
+    assert.equal(mine.length, 2, 'both writes are planned');
+    planned.out.plan.puts = planned.out.plan.puts.filter(p => !mine.includes(p));
+    planned.out.plan.clears.push(...mine.map(({ target, attr, by }) => ({ target, attr, by })));
+    const l = leavesOf(ctx, true, planned);
+    assert.deepEqual(l.leaves.filter(x => x.clear).map(x => x.pair[2]), [inst], 'the instance\'s override is cleared');
+    assert.ok(l.unencodable.some(f => f.kind === 'unlowered-clear' && f.target === screen), 'Screen inherits nothing: a fault');
+    assert.equal(l.ledger.leaf + l.ledger.awaits + l.ledger.fault, planned.out.plan.puts.length + planned.out.plan.clears.length, 'the ledger balances');
   } finally { w.done(); }
 });

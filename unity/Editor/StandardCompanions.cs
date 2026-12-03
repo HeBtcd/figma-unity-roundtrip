@@ -431,6 +431,25 @@ namespace F2U
         public void CollectWrites(RoundtripNodeContext ctx, List<RoundtripWrite> writes) { }
     }
 
+    // Every IFigmaMirror component (unity/Runtime/FigmaMirror.cs): a Figma value lands by its
+    // structure alone (Mirror.cs). No mirror component needs code here.
+    sealed class MirrorCompanion : IRoundtripCompanion
+    {
+        public bool AppliesTo(Object target) => target is IFigmaMirror;
+
+        public bool? Accepts(string figmaKind, Object target, string propertyPath, SerializedProperty prop) => true;
+
+        public bool TryConvert(string figmaKind, object figmaValue, Object target, string propertyPath, SerializedProperty prop, out string reason)
+        {
+            var errors = Mirror.Write(new Apply.PropertySlot(prop), figmaValue, propertyPath);
+            reason = errors.Count == 0 ? null : "mirror: " + string.Join("; ", errors);
+            return errors.Count == 0;
+        }
+
+        public void CollectLocks(Object target, IReadOnlyDictionary<string, object> nodeFacts, HashSet<string> lockedProperties) { }
+        public void CollectWrites(RoundtripNodeContext ctx, List<RoundtripWrite> writes) { }
+    }
+
     sealed class LayoutGroupCompanion : IRoundtripCompanion
     {
         static readonly PropertyInfo DrivenProps =

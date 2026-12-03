@@ -642,7 +642,7 @@ namespace F2U
         {
             var n = SelectedNode();
             if (n == null || !foldState.CanGenerate) return;
-            var asset = await actions.GeneratePrefab(n);
+            var asset = await actions.GeneratePrefab(n, into: foldState.FindNode(n.parent)?.unity);
             if (asset is GameObject genGo)
             {
                 var gid = Apply.Gid(genGo);
@@ -719,7 +719,7 @@ namespace F2U
             var n = foldState.FindNode(keyOrId)
                 ?? foldState.Nodes.FirstOrDefault(x => x.names.Contains(keyOrId));
             if (n == null) return "no node " + keyOrId;
-            _ = actions.GeneratePrefab(n, folder);
+            _ = actions.GeneratePrefab(n, folder, foldState.FindNode(n.parent)?.unity);
             return null;
         }
 

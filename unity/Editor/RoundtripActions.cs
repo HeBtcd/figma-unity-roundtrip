@@ -167,7 +167,7 @@ namespace F2U
             return tcs.Task;
         }
 
-        public async Task<Object> GeneratePrefab(TreeNode n, string folder = null)
+        public async Task<Object> GeneratePrefab(TreeNode n, string folder = null, string into = null)
         {
             using var hold = RoundtripWindow.Hold();
             if (n == null || string.IsNullOrEmpty(w.CurrentDoc)) return null;
@@ -177,7 +177,8 @@ namespace F2U
             Undo.IncrementCurrentGroup();
             var group = Undo.GetCurrentGroup();
             var made = new List<Object>();
-            await GenerateOne(0, n.id, n.name, made, new HashSet<string>(), folder ?? RoundtripSettings.Generated);
+            if (into != null) await GenerateInto(0, n.id, n.name, into, made);
+            else await GenerateOne(0, n.id, n.name, made, new HashSet<string>(), folder ?? RoundtripSettings.Generated);
             if (made.Count == 0) return null;
             w.SweepDead();
             busy.SetLabel("Syncing");
@@ -207,6 +208,13 @@ namespace F2U
                 Debug.LogException(e);
                 onError?.Invoke("Sync failed: " + e.Message);
             }
+        }
+
+        static string UnrenderedReport(List<(string why, Leaf leaf)> unrendered)
+        {
+            if (unrendered.Count == 0) return null;
+            return "Roundtrip sync: " + unrendered.Count + " value(s) written but not rendered\n"
+                + string.Join("\n", unrendered.Select(u => "  " + u.leaf.Unity + ": " + u.why));
         }
 
         static string DroppedReport(List<(string why, Leaf leaf)> dropped)
@@ -304,6 +312,8 @@ namespace F2U
                 var writtenLeaves = new HashSet<Leaf>();
                 var dropped = new List<(string why, Leaf leaf)>();
                 var dynamicChecks = new List<(Object target, string path, object pre)>();
+                var clears = new List<(Object target, string path, Leaf leaf)>();
+                var cleared = 0;
                 using (var scratch = new Land.Scratch())
                 {
                     var placed = Land.Materialize(leaves, figmaKindOf, resolved, scratch, factsByNode);
@@ -327,6 +337,7 @@ namespace F2U
                             if (last != null) batch.Flush(last);
                             last = t;
                         }
+                        if (r.clear) { clears.Add((o, l.Property, l)); continue; }
                         var p = batch.Find(l.Unity, l.Property);
                         if (p == null) { dropped.Add(("no writable property", l)); continue; }
                         preWrite[l] = Apply.Read(p);
@@ -364,6 +375,16 @@ namespace F2U
 
                 batch.Done();
                 ApplyOverrides(overrideWrites);
+                RevertOverrides(clears.Select(c => (c.target, c.path)).ToList());
+                foreach (var (target, path, leaf) in clears)
+                    if (Apply.IsOverridden(target, path)) dropped.Add(("clear did not take", leaf));
+                    else cleared++;
+
+                // A mirror component renders nothing it cannot render exactly, and says what.
+                var unrendered = new List<(string why, Leaf leaf)>();
+                foreach (var g in leaves.GroupBy(l => (l.resolution as Land.LandedResolution)?.target).Where(g => g.Key is IFigmaMirror))
+                    foreach (var why in ((IFigmaMirror)g.Key).Unsupported())
+                        unrendered.Add((why, g.First()));
 
                 foreach (var l in writtenLeaves.ToList())
                 {
@@ -372,7 +393,7 @@ namespace F2U
                     var now = rp != null ? Apply.Read(rp) : null;
                     if (Json.Write(now) == Json.Write(preWrite[l])) { writtenLeaves.Remove(l); dropped.Add(("write did not take", l)); }
                 }
-                faultReport = string.Join("\n", new[] { faultReport, DroppedReport(dropped) }.Where(x => x != null));
+                faultReport = string.Join("\n", new[] { faultReport, DroppedReport(dropped), UnrenderedReport(unrendered) }.Where(x => x != null));
                 if (faultReport.Length == 0) faultReport = null;
 
                 var dynamicChanged = 0;
@@ -383,7 +404,7 @@ namespace F2U
                     if (Json.Write(now) != Json.Write(pre)) dynamicChanged++;
                 }
 
-                var passWritten = writtenLeaves.Count + dynamicChanged;
+                var passWritten = writtenLeaves.Count + dynamicChanged + cleared;
                 trace.Mark("write-summary", pass, passWritten);
 
                 if (passUndo)
@@ -404,30 +425,100 @@ namespace F2U
             return allPassesUsedUndo;
         }
 
-        async Task<Dictionary<string, object>> GenerateOne(int doc, string id, string name, List<Object> made, HashSet<string> seen, string folder)
+        // A node whose parent already has a counterpart is made under that counterpart, where κ plans it
+        // (Ax5), in its scene or in its prefab; any other node is made as a new prefab.
+        async Task<Dictionary<string, object>> GenerateInto(int doc, string id, string name, string into, List<Object> made)
+        {
+            var target = Apply.Resolve(into) as GameObject;
+            if (target == null) throw new InvalidOperationException($"{name}: its parent's counterpart {into} does not exist");
+            var (answer, recordsFile, recordsText) = await AskAdd(doc, id, name, into, made.Count > 0);
+            if (recordsText == null) return answer;
+
+            if (!EditorUtility.IsPersistent(target))
+            {
+                var content = Apply.Add(answer, recordsText, target.transform, out var objects, out var kernels, out var problem);
+                if (objects.Count == 0) throw new InvalidOperationException(problem ?? "add failed");
+                if (problem != null) Debug.LogWarning($"add {name}:\n{problem}");
+                foreach (var o in objects.Where(o => o.transform.parent == null || !objects.Contains(o.transform.parent.gameObject)))
+                    Undo.RegisterCreatedObjectUndo(o, "Roundtrip Generate");
+                UnityEditor.SceneManagement.EditorSceneManager.MarkSceneDirty(target.scene);
+                var places = Apply.Placeholders(objects, kernels);
+                w.Change("Roundtrip Generate", recordsFile, Apply.ToScene(content, places), made: places.Select(p => (GameObject)p.part).ToList());
+                made.Add(objects[0]);
+                return answer;
+            }
+
+            // In a prefab: edit its contents, save, and give each new object the id it has in the asset.
+            var path = AssetDatabase.GetAssetPath(target);
+            var before = File.ReadAllText(path);
+            var assetRoot = AssetDatabase.LoadAssetAtPath<GameObject>(path);
+            var contents = PrefabUtility.LoadPrefabContents(path);
+            string text;
+            List<int[]> at;
+            List<string> ids;
+            try
+            {
+                var host = Apply.Counterpart(assetRoot.transform, target.transform, contents.transform);
+                if (host == null) throw new InvalidOperationException($"{name}: {into} was not found in {path}");
+                text = Apply.Add(answer, recordsText, host, out var objects, out var kernels, out var problem, new Dictionary<string, GameObject> { [into] = host.gameObject });
+                if (objects.Count == 0) throw new InvalidOperationException(problem ?? "add failed");
+                if (problem != null) Debug.LogWarning($"add {name}:\n{problem}");
+                at = objects.Select(o => PathOf(contents.transform, o.transform)).ToList();
+                ids = kernels;
+                PrefabUtility.SaveAsPrefabAsset(contents, path);
+            }
+            finally { PrefabUtility.UnloadPrefabContents(contents); }
+            assetRoot = AssetDatabase.LoadAssetAtPath<GameObject>(path);
+            for (var i = 0; i < at.Count; i++)
+            {
+                var o = Walk(assetRoot.transform, at[i]);
+                if (o != null && ids[i] != null) text = text.Replace("\"" + ids[i] + "\"", "\"" + Apply.Gid(o.gameObject) + "\"");
+            }
+            w.Change("Roundtrip Generate", path, File.ReadAllText(path), before: before);
+            w.Change("Roundtrip Generate", recordsFile, text);
+            made.Add(assetRoot);
+            return answer;
+        }
+
+        static int[] PathOf(Transform root, Transform t)
+        {
+            var path = new List<int>();
+            for (; t != null && t != root; t = t.parent) path.Insert(0, t.GetSiblingIndex());
+            return path.ToArray();
+        }
+
+        static Transform Walk(Transform root, int[] path)
+        {
+            var t = root;
+            foreach (var i in path) { if (i >= t.childCount) return null; t = t.GetChild(i); }
+            return t;
+        }
+
+        // One add request, whatever the generation goes into: the answer, and the records file with the
+        // answer's records merged in (null when the answer makes nothing).
+        async Task<(Dictionary<string, object> answer, string recordsFile, string recordsText)> AskAdd(int doc, string id, string name, string into, bool refresh)
         {
             var docs = w.KernelDocs();
             var docPath = doc >= 0 && doc < docs.Count ? docs[doc] as string : w.CurrentDoc;
             var recordsFile = RoundtripSettings.RecordsFile(docPath);
-            var ask = new Dictionary<string, object>
-            {
-                ["doc"] = (double)doc,
-                ["node"] = id,
-                ["into"] = Apply.Holder,
-                ["refresh"] = made.Count > 0,
-            };
+            var ask = new Dictionary<string, object> { ["doc"] = (double)doc, ["node"] = id, ["into"] = into, ["refresh"] = refresh };
             RoundtripWindow.LogGesture("add", ask);
             var answer = Checked(await Kernel.Run("add", reqFactory(ask)));
-            if (!answer.At("ok").Flag()) return null;
+            if (!answer.At("ok").Flag()) return (null, recordsFile, null);
             var addFaults = FaultReport.Of(answer, "add " + name);
             if (addFaults != null) Debug.LogWarning(addFaults);
-            if (answer.At("added").Arr().Count == 0) return answer;
-
+            if (answer.At("added").Arr().Count == 0) return (answer, recordsFile, null);
             var records = w.RowsAt(recordsFile);
             var fresh = answer.At("records").Arr().Select(r => r.Arr()).Where(r => r.Count == 4).ToList();
             records.RemoveAll(r => fresh.Any(f => SameSlot(r, f)));
             records.AddRange(fresh);
-            var recordsText = Workspace.PairsText(records, Workspace.TableOf(w.TextOf(recordsFile)));
+            return (answer, recordsFile, Workspace.PairsText(records, Workspace.TableOf(w.TextOf(recordsFile))));
+        }
+
+        async Task<Dictionary<string, object>> GenerateOne(int doc, string id, string name, List<Object> made, HashSet<string> seen, string folder)
+        {
+            var (answer, recordsFile, recordsText) = await AskAdd(doc, id, name, Apply.Holder, made.Count > 0);
+            if (recordsText == null) return answer;
 
             var holder = new GameObject(name);
             var content = Apply.Add(answer, recordsText, holder.transform, out var objects, out var kernels, out var problem);
@@ -436,6 +527,7 @@ namespace F2U
                 Object.DestroyImmediate(holder);
                 throw new InvalidOperationException(problem ?? "add failed");
             }
+            if (problem != null) Debug.LogWarning($"add {name}:\n{problem}");
 
             var dir = folder ?? RoundtripSettings.Generated;
             var newFolders = new List<string>();
@@ -500,6 +592,20 @@ namespace F2U
                 case SerializedPropertyType.Rect: return p.rectValue;
                 case SerializedPropertyType.ObjectReference: return p.objectReferenceValue;
                 default: return null;
+            }
+        }
+
+// Remove the property modifications at `path` (and under it) from each target's prefab instance, so
+        // it takes its source's value again: the lowering of a cleared value.
+        static void RevertOverrides(List<(Object target, string path)> clears)
+        {
+            foreach (var g in clears.Where(c => c.target != null).GroupBy(c => PrefabUtility.GetPrefabInstanceHandle(c.target)))
+            {
+                if (g.Key == null) continue;
+                var drop = g.Select(c => (source: PrefabUtility.GetCorrespondingObjectFromSource(c.target), c.path)).Where(x => x.source != null).ToList();
+                var mods = PrefabUtility.GetPropertyModifications(g.Key) ?? Array.Empty<PropertyModification>();
+                var kept = mods.Where(m => !drop.Any(x => m.target == x.source && Apply.Under(m.propertyPath, x.path))).ToArray();
+                if (kept.Length != mods.Length) PrefabUtility.SetPropertyModifications(g.Key, kept);
             }
         }
 

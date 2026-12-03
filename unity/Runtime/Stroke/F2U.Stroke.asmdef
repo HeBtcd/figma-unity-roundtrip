@@ -1,0 +1,22 @@
+{
+  "name": "F2U.Stroke",
+  "rootNamespace": "F2U",
+  "references": [
+    "F2U.Runtime",
+    "UnityEngine.UI",
+    "LiveGraph"
+  ],
+  "includePlatforms": [],
+  "excludePlatforms": [],
+  "autoReferenced": true,
+  "defineConstraints": [
+    "F2U_LIVE_GRAPH"
+  ],
+  "versionDefines": [
+    {
+      "name": "com.roundtrip.live-graph",
+      "expression": "0.1.0",
+      "define": "F2U_LIVE_GRAPH"
+    }
+  ]
+}

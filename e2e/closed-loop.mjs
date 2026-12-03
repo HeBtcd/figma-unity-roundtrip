@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { loadPrefab, IMAGE_SCRIPT, TMP_SCRIPT } from './prefab-file.mjs';
+import { ensurePinnedTool } from './tool-pins.mjs';
 
 const E2E = path.resolve(fileURLToPath(new URL('.', import.meta.url)));
 const ROOT = path.resolve(E2E, '..');
@@ -79,6 +80,7 @@ const elementFacts = () => elements.map(e => ({
 
 export class SimulatorDriver {
   static build() {
+    ensurePinnedTool('unity-editor-simulator');
     const project = path.join(E2E, 'simulator-driver', 'SimulatorDriver.csproj');
     const run = spawnSync('dotnet', ['build', project, '-c', 'Release', '--nologo'], { cwd: ROOT, encoding: 'utf8' });
     if (run.error) throw run.error;

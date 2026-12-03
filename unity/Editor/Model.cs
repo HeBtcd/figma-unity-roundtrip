@@ -161,6 +161,8 @@ namespace F2U
         public string at;
         public object value;
         public List<object> box;
+        // Remove the override instead of writing: the object takes the value it derives (Ax7 unset).
+        public bool clear;
         public LeafResolution resolution { get; set; }
         public string Key => pair[0].Str();
         public string FieldPath => pair[1].Str();
@@ -174,6 +176,7 @@ namespace F2U
             at = v.At("at").Str(),
             value = v.At("value"),
             box = v.At("box") as List<object>,
+            clear = v.At("clear") is bool c && c,
         };
     }
 
@@ -220,7 +223,7 @@ namespace F2U
         {
             ["bad-row"] = "rule row refused",
             ["bad-record"] = "records row refused",
-            ["underived"] = "Figma member has no counterpart in the prefab; planned as a plain object",
+            ["underived"] = "Figma member has no counterpart in the prefab; planned as a plain object (a row for its component member key binds it)",
             ["ambiguous"] = "several Unity objects could match; nothing was paired",
             ["conflict"] = "rules of equal rank disagree; nothing was written or paired",
             ["stale"] = "a record points elsewhere than the current pairing",
@@ -229,6 +232,20 @@ namespace F2U
             ["missing-target"] = "a rule or record names a Unity object that does not exist",
             ["awaits-create"] = "has no Unity object yet; Generate creates it",
             ["unplaced"] = "has no Unity object and no parent to create it under",
+            ["unplaceable"] = "planned under an existing object that this generation does not write into; not created",
+            ["uninstantiable"] = "its counterpart is an inner object of a prefab, which cannot be instantiated; planned as a plain object",
+            ["undeclared"] = "a planned write matches no row at the property it writes; not written",
+            ["unlowered-clear"] = "a value is no longer set, but its object derives from nothing to take a value from; left as it is",
+            ["unpaired-ref"] = "a value refers to a Figma node that has no Unity object; not written",
+            ["dead-target"] = "a rule names a Unity object that does not exist",
+            ["orphan"] = "a record names a Unity object that no longer exists",
+            ["cyclic-derivation"] = "objects derive from each other in a cycle; that derivation is ignored",
+            ["dangling-derivation"] = "an object derives from one that is not loaded",
+            ["dangling"] = "an object's parent is not loaded",
+            ["unreachable"] = "an object is not under any root",
+            ["duplicate"] = "two objects share one id; neither is used",
+            ["malformed"] = "input that is not well-formed was ignored",
+            ["unencodable"] = "the Figma value has no Unity encoding (e.g. no font row); not written",
         };
 
         public static string Of(Dictionary<string, object> answer, string command)

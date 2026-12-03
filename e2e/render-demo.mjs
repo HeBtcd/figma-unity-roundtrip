@@ -5,6 +5,7 @@ import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { runClosedLoop, assertClosedLoop } from './closed-loop.mjs';
+import { ensurePinnedTool } from './tool-pins.mjs';
 
 const E2E = path.resolve(fileURLToPath(new URL('.', import.meta.url)));
 const ROOT = path.resolve(E2E, '..');
@@ -24,13 +25,15 @@ if (!(args.length === 0 || (args.length === 2 && args[0] === '--out-dir'))) {
   throw new Error('usage: node e2e/render-demo.mjs [--out-dir media/closed-loop]');
 }
 const outDir = path.resolve(ROOT, args[1] ?? 'media/closed-loop');
-const stylusRoot = path.join(ROOT, 'stylus');
+const stylusRoot = ensurePinnedTool('stylus');
+const simulatorRoot = ensurePinnedTool('unity-editor-simulator');
 const adapter = path.join(stylusRoot, 'adapters', 'walk-to-stylus', 'bin', 'walk-to-stylus.mjs');
 const stylus = process.env.STYLUS_BIN ?? path.join(stylusRoot, 'target', 'release', process.platform === 'win32' ? 'stylus.exe' : 'stylus');
-for (const required of [adapter, stylus]) {
-  if (!fs.existsSync(required)) {
-    throw new Error(`missing ${required}; build the pinned stylus submodule with: cargo build --release --locked --manifest-path stylus/Cargo.toml`);
-  }
+if (!fs.existsSync(stylus)) {
+  run('cargo', ['build', '--release', '--locked', '--manifest-path', path.join(stylusRoot, 'Cargo.toml')]);
+}
+if (!fs.existsSync(adapter) || !fs.existsSync(stylus)) {
+  throw new Error(`pinned stylus tool is incomplete at ${stylusRoot}`);
 }
 
 fs.rmSync(outDir, { recursive: true, force: true });
@@ -78,7 +81,7 @@ try {
       generatedBy: 'node e2e/render-demo.mjs',
       truthfulSubstitute: 'headless file-backed editor driven through unity-editor-simulator kernel decisions; not a real Unity Editor host',
       pins: {
-        'unity-editor-simulator': gitHead(path.join(ROOT, 'unity-editor-simulator')),
+        'unity-editor-simulator': gitHead(simulatorRoot),
         stylus: gitHead(stylusRoot),
       },
       structuralDigest: result.digestAfterThird,

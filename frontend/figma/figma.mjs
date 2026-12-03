@@ -33,6 +33,7 @@ export const DECLARATIONS = {
   'paddingBottom': 'px.top',
   'cornerRadius': 'px.width',
   'rectangleCornerRadii': 'any',
+  'drawn': 'bool',
 };
 
 const LAYER = /^fillPaints\.\d+$/;
@@ -93,8 +94,38 @@ export function cellsOf(node) {
     const segs = styledRuns(node.styledTextSegments, node);
     if (segs) put('styledTextSegments', segs);
   }
+  if (Array.isArray(node.fillPaints) || Array.isArray(node.strokePaints)) put('drawn', drawn(node));
+  // The adapter prints these fields only when they differ from one value. Where a field of the same
+  // group was printed (so the node has the field), its absence reads back as that value.
+  for (const [k, v, group] of PRINTED_UNLESS) if (node[k] === undefined && node[group] !== undefined) put(k, structuredClone(v));
+  // Every other field of the node, under its Figma name and as Figma encodes it, so any field can
+  // bind to a property of the same name and shape (μ's structural map) without a change here.
+  const done = new Set(out.map(c => c.path.split('.')[0]));
+  for (const k of Object.keys(node).sort())
+    if (!STRUCTURE.has(k) && !done.has(k)) put(k, node[k]);
   return out;
 }
+
+// [field, the value at which the adapter omits it, a field printed whenever the node has it]
+// (figma-adapter/plugin/src/export-doc.mjs). Read back, not assumed: core/unity-sync.test.mjs checks
+// this table against every print in that file that is guarded by the value.
+export const PRINTED_UNLESS = [
+  ['locked', false, 'name'],
+  ['borderStrokeWeightsIndependent', false, 'strokeWeight'],
+  ['dashPattern', [], 'strokePaints'],
+  ['rectangleCornerRadiiIndependent', false, 'cornerRadius'],
+  ['symbolData', { symbolOverrides: [] }, 'componentId'],
+];
+
+// The tree itself, not a field of a node.
+const STRUCTURE = new Set(['id', 'type', 'children']);
+
+// Whether the node paints anything of its own: a visible fill, or a visible stroke of some weight.
+const shows = ps => Array.isArray(ps) && ps.some(p => p && p.visible !== false);
+const drawn = node => shows(node.fillPaints) || (shows(node.strokePaints)
+  && (node.borderStrokeWeightsIndependent === true
+    ? [node.borderTopWeight, node.borderRightWeight, node.borderBottomWeight, node.borderLeftWeight].some(w => w > 0)
+    : node.strokeWeight > 0));
 
 const WIRE = { fills: 'fillPaints' };
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);

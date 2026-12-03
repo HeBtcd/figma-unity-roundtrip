@@ -46,3 +46,24 @@ test('a hand-paired object is not owned: no record and not made, so generic type
     assert.deepEqual(w.typeWrites({ pairs: [[typeRow]], made: [OBJ] }), []);
   } finally { w.done(); }
 });
+
+test('κ place row: a node whose parent has no counterpart is created under the place it names', async () => {
+  const { reconcile } = await import('../core/reconcile.mjs');
+  const S = { nodes: [
+    { id: 'r', parent: null, names: [{ key: 'r', reach: 'spec' }] },
+    { id: 'x', parent: 'r', names: [{ key: 'x', reach: 'spec' }] },
+    { id: 'y', parent: 'x', names: [{ key: 'y', reach: 'spec' }] },
+    { id: 'p', parent: null, names: [{ key: 'p', reach: 'spec' }] },
+    { id: 'z', parent: 'p', names: [{ key: 'z', reach: 'spec' }] },
+  ] };
+  const T = { nodes: [{ id: 'T' }, { id: 'P' }] };
+  const out = reconcile(S, T, [[['x', '', '^T', ''], ['p', '', '=P', ''], ['z', '', '^T', '']]], { records: [] });
+  const c = Object.fromEntries(out.plan.creates.map(c => [c.seed, c.parent]));
+  assert.deepEqual(c.x, { node: 'T' }, 'x is placed under T');
+  assert.deepEqual(c.y, { seed: 'x' }, 'its subtree follows it');
+  assert.ok(out.faults.some(f => f.kind === 'unplaced' && f.source === 'r'), 'its unplaced parent is still reported');
+  assert.equal(c.z, undefined, 'a place other than its parent\'s counterpart is not taken');
+  assert.ok(out.faults.some(f => f.kind === 'conflict' && f.source === 'z'), 'and is a conflict');
+  const dead = reconcile(S, { nodes: [], complete: true }, [[['x', '', '^T', '']]], { records: [] });
+  assert.ok(dead.faults.some(f => f.kind === 'dead-target' && f.source === 'x'), 'a place that does not exist is a fault');
+});

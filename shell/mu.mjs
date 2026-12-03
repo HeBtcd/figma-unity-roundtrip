@@ -1,6 +1,6 @@
 import { cellsOf, kindOf } from '../frontend/figma/figma.mjs';
 import { valueOf } from '../backend/unity/value.mjs';
-import { parseGid, gidOf, GID_FILE, GID_REF, parseType, parentOf } from '../backend/unity/unityfile.mjs';
+import { parseGid, gidOf, GID_FILE, GID_REF, parentOf } from '../backend/unity/unityfile.mjs';
 import { fold } from '../backend/unity/ids.mjs';
 import { rowsAt, whole } from './context.mjs';
 
@@ -128,41 +128,10 @@ export const valueAt = (ctx, e, field, target, cells = new Map(cellsOf(e.node).m
   const own = field.startsWith('transform.') ? composed(ctx, e, target, cells) : cells;
   const v = valueOf(kindOf(field), own.get(field), assets(ctx, e, own));
   if (v.missing === undefined) out.value = v.v;
+  else out.missing = v.missing;
   const box = /^(transform|size)\./.test(field) ? frameOf(ctx, e, target).x?.node.size : null;
   if (box) out.box = [box.x, box.y];
   return out;
-};
-
-export const previewLeaves = (ctx, d, added, into, rowsOf) => {
-  for (const a of added) {
-    if (!ctx.objectsOf.has(a.unity)) ctx.objectsOf.set(a.unity, []);
-    ctx.objectsOf.get(a.unity).push(a.key);
-    ctx.held[a.unity] = { parent: a.parent };
-  }
-  const leaves = [];
-  for (let i = 0; i < added.length; i++) {
-    const a = added[i];
-    if (a.template || a.copy) continue;
-    const e = d.index.byId.get(a.id);
-    if (!e) continue;
-    const cells = new Map(cellsOf(e.node).map(x => [x.path, x.v]));
-    for (const { field, type, property } of rowsOf(a, e)) {
-      if (!parseType(type) || !cells.has(field)) continue;
-      const own = field.startsWith('transform.') ? composed(ctx, e, a.unity, cells) : cells;
-      if (a.parent === into && field.startsWith('transform.')) {
-        own.set('transform.m02', 0);
-        own.set('transform.m12', 0);
-      }
-      const v = valueOf(kindOf(field), own.get(field), assets(ctx, e, own));
-      if (v.missing !== undefined || v.v === undefined) continue;
-      const box = /^(transform|size)\./.test(field) ? frameOf(ctx, e, a.unity).x?.node.size : null;
-      leaves.push({
-        index: i, type, field, property, value: v.v,
-        ...(box ? { box: [box.x, box.y] } : {}),
-      });
-    }
-  }
-  return leaves;
 };
 
 const refsOf = (ctx, e, c, cells) => {

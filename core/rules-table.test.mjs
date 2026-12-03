@@ -98,3 +98,22 @@ test('SPEC 4.2: checked-in formatting is one row per line at four-space indent',
   assert.equal(rowLines.length, rows.length, 'each pair row should occupy one four-space-indented line');
   assert.ok(rowLines.every(line => /^\s{4}\[".*"\],?$/.test(line)), 'row lines do not match canonical indentation');
 });
+
+// unity/Templates/stroke.json: the opt-in table binding rectangle strokes to F2U.FigmaStroke, a
+// mirror component (needs the live-graph package). A project adds it to its rule list.
+const strokeText = fs.readFileSync(path.join(root, '..', 'unity', 'Templates', 'stroke.json'), 'utf8');
+const strokeRows = JSON.parse(strokeText).pairs;
+const MIRRORS = ['type:114:514c65f340d84c17288acecd63342375'];
+
+test('item 5: every row onto a mirror component names the Figma field as its property', () => {
+  const onto = strokeRows.filter(r => MIRRORS.includes(r[2]) && r[1] !== '');
+  assert.ok(onto.length > 0, 'no mirror rows');
+  for (const r of onto) assert.equal(r[3], r[1], JSON.stringify(r));
+});
+
+test('item 5: stroke.json is a serialized rule table, and no default row targets a mirror', () => {
+  assert.deepEqual([...strokeRows].sort(cmpRow), strokeRows);
+  assert.equal(new Set(strokeRows.map(r => JSON.stringify(r))).size, strokeRows.length);
+  assert.ok(!strokeText.startsWith('﻿'));
+  assert.deepEqual(rows.filter(r => MIRRORS.includes(r[2])), [], 'default.json must not need the live-graph package');
+});

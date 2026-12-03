@@ -15,14 +15,20 @@ const scopeOf = (node, outer) => {
   return own === null ? outer : [...outer, { token: own, addr: node.address, node }];
 };
 
+// A component name: its token, or `token/rel` for a member at relative path `rel`. A token may itself
+// contain '/' (an unpublished component's is `~doc/id`), so a name is read back through the token
+// it carries, never by splitting. relOf(componentName(t, r), t) = r.
+export const componentName = (token, rel) => (rel === '' ? token : `${token}/${rel}`);
+export const relOf = n => n.key === n.token ? '' : n.key.startsWith(`${n.token}/`) ? n.key.slice(n.token.length + 1) : null;
+
 const namesOf = (node, scope) => {
   if (scope.length === 0) return [{ key: node.address, at: 'only' }, { key: node.type, at: 'type' }];
   const out = [{ key: node.address, at: 'own' }];
   for (const c of scope) {
     const r = relKey(node.address, c.addr);
-    out.push({ key: r === '' ? c.token : `${c.token}/${r}`, at: 'component', token: c.token });
+    out.push({ key: componentName(c.token, r), at: 'component', token: c.token });
     if (c.node.componentSet !== undefined)
-      out.push({ key: r === '' ? c.node.componentSet : `${c.node.componentSet}/${r}`, at: 'component', token: c.node.componentSet });
+      out.push({ key: componentName(c.node.componentSet, r), at: 'component', token: c.node.componentSet });
   }
   out.push({ key: node.type, at: 'type' });
   return out;

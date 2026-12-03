@@ -3,10 +3,12 @@ import { cellsOf, domainOf } from '../frontend/figma/figma.mjs';
 import { isMasterType } from './model.mjs';
 import { parseGid, gidOf, GID_FILE, parseType, objectOf, childrenOf, parentOf, membersOf, componentsOf as partsOf } from '../backend/unity/unityfile.mjs';
 import { fold, mintFileId } from '../backend/unity/ids.mjs';
-import { isObject, defines, whole, memberOfDef } from './context.mjs';
-import { valueAt, previewLeaves } from './mu.mjs';
+import { isObject, defines, whole, memberOfDef, relOf } from './context.mjs';
+import { valueAt } from './mu.mjs';
 
 const NONE = 'none';
+// Faults that stop a node from being paired or made.
+const BLOCKING = new Set(['conflict', 'ambiguous', 'unplaced', 'unplaceable']);
 
 const baseMemo = new WeakMap();
 const ruleMemo = new WeakMap();
@@ -20,11 +22,11 @@ const best = rows => {
 
 const decide = (ctx, e, R = rulesFor(ctx)) => {
   for (const n of e.names) {
-    const object = r => n.at === 'component' && !n.key.includes('/') && isObject(ctx, r[2]);
+    const object = r => n.at === 'component' && relOf(n) === '' && isObject(ctx, r[2]);
     const rows = best((R.byKey.get(n.key) ?? []).filter(r => whole(r) && (r[2] === NONE || object(r) || (parseType(r[2]) && r[2] !== 'type:1'))));
     const none = rows.find(r => r[2] === NONE);
     if (none) return { kind: NONE, key: n.key, rows: [none] };
-    if (n.at === 'component' && !n.key.includes('/')) {
+    if (n.at === 'component' && relOf(n) === '') {
       const o = rows.find(r => isObject(ctx, r[2]));
       if (o) return { kind: 'object', key: n.key, rows: [o], unity: o[2] };
     }
@@ -44,7 +46,6 @@ const prefabInstanceRoot = (ctx, e, R) => {
 export const componentsOf = decide;
 
 const SELF = '@self';
-const INTO = '@into';
 const roleKey = (role, key) => (role ? `${role}:${key}` : key);
 
 export function sourceBaseOf(ctx) {
@@ -53,18 +54,18 @@ export function sourceBaseOf(ctx) {
   const idOf = e => e.names[0].key;
   const byId = new Map(entries.map(e => [idOf(e), e]));
   const scopeRoot = e => { for (let x = e; x; x = x.parent) if (x.node.component !== undefined && (isMasterType(x.node) || x.node.type === 'INSTANCE')) return x; return null; };
-  const nameFor = (e, token) => e.names.find(n => n.at === 'component' && (n.token ?? n.key.split('/')[0]) === token) ?? null;
+  const nameFor = (e, token) => e.names.find(n => n.at === 'component' && n.token === token) ?? null;
   const innerName = e => { const x = scopeRoot(e); return x ? nameFor(e, x.node.component) : null; };
 
   const virtual = new Map();
   const masterOf = (e, n) => {
-    const token = n.token ?? n.key.split('/')[0];
+    const token = n.token;
     const def = ctx.ws.authoritative.get(token);
-    const m = def && memberOfDef(def, n.key);
+    const m = def && memberOfDef(def, n);
     if (m && m !== e && !m.internal && byId.has(idOf(m))) return idOf(m);
     const id = `master:${n.key}`;
     if (!virtual.has(id)) {
-      const up = n.key.includes('/') && e.parent ? nameFor(e.parent, token) : null;
+      const up = relOf(n) !== '' && e.parent ? nameFor(e.parent, token) : null;
       virtual.set(id, { id, parent: null, order: virtual.size, names: [{ key: n.key, reach: 'spec' }], facts: {}, virtual: true });
       const parent = up ? masterOf(e.parent, up) : null;
       virtual.get(id).parent = parent && virtual.has(parent) ? parent : null;
@@ -274,19 +275,16 @@ function targetOf(ctx, seeds) {
 }
 
 
-function planOf(ctx, place = null, trust = place != null) {
-  const projected = sourceOf(ctx);
-  const S = place
-    ? { ...projected, nodes: projected.nodes.map(n => ({ ...n, names: [...n.names] })) }
-    : projected;
+// `place` ({ node, into }) asks for one node to be made under `into`: a place row at the node's
+// specific name, in the request's first table. The source is never changed (Ax1).
+export function planOf(ctx, place = null, trust = place != null) {
+  const S = sourceOf(ctx);
   const compiled = compileRules(ctx, S.typeKeys);
   const R = place ? { ...compiled, tables: compiled.tables.map(t => [...t]) } : compiled;
   if (place) {
-    const node = S.nodes.find(n => n.id === place.node);
-    S.nodes.push({ id: INTO, parent: null, order: S.nodes.length, names: [{ key: INTO, reach: 'spec' }], facts: {} });
-    node.parent = INTO;
-    node.order = 0;
-    (R.tables[0] ??= []).push([INTO, '', `=${place.into}`, '']);
+    const key = S.nodes.find(n => n.id === place.node)?.names.find(x => x.reach === 'spec')?.key;
+    if (!key) throw new Error(`node ${place.node} has no name of its own to place it by`);
+    (R.tables[0] ??= []).push([key, '', `^${place.into}`, '']);
   }
   const specOwner = new Map();
   for (const n of S.nodes) for (const x of n.names) if (x.reach === 'spec' && !specOwner.has(x.key)) specOwner.set(x.key, n.id);
@@ -336,7 +334,7 @@ function winningRowsOf(S, R, T, out) {
     return best?.row ?? null;
   };
   const winners = new Map();
-  for (const p of out.plan.puts) {
+  for (const p of [...out.plan.puts, ...out.plan.clears]) {
     if (p.target.node === undefined) continue;
     const [sid, attr] = p.by[0];
     if (!S.byId.get(sid)) continue;
@@ -346,36 +344,85 @@ function winningRowsOf(S, R, T, out) {
   return { counterpart, winners };
 }
 
-function leavesOf(ctx, trust = false) {
-  const { S, R, T, out } = planOf(ctx, null, trust);
+// The one lowering of κ's puts and clears. A put on an existing object becomes a leaf; a put on an
+// object this answer makes (`made`: seed → { unity, index, cells }) becomes a leaf on it (`fresh`);
+// a put on any other planned object waits for add; anything μ cannot lower is a fault.
+export function leavesOf(ctx, trust = false, planned = null, made = null) {
+  const { S, R, T, out } = planned ?? planOf(ctx, null, trust);
   const { counterpart, winners } = winningRowsOf(S, R, T, out);
+  const fresh = [];
 
   const leaves = [];
   const facts = {};
   const waiting = new Set();
+  // Every planned put and clear ends as a leaf, a wait for an object add makes, or a fault (Ax3);
+  // `ledger` counts each outcome so the accounting can be checked (Aμ5).
+  const unencodable = [];
+  const ledger = { leaf: 0, awaits: 0, fault: 0 };
+  const fault = x => { unencodable.push(x); ledger.fault++; };
   for (const p of out.plan.puts) {
     const target = p.target.node;
-    if (target === undefined) { waiting.add(p.target.seed); continue; }
     const [sid, attr] = p.by[0];
     const e = S.byId.get(sid);
+    const m = target === undefined ? made?.get(p.target.seed) : undefined;
+    if (m) {
+      const leaf = { index: m.index, type: p.target.part ?? 'type:1', field: attr, property: p.attr };
+      if (attr === SELF) leaf.value = { $ref: m.unity };
+      else {
+        const { missing, ...v } = valueAt(ctx, e, attr, m.unity, m.cells?.(e));
+        if (missing !== undefined || v.value === undefined) { fault({ kind: 'unencodable', source: sid, field: attr, target: m.unity, property: p.attr, missing: missing ?? 'no value' }); continue; }
+        Object.assign(leaf, v);
+      }
+      fresh.push(leaf); ledger.leaf++;
+      continue;
+    }
+    if (target === undefined) { waiting.add(p.target.seed); ledger.awaits++; continue; }
     const declared = winners.get(p);
-    if (!declared) continue;
+    if (!declared) { fault({ kind: 'undeclared', source: sid, field: attr, target, property: p.attr }); continue; }
     const leaf = { pair: [declared[0], declared[1], target, declared[3]], declared, at: sid };
-    if (attr === SELF) { if (!counterpart.has(sid)) continue; leaf.value = { $ref: counterpart.get(sid) }; }
-    else Object.assign(leaf, valueAt(ctx, e, attr, target));
-    if (leaf.value === undefined) continue;
-    leaves.push(leaf);
+    if (attr === SELF) {
+      if (!counterpart.has(sid)) { waiting.add(sid); ledger.awaits++; continue; }
+      leaf.value = { $ref: counterpart.get(sid) };
+    } else {
+      const { missing, ...v } = valueAt(ctx, e, attr, target);
+      Object.assign(leaf, v);
+      if (missing !== undefined) { fault({ kind: 'unencodable', source: sid, field: attr, target, property: declared[3], missing }); continue; }
+      if (leaf.value === undefined) { fault({ kind: 'unencodable', source: sid, field: attr, target, property: declared[3], missing: 'no value' }); continue; }
+    }
+    leaves.push(leaf); ledger.leaf++;
     facts[sid] ??= Object.fromEntries(cellsOf(e.node).map(x => [x.path, x.v]));
   }
-  return { S, R, out, leaves, facts, waiting };
+  // A clear removes the value's override, so the object takes the value of the object it derives
+  // from (Ax7 `unset` clears; in Unity, a prefab instance's property override is reverted). An object
+  // that derives from nothing has no value to return to: that clear is a fault. An object this answer
+  // makes has no overrides yet, so a clear on it already holds.
+  const ownerOf = new Map();
+  for (const n of T.values()) { ownerOf.set(n.id, n); for (const id of Object.values(n.parts ?? {})) ownerOf.set(id, n); }
+  for (const c of out.plan.clears) {
+    const target = c.target.node;
+    const [sid, attr] = c.by[0];
+    const m = target === undefined ? made?.get(c.target.seed) : undefined;
+    if (m) { fresh.push({ index: m.index, type: c.target.part ?? 'type:1', field: attr, property: c.attr, clear: true }); ledger.leaf++; continue; }
+    if (target === undefined) { waiting.add(c.target.seed); ledger.awaits++; continue; }
+    const declared = winners.get(c);
+    if (!declared) { fault({ kind: 'undeclared', source: sid, field: attr, target, property: c.attr }); continue; }
+    if (!ownerOf.get(target)?.from) { fault({ kind: 'unlowered-clear', source: sid, field: attr, target, property: declared[3] }); continue; }
+    leaves.push({ pair: [declared[0], declared[1], target, declared[3]], declared, at: sid, clear: true }); ledger.leaf++;
+  }
+  return { S, R, out, leaves, fresh, facts, waiting, unencodable, ledger };
 }
 
 export function syncReconcile(ctx) {
-  const { out, leaves, facts, waiting } = leavesOf(ctx);
+  const { S, R, out, leaves, facts, waiting, unencodable, ledger } = leavesOf(ctx);
+  // The same partition add answers in: a node κ plans to create is `planned` (add makes it).
+  const outcome = settle(S, R, out, S.nodes.map(n => n.id), new Map(out.plan.creates.map(c => [c.seed, 'planned'])), 'sync');
+  const count = {};
+  for (const o of outcome.values()) count[o] = (count[o] ?? 0) + 1;
   return {
-    leaves, facts,
+    outcomes: count,
+    leaves, facts, ledger: { ...ledger, puts: out.plan.puts.length, clears: out.plan.clears.length },
     needs: [...new Set([...ctx.unseen, ...out.needs, ...leaves.map(l => l.pair[2])])].sort(),
-    faults: [...(ctx.faults ?? []), ...out.faults, ...[...waiting].sort().map(source => ({ kind: 'awaits-create', source }))],
+    faults: [...(ctx.faults ?? []), ...out.faults, ...unencodable, ...[...waiting].sort().map(source => ({ kind: 'awaits-create', source }))],
     pairs: out.plan.pairs,
   };
 }
@@ -399,8 +446,8 @@ export function fieldLeavesOf(ctx, e) {
 }
 
 export function addReconcile(ctx, top, into) {
-  const { added, records, faults } = addPlan(ctx, top, into);
-  return { added, records, faults };
+  const { added, records, faults, implied, paired, outcomes, ledger } = generate(ctx, top, into);
+  return { added, records, faults, implied, paired, outcomes, ledger };
 }
 
 function addPlan(ctx, top, into) {
@@ -408,7 +455,7 @@ function addPlan(ctx, top, into) {
   if (!pg || !(pg.type === '2' || pg.type === GID_FILE)) throw new Error(`generation needs a parent object, got ${into}`);
   const topId = top.names[0].key;
   if (top.internal) throw new Error(`node ${top.node.id} is internal to its document and is not generated`);
-  const { S, T, out } = planOf(ctx, { node: topId, into });
+  const { S, R, T, out } = planOf(ctx, { node: topId, into });
   const under = new Set([topId]);
   for (let grew = true; grew;) { grew = false; for (const n of S.nodes) if (!under.has(n.id) && under.has(n.parent)) { under.add(n.id); grew = true; } }
   const masters = new Set(S.nodes.filter(n => under.has(n.id) && n.from).map(n => n.from));
@@ -426,51 +473,123 @@ function addPlan(ctx, top, into) {
     if (!faults.some(x => x.source === topId)) throw new Error(`node ${top.node.id} is marked not to generate`);
     throw new Error(`node ${top.node.id} cannot be generated: ${faults.filter(x => x.source === topId).map(x => x.kind).join(', ')}`);
   }
-  const sNode = new Map(S.nodes.map(n => [n.id, n]));
   const intoAsset = pg.type === GID_FILE || /^0+$/.test(pg.guid);
   const mint = (parent, seed) => { const g = parseGid(parent); return gidOf(g.type === GID_FILE ? GID_FILE : g.type, g.guid, `${mintFileId(seed)}`, '0'); };
   const unityOf = new Map(), kind = new Map();
   const added = [], records = [];
+  // Each node under the top gets exactly one outcome (Ax5, in the answer's own terms).
+  const outcome = new Map();
   for (const c of creates) {
-    const parentUnity = c.parent.node !== undefined ? (c.parent.node === into ? into : undefined) : unityOf.get(c.parent.seed);
-    if (parentUnity === undefined) continue;
     const parentKind = c.parent.seed !== undefined ? kind.get(c.parent.seed) : null;
+    // An implied member of a template instance is made by instantiating the template, not on its own.
+    // Its place in the instance is named (`places`), so what is made under it can go there.
+    if (c.implied && parentKind?.template) {
+      kind.set(c.seed, parentKind); outcome.set(c.seed, 'implied');
+      if (c.from) {
+        const unity = mint(parentKind.entry.unity, `place:${parentKind.template}/${c.seed}`);
+        parentKind.entry.places.push({ key: c.seed, source: c.from, unity });
+        unityOf.set(c.seed, unity);
+      }
+      continue;
+    }
+    const parentUnity = c.parent.node !== undefined ? (c.parent.node === into ? into : undefined) : unityOf.get(c.parent.seed);
+    // Any other create needs a place: one under an existing object other than `into` has none here
+    // (Ax3: a fault, not a skip).
+    if (parentUnity === undefined) { faults.push({ kind: 'unplaceable', source: c.seed, parent: c.parent.seed ?? c.parent.node }); outcome.set(c.seed, 'unplaceable'); continue; }
     const e = S.byId.get(c.seed);
-    if (c.implied && parentKind?.template) { kind.set(c.seed, parentKind); continue; }
     if (c.implied && parentKind?.copy) {
       const unity = mint(parentKind.parent, `copy:${parseGid(parentKind.copy).guid}/${c.seed}`);
       parentKind.entry.members.push({ key: c.seed, source: c.from, unity });
       records.push([c.seed, '', unity, '']);
-      unityOf.set(c.seed, unity); kind.set(c.seed, parentKind);
+      unityOf.set(c.seed, unity); kind.set(c.seed, parentKind); outcome.set(c.seed, 'copied');
       continue;
     }
-    if (e?.node.type === 'COMPONENT_SET') { unityOf.set(c.seed, parentUnity); kind.set(c.seed, {}); continue; }
+    // A component set has no object of its own: its members go under its parent.
+    if (e?.node.type === 'COMPONENT_SET') { unityOf.set(c.seed, parentUnity); kind.set(c.seed, {}); outcome.set(c.seed, 'flattened'); continue; }
     const name = e?.node.name ?? c.seed;
-    const sn = sNode.get(c.seed), master = sn?.from ? sNode.get(sn.from) : null;
-    let proto = c.from && !c.implied && master && master.parent === null ? c.from : null;
+    // κ plans the create as a copy of `c.from`. Whether that is a prefab instance, a scene copy or
+    // nothing Unity can instantiate is a fact of the target alone; the source plays no part.
+    // An implied member whose parent is not a template instance is made like any other create.
+    let proto = c.from ?? null;
     while (proto && parseGid(proto)?.type === GID_FILE && T.get(proto)?.parent != null && T.get(proto)?.from) proto = T.get(proto).from;
     const from = proto && (parseGid(proto)?.type !== GID_FILE || T.get(proto)?.parent == null) ? parseGid(proto) : null;
+    if (proto && !from) faults.push({ kind: 'uninstantiable', source: c.seed, from: c.from });
     if (from && (from.type === GID_FILE || from.type === '2')) {
       const unity = mint(parentUnity, `instance:${from.guid}/${c.seed}`);
-      const entry = { id: e?.node.id ?? c.seed, key: c.seed, name, unity, parent: parentUnity };
-      if (from.type === '2') { entry.copy = proto; entry.members = []; } else entry.template = from.guid;
+      const entry = { id: e?.node.id ?? c.seed, key: c.seed, name, unity, parent: parentUnity, planned: c.from };
+      if (from.type === '2') { entry.copy = proto; entry.members = []; } else { entry.template = from.guid; entry.places = []; }
       added.push(entry);
       records.push([c.seed, '', unity, '']);
       unityOf.set(c.seed, unity);
-      kind.set(c.seed, from.type === '2' ? { copy: proto, parent: parentUnity, entry } : { template: from.guid });
+      kind.set(c.seed, from.type === '2' ? { copy: proto, parent: parentUnity, entry } : { template: from.guid, entry });
+      outcome.set(c.seed, 'made');
       continue;
     }
     const unity = mint(parentUnity, `plain:${parseGid(parentUnity).guid}/${c.seed}`);
     const components = ['type:224', ...c.parts.filter(p => p.startsWith('type:') && p !== 'type:224' && p !== 'type:1')];
-    added.push({ id: e?.node.id ?? c.seed, key: c.seed, name, unity, parent: parentUnity, components });
+    added.push({ id: e?.node.id ?? c.seed, key: c.seed, name, unity, parent: parentUnity, components, planned: c.from ?? null });
     const definition = c.seed === topId && intoAsset && e && isMasterType(e.node);
     records.push([definition ? e.node.component : c.seed, '', unity, '']);
-    unityOf.set(c.seed, unity); kind.set(c.seed, {});
+    unityOf.set(c.seed, unity); kind.set(c.seed, {}); outcome.set(c.seed, 'made');
   }
-  return { added, records, faults, puts: out.plan.puts };
+  settle(S, R, out, preorder, outcome, 'add');
+  const pairOf = new Map(out.plan.pairs.map(([sid, t]) => [sid, t]));
+  const implied = preorder.filter(id => outcome.get(id) === 'implied');
+  const paired = preorder.filter(id => outcome.get(id) === 'kept').map(id => [id, pairOf.get(id)]);
+  return { added, records, faults, implied, paired, outcomes: Object.fromEntries(preorder.map(id => [id, outcome.get(id)])), planned: { S, R, T, out } };
 }
 
 
+
+// Ax5 in an answer's own terms: every node in `ids` that the lowering did not decide (`outcome`) is
+// kept on its counterpart, excluded by a `none` row, blocked by a fault on it or an ancestor, or
+// waiting for an object its own pair row or record names. A node with none of these is a broken
+// invariant, and an error rather than a silent drop.
+function settle(S, R, out, ids, outcome, command) {
+  const pairOf = new Map(out.plan.pairs.map(([sid, t]) => [sid, t]));
+  const byId = new Map(S.nodes.map(n => [n.id, n]));
+  const up = id => { const xs = []; for (let x = id; x != null; x = byId.get(x)?.parent) xs.push(x); return xs; };
+  const noneKeys = new Set(R.lowered.filter(l => l.k[2] === NONE && l.k[1] === '').map(l => l.k[0]));
+  const blocking = new Set(out.faults.filter(f => BLOCKING.has(f.kind)).map(f => f.source));
+  const needs = new Set(out.needs);
+  const heldKeys = new Set([...R.lowered.filter(l => l.k[1] === '' && l.k[2][0] === '=' && needs.has(l.k[2].slice(1))).map(l => l.k[0]),
+    ...R.records.filter(r => needs.has(r[2])).map(r => r[0])]);
+  const spec = (x, keys) => byId.get(x)?.names.some(n => n.reach === 'spec' && keys.has(n.key));
+  for (const id of ids) {
+    if (outcome.has(id)) continue;
+    if (pairOf.has(id)) outcome.set(id, 'kept');
+    else if (up(id).some(x => spec(x, noneKeys))) outcome.set(id, 'excluded');
+    else if (up(id).some(x => blocking.has(x))) outcome.set(id, 'blocked');
+    else if (up(id).some(x => spec(x, heldKeys))) outcome.set(id, 'waiting');
+    else throw new Error(`Ax5: ${id} has no outcome in ${command} (neither made, kept, excluded, blocked nor waiting)`);
+  }
+  return outcome;
+}
+
+// The objects an answer makes, as μ's frame lookups see them (each under its parent).
+const registerMade = (ctx, added) => {
+  for (const a of added) {
+    if (!ctx.objectsOf.has(a.unity)) ctx.objectsOf.set(a.unity, []);
+    ctx.objectsOf.get(a.unity).push(a.key);
+    ctx.held[a.unity] = { parent: a.parent };
+  }
+};
+
+// add: make what κ plans under `into`, then lower κ's puts on what it made with the one lowering
+// sync uses, so its faults include every write it cannot land. `atOrigin` draws the top at (0, 0).
+function generate(ctx, top, into, atOrigin = false) {
+  const { added, records, faults, implied, paired, outcomes, planned } = addPlan(ctx, top, into);
+  registerMade(ctx, added);
+  const origin = e => { const c = new Map(cellsOf(e.node).map(x => [x.path, x.v])); c.set('transform.m02', 0); c.set('transform.m12', 0); return c; };
+  const made = new Map();
+  added.forEach((a, index) => {
+    made.set(a.key, { unity: a.unity, index, ...(atOrigin && a.parent === into ? { cells: origin } : {}) });
+    for (const x of [...(a.members ?? []), ...(a.places ?? [])]) made.set(x.key, { unity: x.unity, index: -1 });
+  });
+  const lowered = leavesOf(ctx, true, planned, made);
+  const mine = f => made.has(f.source);
+  return { added, records, faults: [...faults, ...lowered.unencodable.filter(mine)], implied, paired, outcomes, fresh: lowered.fresh, ledger: lowered.ledger };
+}
 
 const reverseZ = entries => {
   const byId = new Map(entries.map(e => [e.node.id, e]));
@@ -530,8 +649,9 @@ export function previewReconcile(ctx, d, top) {
   const t = tree.get(top.node.id);
   if (t?.unity) return { paired: t.unity, w, h, added: [], leaves: [] };
   if (t?.skip) return { skipped: true, w: 0, h: 0, added: [], leaves: [] };
-  const { added, puts } = addPlan(ctx, top, HOLDER);
-  const rowsOf = a => puts.filter(p => p.target.seed === a.key && p.by[0][0] === a.key)
-    .map(p => ({ field: p.by[0][1], type: p.target.part ?? 'type:1', property: p.attr }));
-  return { w, h, added, leaves: previewLeaves(ctx, d, added, HOLDER, rowsOf) };
+  // preview is add's answer, drawn: the generated node at its own origin, and of the writes on the
+  // objects add makes, those on plain objects' components (a template or copy draws its own content).
+  const { added, faults, implied, paired, outcomes, fresh } = generate(ctx, top, HOLDER, true);
+  const plain = new Set(added.flatMap((a, i) => (a.template || a.copy ? [] : [i])));
+  return { w, h, added, faults, implied, paired, outcomes, leaves: fresh.filter(l => plain.has(l.index) && parseType(l.type) && !l.clear) };
 }

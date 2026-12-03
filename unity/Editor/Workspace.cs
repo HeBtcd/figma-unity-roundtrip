@@ -68,7 +68,7 @@ namespace F2U
 
         static List<Edit> edits => Journal.instance.edits;
 
-        public void Change(string label, string path, string content, List<GameObject> made = null, List<string> ids = null, List<string> assets = null)
+        public void Change(string label, string path, string content, List<GameObject> made = null, List<string> ids = null, List<string> assets = null, string before = null)
         {
             Undo.RegisterCompleteObjectUndo(this, label);
             var edit = new Edit
@@ -77,7 +77,7 @@ namespace F2U
                 made = made, ids = ids ?? made?.Select(go => Apply.Gid(go)).ToList(), assets = assets,
             };
             edit.SetAfter(content);
-            edit.SetBefore(TextOf(path));
+            edit.SetBefore(before ?? TextOf(path));
             edits.Add(edit);
             SetPending(path, content);
         }
@@ -171,6 +171,9 @@ namespace F2U
             foreach (var e in mine.Where(e => e.assets != null)) Park(e, info.isRedo);
             if (info.isRedo) { foreach (var e in mine) w.Put(e.path, e.AfterText()); w.Follow(); }
             else for (var i = mine.Count - 1; i >= 0; i--) w.Put(mine[i].path, mine[i].BeforeText());
+            // A prefab an edit changed in place is written back now, as Unity's own undo would.
+            foreach (var path in mine.Select(e => e.path).Where(p => p.EndsWith(".prefab", StringComparison.Ordinal)).Distinct())
+                if (w.WritePending(path)) AssetDatabase.ImportAsset(path);
             foreach (var e in mine)
             {
                 var target = info.isRedo ? e.AfterText() : e.BeforeText();

@@ -1,5 +1,6 @@
 import fs from 'node:fs';
-import { workspace, projectView, framesOf } from './model.mjs';
+import { workspace, projectView, framesOf, relOf } from './model.mjs';
+export { relOf };
 import { FAMILIES, DEFAULT_FAMILY, targetText, parseGid, GID_FILE, fileModel } from '../backend/unity/unityfile.mjs';
 import { parseRows, tablesOf } from '../core/rows.mjs';
 
@@ -60,19 +61,21 @@ export const contextOf = (req, opts = {}) => {
 
 export const rowsAt = (ctx, key) => ctx.rowIndex.byKey.get(key) ?? [];
 
-export const tokenOf = key => key.split('/')[0];
+// A member of a component's definition, by the name it is known by (relOf in model.mjs).
 
-export const memberOfDef = (def, key) => {
-  if (!key.includes('/')) return def;
-  const want = `${def.node.address.split(';')[0]};${key.split('/').slice(1).join('/')}`;
+export const memberOfDef = (def, n) => {
+  const rel = relOf(n);
+  if (rel === null) return null;
+  if (rel === '') return def;
+  const want = `${def.node.address.split(';')[0]};${rel}`;
   return (def.scope?.all ?? []).find(x => x.node.address === want) ?? null;
 };
 
 export const defines = (ctx, e, n) => {
   if (n.at === 'own' || n.at === 'only') return true;
   if (n.at !== 'component') return false;
-  const def = ctx.ws.authoritative.get(n.token ?? tokenOf(n.key));
-  return !!def && memberOfDef(def, n.key) === e;
+  const def = ctx.ws.authoritative.get(n.token);
+  return !!def && memberOfDef(def, n) === e;
 };
 
 export const docsOf = ctx => ctx.ws.sessions.map(({ session, doc, index }) => ({
