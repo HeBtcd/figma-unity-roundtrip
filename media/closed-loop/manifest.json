@@ -1,0 +1,70 @@
+{
+  "generatedBy": "node e2e/render-demo.mjs",
+  "truthfulSubstitute": "headless file-backed editor driven through unity-editor-simulator kernel decisions; not a real Unity Editor host",
+  "pins": {
+    "unity-editor-simulator": "bd953be78ca4c12ac5ada8c3a9f24719331c8e50",
+    "stylus": "c0a772bf8e423a87fb7dcee705738866e86d1252"
+  },
+  "structuralDigest": "c64c46787699ade4f3ed1617b5d8a8813846a4791cdd21e86f00185275029e84",
+  "walkSha256": "c9f4247140ab0ce06308666d0500cd2f696fcf1100bb1ff1e5088a5ac6cbbc68",
+  "files": {
+    "walk.jsonl": {
+      "sha256": "c9f4247140ab0ce06308666d0500cd2f696fcf1100bb1ff1e5088a5ac6cbbc68",
+      "bytes": 6784
+    },
+    "pointer.jsonl": {
+      "sha256": "53d2b2f7f36799036d9d73331d32b0981497e6f56b9a6183a94f159cfa32352e",
+      "bytes": 585
+    },
+    "walk-report.json": {
+      "sha256": "203556f4d1dffe1522fa552ef8e5151386b451e56ac1a2730027d79b122bd32b",
+      "bytes": 228
+    },
+    "roundtrip-closed-loop.mp4": {
+      "sha256": "4ada0f0e8cd4fe3523905e810c837b14e8fd272a2d47991cfe6aa3a0502098fa",
+      "bytes": 82174
+    },
+    "roundtrip-closed-loop.gif": {
+      "sha256": "ea71d69138b9efec618aec0045252950d1862381d60f725ad7e4d7f7b9231aaf",
+      "bytes": 234725
+    }
+  },
+  "frames": {
+    "frames/000000.png": {
+      "sha256": "e52343ab5d62cc5610dfcb062001533f1dab8022b636f38f46f1dca32ec5774a",
+      "bytes": 2851
+    },
+    "frames/000001.png": {
+      "sha256": "f721c6ec41b3d142ca03dc554b178a407fc47e06a9abc437dcd71c4e0b7aef1d",
+      "bytes": 2853
+    },
+    "frames/000002.png": {
+      "sha256": "943614321393af1856b57e5570e247bbf5a4d6bfe2c07e82343c97a1ccb05fee",
+      "bytes": 2906
+    },
+    "frames/000003.png": {
+      "sha256": "fe91daa6324afc8a4e467f65ec18e0c81cb516067e209188bd5cbcb6639e20a8",
+      "bytes": 2932
+    },
+    "frames/000004.png": {
+      "sha256": "261eb3aa3537d240ae20710d7201d2599df34a281f79d85eb2a5effe3f287d73",
+      "bytes": 2952
+    },
+    "frames/000005.png": {
+      "sha256": "ad75a605d5ecfbd0811ed122d678ffc5efe3ba88c31c834c180d0227636f9727",
+      "bytes": 3002
+    },
+    "frames/000006.png": {
+      "sha256": "2affe741b9b735b803a8febd8fa1213cc9276640b4dbd86bd31a58e4df1740d1",
+      "bytes": 2997
+    },
+    "frames/000007.png": {
+      "sha256": "06459308ae86826ba68dfe792cbffb3f05133d30f733c5d3671bd292ea4989e8",
+      "bytes": 2991
+    },
+    "frames/000008.png": {
+      "sha256": "8045da93122eb6c4e383c49e8098f7583c1fc462f65d33fa8a677cddb31dc986",
+      "bytes": 3049
+    }
+  }
+}

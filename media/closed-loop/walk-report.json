@@ -1,0 +1,16 @@
+{
+  "eventCount": 7,
+  "skipped": [
+    {
+      "tick": 0,
+      "op": "find",
+      "reason": "non_pointer_op"
+    },
+    {
+      "tick": 8,
+      "op": "release",
+      "reason": "non_pointer_op"
+    }
+  ],
+  "warnings": []
+}
