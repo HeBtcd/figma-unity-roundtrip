@@ -12,10 +12,10 @@
     "url": "https://github.com/HeBtcd/figma-unity-roundtrip.git"
   },
   "scripts": {
-    "test": "node --test core/kernel.test.mjs core/unity-sync.test.mjs core/regressions.test.mjs core/rules-table.test.mjs core/spec.test.mjs core/guardrails.test.mjs core/reconcile.laws.test.mjs e2e/cli-process.test.mjs && npm --prefix figma-adapter test && node render/figma-render.mjs --selftest",
+    "test": "node --test core/kernel.test.mjs core/unity-sync.test.mjs core/regressions.test.mjs core/rules-table.test.mjs core/spec.test.mjs core/guardrails.test.mjs core/reconcile.laws.test.mjs e2e/cli-process.test.mjs e2e/closed-loop.test.mjs && npm --prefix figma-adapter test && node render/figma-render.mjs --selftest",
     "check:editor": "node scripts/wire-transcript.mjs .work/wire.json && dotnet run -c Release --project unity/Check~ -- .work/wire.json",
     "check:adapter": "node scripts/check-adapter-bundle.mjs",
     "check:guards": "node scripts/check-guard-commits.mjs",
-    "test:e2e": "node --test e2e/cli-process.test.mjs"
+    "test:e2e": "node --test e2e/cli-process.test.mjs e2e/closed-loop.test.mjs"
   }
 }
