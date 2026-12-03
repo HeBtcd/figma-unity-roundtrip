@@ -1,8 +1,4 @@
 <Project Sdk="Microsoft.NET.Sdk">
-  <!-- Engine-free editor check. Compiles the editor sources that need no UnityEngine at the C#
-       level Unity accepts, then replays a kernel transcript through them.
-       Unity ignores folders ending in '~', so this never enters a Unity project.
-       Run (from the repo root): npm run check:editor -->
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <TargetFramework>net8.0</TargetFramework>
