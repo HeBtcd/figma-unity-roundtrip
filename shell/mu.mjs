@@ -4,6 +4,77 @@ import { parseGid, gidOf, GID_FILE, GID_REF, parseType, parentOf } from '../back
 import { fold } from '../backend/unity/ids.mjs';
 import { rowsAt, whole } from './context.mjs';
 
+
+const PATH_SECTION = {
+  'name': 'Identity',
+  'componentId': 'Identity',
+  'textData.characters': 'Content',
+  'styledTextSegments': 'Content',
+  'textData.characterStyleIDs': 'Content',
+  'textData.styleOverrideTable': 'Content',
+  'transform.m02': 'Position',
+  'transform.m12': 'Position',
+  'transform.m00': 'Position',
+  'transform.m01': 'Position',
+  'transform.m10': 'Position',
+  'transform.m11': 'Position',
+  'size.x': 'Layout',
+  'size.y': 'Layout',
+  'textAutoResize': 'Layout',
+  'visible': 'Appearance',
+  'opacity': 'Appearance',
+  'fontName': 'Typography',
+  'fontSize': 'Typography',
+  'textAlignHorizontal': 'Typography',
+  'textAlignVertical': 'Typography',
+  'fillPaints': 'Fill',
+};
+
+const PATH_LABEL = {
+  'name': 'Name',
+  'componentId': 'Component',
+  'textData.characters': 'Characters',
+  'styledTextSegments': 'Text Runs',
+  'textData.characterStyleIDs': 'Style IDs',
+  'textData.styleOverrideTable': 'Style Overrides',
+  'transform.m02': 'X',
+  'transform.m12': 'Y',
+  'transform.m00': 'Rotation',
+  'transform.m01': 'Skew Y',
+  'transform.m10': 'Skew X',
+  'transform.m11': 'Scale Y',
+  'size.x': 'W',
+  'size.y': 'H',
+  'textAutoResize': 'Resizing',
+  'visible': 'Visible',
+  'opacity': 'Opacity',
+  'fontName': 'Font',
+  'fontSize': 'Size',
+  'textAlignHorizontal': 'Align H',
+  'textAlignVertical': 'Align V',
+  'fillPaints': 'Fill',
+};
+
+const SECTION_ORDER = {
+  'Identity': 0,
+  'Content': 1,
+  'Position': 2,
+  'Layout': 3,
+  'Appearance': 4,
+  'Typography': 5,
+  'Fill': 6,
+};
+
+export const displayOf = path => {
+  const fill = path.startsWith('fillPaints.');
+  const section = fill ? 'Fill' : PATH_SECTION[path] ?? 'Other';
+  return {
+    section,
+    label: fill ? `Fill #${path.slice('fillPaints.'.length)}` : PATH_LABEL[path] ?? path,
+    sectionOrder: SECTION_ORDER[section] ?? 99,
+  };
+};
+
 export const refOf = (ctx, key) => {
   for (const r of rowsAt(ctx, key ?? '')) {
     if (!whole(r)) continue;
@@ -106,7 +177,7 @@ export const fieldsOf = (ctx, e, ls) => {
   const all = cellsOf(e.node);
   const cells = new Map(all.map(x => [x.path, x.v]));
   return all.map(c => ({
-    path: c.path, value: c.v, kind: kindOf(c.path),
+    path: c.path, value: c.v, kind: kindOf(c.path), ...displayOf(c.path),
     pairs: ls.filter(l => l.declared[1] === c.path).map(l => ({ key: l.declared[0], unity: l.pair[2], property: l.declared[3], value: l.value, declared: l.declared })),
     refs: refsOf(ctx, e, c, cells),
   }));

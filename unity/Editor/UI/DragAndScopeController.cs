@@ -274,7 +274,7 @@ namespace F2U
                 ChooseScope(n, at, key =>
                 {
                     var i = n.names.IndexOf(key);
-                    var own = i >= 0 && i < n.scopes.Count && Own(n.scopes[i]);
+                    var own = i >= 0 && i < n.scopes.Count && TreeScope.Own(n.scopes[i]);
                     PairWriteRequested?.Invoke(new List<object> { key, "", own ? t.gid : t.assetGid, "" });
                 }, LegalScopes(n, t));
             }
@@ -283,7 +283,7 @@ namespace F2U
         string ResolveTargetAddrForWrite(TreeNode n, string key, DropTarget t)
         {
             if (!string.IsNullOrEmpty(t.typeAddr)) return t.typeAddr;
-            if (!Defines(n, key))
+            if (!TreeScope.Defines(n, key))
                 return Apply.TypeAddr(Apply.Resolve(t.gid));
             return t.gid;
         }
@@ -351,7 +351,7 @@ namespace F2U
             if (n == null || n.names.Count == 0) return;
             var levels = Enumerable.Range(0, n.names.Count).Where(i => legal == null || legal(i)).ToList();
             if ((n.type == "SYMBOL" || n.type == "COMPONENT") && levels.Any(i => i < n.scopes.Count && n.scopes[i] == "component"))
-                levels.RemoveAll(i => i >= n.scopes.Count || Own(n.scopes[i]));
+                levels.RemoveAll(i => i >= n.scopes.Count || TreeScope.Own(n.scopes[i]));
             if (levels.Count == 0) return;
 
             CloseScope();
@@ -412,21 +412,7 @@ namespace F2U
             veil.Focus();
         }
 
-        static bool Own(string scope) => scope == "own" || scope == "only";
-
-        bool InPlacement(TreeNode n)
-        {
-            for (var a = n; a != null; a = a.parent != null ? nodeLookup(a.parent) : null)
-                if (a.type == "INSTANCE") return true;
-            return false;
-        }
-
-        bool Defines(TreeNode n, string key)
-        {
-            var i = n != null ? n.names.IndexOf(key) : -1;
-            var scope = i >= 0 && i < n.scopes.Count ? n.scopes[i] : "own";
-            return Own(scope) || (scope == "component" && !InPlacement(n));
-        }
+        static bool InPlacement(TreeNode n) => n != null && n.role != null;
 
         Func<int, bool> LegalScopes(TreeNode n, DropTarget t)
         {
@@ -436,7 +422,7 @@ namespace F2U
                 && !(n.unity != null && n.unity.StartsWith("GlobalObjectId_V1-1-" + prefab + "-", StringComparison.Ordinal));
             return i =>
             {
-                var own = i < n.scopes.Count && Own(n.scopes[i]);
+                var own = i < n.scopes.Count && TreeScope.Own(n.scopes[i]);
                 if (restrict && own) return false;
                 if (whole && !own && t.assetGid == null) return false;
                 return true;
@@ -458,11 +444,11 @@ namespace F2U
                 }
                 else if (t.prop == null)
                 {
-                    g = i < nn.scopes.Count && Own(nn.scopes[i]) ? t.gid : t.assetGid;
+                    g = i < nn.scopes.Count && TreeScope.Own(nn.scopes[i]) ? t.gid : t.assetGid;
                 }
                 else
                 {
-                    g = leaf && !Defines(nn, nn.names[i]) ? Apply.TypeAddr(Apply.Resolve(t.gid)) : t.gid;
+                    g = leaf && !TreeScope.Defines(nn, nn.names[i]) ? Apply.TypeAddr(Apply.Resolve(t.gid)) : t.gid;
                 }
                 if (g != null && !have.Contains(nn.names[i] + "\v" + field + "\v" + g + "\v" + prop)) return true;
             }

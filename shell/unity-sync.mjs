@@ -3,15 +3,25 @@ import { cellsOf, domainOf } from '../frontend/figma/figma.mjs';
 import { isMasterType } from './model.mjs';
 import { parseGid, gidOf, GID_FILE, parseType, objectOf, childrenOf, parentOf, membersOf, componentsOf as partsOf } from '../backend/unity/unityfile.mjs';
 import { fold, mintFileId } from '../backend/unity/ids.mjs';
-import { isObject, defines, whole, memberOfDef, rowsAt } from './context.mjs';
+import { isObject, defines, whole, memberOfDef } from './context.mjs';
 import { valueAt, previewLeaves } from './mu.mjs';
 
 const NONE = 'none';
 
-const decide = (ctx, e) => {
+const baseMemo = new WeakMap();
+const ruleMemo = new WeakMap();
+const projectionMemo = new WeakMap();
+
+const best = rows => {
+  if (rows.length < 2) return rows;
+  const t = Math.min(...rows.map(r => r.table ?? -1));
+  return rows.filter(r => (r.table ?? -1) === t);
+};
+
+const decide = (ctx, e, R = rulesFor(ctx)) => {
   for (const n of e.names) {
     const object = r => n.at === 'component' && !n.key.includes('/') && isObject(ctx, r[2]);
-    const rows = best(rowsAt(ctx, n.key).filter(r => whole(r) && (r[2] === NONE || object(r) || (parseType(r[2]) && r[2] !== 'type:1'))));
+    const rows = best((R.byKey.get(n.key) ?? []).filter(r => whole(r) && (r[2] === NONE || object(r) || (parseType(r[2]) && r[2] !== 'type:1'))));
     const none = rows.find(r => r[2] === NONE);
     if (none) return { kind: NONE, key: n.key, rows: [none] };
     if (n.at === 'component' && !n.key.includes('/')) {
@@ -23,14 +33,9 @@ const decide = (ctx, e) => {
   }
   return { kind: 'types', key: null, rows: [] };
 };
-const best = rows => {
-  if (rows.length < 2) return rows;
-  const t = Math.min(...rows.map(r => r.table ?? -1));
-  return rows.filter(r => (r.table ?? -1) === t);
-};
 
-const prefabInstanceRoot = (ctx, e) => {
-  const d = decide(ctx, e);
+const prefabInstanceRoot = (ctx, e, R) => {
+  const d = decide(ctx, e, R);
   if (d.kind !== 'object') return false;
   const g = parseGid(d.unity);
   return !!g && g.type === GID_FILE;
@@ -42,14 +47,11 @@ const SELF = '@self';
 const INTO = '@into';
 const roleKey = (role, key) => (role ? `${role}:${key}` : key);
 
-
-function sourceOf(ctx) {
+export function sourceBaseOf(ctx) {
+  if (baseMemo.has(ctx)) return baseMemo.get(ctx);
   const entries = ctx.ws.sessions.flatMap(s => s.index.all.filter(e => !e.internal));
   const idOf = e => e.names[0].key;
   const byId = new Map(entries.map(e => [idOf(e), e]));
-  const rootMemo = new Map();
-  const instRoot = e => { if (!rootMemo.has(e)) rootMemo.set(e, prefabInstanceRoot(ctx, e)); return rootMemo.get(e); };
-  const roleOf = e => { for (let p = e.parent; p; p = p.parent) if (instRoot(p)) return 'member'; return instRoot(e) ? 'instance' : null; };
   const scopeRoot = e => { for (let x = e; x; x = x.parent) if (x.node.component !== undefined && (isMasterType(x.node) || x.node.type === 'INSTANCE')) return x; return null; };
   const nameFor = (e, token) => e.names.find(n => n.at === 'component' && (n.token ?? n.key.split('/')[0]) === token) ?? null;
   const innerName = e => { const x = scopeRoot(e); return x ? nameFor(e, x.node.component) : null; };
@@ -63,7 +65,7 @@ function sourceOf(ctx) {
     const id = `master:${n.key}`;
     if (!virtual.has(id)) {
       const up = n.key.includes('/') && e.parent ? nameFor(e.parent, token) : null;
-      virtual.set(id, { id, parent: null, order: virtual.size, names: [{ key: n.key, reach: 'spec' }], facts: {} });
+      virtual.set(id, { id, parent: null, order: virtual.size, names: [{ key: n.key, reach: 'spec' }], facts: {}, virtual: true });
       const parent = up ? masterOf(e.parent, up) : null;
       virtual.get(id).parent = parent && virtual.has(parent) ? parent : null;
     }
@@ -75,26 +77,36 @@ function sourceOf(ctx) {
   for (const e of entries) {
     const n = innerName(e);
     const from = n && !defines(ctx, e, n) ? masterOf(e, n) : null;
-    const role = roleOf(e);
-    const names = e.names.map(x => {
-      const spec = x.at === 'own' || x.at === 'only' || (x.at === 'component' && defines(ctx, e, x));
-      const key = x.at === 'type' ? roleKey(role, x.key) : x.at === 'component' && !spec ? `of:${x.key}` : x.key;
-      return { key, reach: spec ? 'spec' : 'gen' };
-    });
+    const names = e.names.map(x => ({
+      key: x.key,
+      at: x.at,
+      token: x.token,
+      spec: x.at === 'own' || x.at === 'only' || (x.at === 'component' && defines(ctx, e, x)),
+    }));
     const facts = Object.fromEntries(cellsOf(e.node).map(c => [c.path, { set: c.v }]));
     facts[SELF] = { set: { $ref: idOf(e) } };
     const order = e.parent ? e.parent.children.indexOf(e) : (rootsSeen.set(e, rootsSeen.size), rootsSeen.get(e));
-    nodes.push({ id: idOf(e), parent: e.parent ? idOf(e.parent) : null, order, from, names, facts });
+    nodes.push({ id: idOf(e), parent: e.parent ? idOf(e.parent) : null, order, from, names, facts, entry: e });
   }
   const typeKeys = new Set(entries.flatMap(e => e.names.filter(x => x.at === 'type').map(x => x.key)));
-  return { nodes: [...nodes, ...virtual.values()], byId, idOf, typeKeys };
+  const base = { entries, nodes: [...nodes, ...virtual.values()], byId, idOf, typeKeys };
+  baseMemo.set(ctx, base);
+  return base;
 }
 
-function rulesOf(ctx, typeKeys) {
+function compileRules(ctx, typeKeys) {
+  if (ruleMemo.has(ctx)) return ruleMemo.get(ctx);
   const tables = [];
   const lowered = [];
+  const loweredByKey = new Map();
   const records = [];
-  const emit = (r, k) => { (tables[r.table] ??= []).push(k); lowered.push({ k, row: r, table: r.table }); };
+  const emit = (r, k) => {
+    (tables[r.table] ??= []).push(k);
+    const l = { k, row: r, table: r.table };
+    lowered.push(l);
+    if (!loweredByKey.has(k[0])) loweredByKey.set(k[0], []);
+    loweredByKey.get(k[0]).push(l);
+  };
   for (const r of ctx.rows) {
     if (r.table === ctx.recordTable) { records.push(r); continue; }
     const [key, field, target, prop] = r;
@@ -117,7 +129,46 @@ function rulesOf(ctx, typeKeys) {
     }
   }
   for (let i = 0; i < tables.length; i++) tables[i] ??= [];
-  return { tables, lowered, records };
+  const compiled = {
+    rows: ctx.rows,
+    byKey: ctx.rowIndex.byKey,
+    objectRows: ctx.rowIndex.objectRows,
+    tables, lowered, loweredByKey, records,
+  };
+  ruleMemo.set(ctx, compiled);
+  return compiled;
+}
+
+const rulesFor = ctx => compileRules(ctx, sourceBaseOf(ctx).typeKeys);
+
+export function ruleRolesOf(ctx, entries, R) {
+  const rootMemo = new Map();
+  const instRoot = e => { if (!rootMemo.has(e)) rootMemo.set(e, prefabInstanceRoot(ctx, e, R)); return rootMemo.get(e); };
+  const roleOf = e => { for (let p = e.parent; p; p = p.parent) if (instRoot(p)) return 'member'; return instRoot(e) ? 'instance' : null; };
+  return new Map(entries.map(e => [e, roleOf(e)]));
+}
+
+export function projectSourceRoles(base, roles) {
+  const nodes = base.nodes.map(n => {
+    if (n.virtual) return { id: n.id, parent: n.parent, order: n.order, from: null, names: n.names, facts: n.facts };
+    const role = roles.get(n.entry) ?? null;
+    const names = n.names.map(x => {
+      const key = x.at === 'type' ? roleKey(role, x.key) : x.at === 'component' && !x.spec ? `of:${x.key}` : x.key;
+      return { key, reach: x.spec ? 'spec' : 'gen', at: x.at, sourceKey: x.key };
+    });
+    return { id: n.id, parent: n.parent, order: n.order, from: n.from, names, facts: n.facts };
+  });
+  const roleById = new Map(base.entries.map(e => [base.idOf(e), roles.get(e) ?? null]));
+  return { nodes, byId: base.byId, idOf: base.idOf, typeKeys: base.typeKeys, entries: base.entries, base, roles: roleById };
+}
+
+function sourceOf(ctx) {
+  if (projectionMemo.has(ctx)) return projectionMemo.get(ctx);
+  const base = sourceBaseOf(ctx);
+  const R = compileRules(ctx, base.typeKeys);
+  const projected = projectSourceRoles(base, ruleRolesOf(ctx, base.entries, R));
+  projectionMemo.set(ctx, projected);
+  return projected;
 }
 
 
@@ -224,8 +275,12 @@ function targetOf(ctx, seeds) {
 
 
 function planOf(ctx, place = null, trust = place != null) {
-  const S = sourceOf(ctx);
-  const R = rulesOf(ctx, S.typeKeys);
+  const projected = sourceOf(ctx);
+  const S = place
+    ? { ...projected, nodes: projected.nodes.map(n => ({ ...n, names: [...n.names] })) }
+    : projected;
+  const compiled = compileRules(ctx, S.typeKeys);
+  const R = place ? { ...compiled, tables: compiled.tables.map(t => [...t]) } : compiled;
   if (place) {
     const node = S.nodes.find(n => n.id === place.node);
     S.nodes.push({ id: INTO, parent: null, order: S.nodes.length, names: [{ key: INTO, reach: 'spec' }], facts: {} });
@@ -242,7 +297,7 @@ function planOf(ctx, place = null, trust = place != null) {
       .map(l => [specOwner.get(l.k[0]), l.k[2].slice(1)]),
   ].filter(([s]) => s);
   const seeds = new Set([
-    ...ctx.rows.filter(r => !parseType(r[2]) && parseGid(r[2])).map(r => r[2]),
+    ...R.rows.filter(r => !parseType(r[2]) && parseGid(r[2])).map(r => r[2]),
     ...(ctx.req.made ?? []), ...Object.keys(ctx.held),
   ]);
   const { nodes: T, loaded } = targetOf(ctx, seeds);
@@ -266,24 +321,34 @@ function planOf(ctx, place = null, trust = place != null) {
   return { S, R, T, out };
 }
 
-function leavesOf(ctx, trust = false) {
-  const { S, R, T, out } = planOf(ctx, null, trust);
-
+function winningRowsOf(S, R, T, out) {
   const counterpart = new Map(out.plan.pairs.map(([s, t]) => [s, t]));
   const namesOf = new Map(S.nodes.map(n => [n.id, n.names]));
-  const byKey = new Map();
-  for (const l of R.lowered) { if (!byKey.has(l.k[0])) byKey.set(l.k[0], []); byKey.get(l.k[0]).push(l); }
   const resolve = (k, self) => (k[2] === '.' ? self : k[2].startsWith('./') ? T.get(self)?.parts?.[k[2].slice(2)] ?? null : k[2].slice(1));
   const declaredOf = (sid, attr, tattr, target) => {
     let best = null;
     (namesOf.get(sid) ?? []).forEach((name, i) => {
-      for (const l of byKey.get(name.key) ?? []) {
+      for (const l of R.loweredByKey.get(name.key) ?? []) {
         if (l.k[1] !== attr || l.k[3] !== tattr || resolve(l.k, counterpart.get(sid)) !== target) continue;
         if (!best || i < best.i || (i === best.i && l.table < best.table)) best = { i, table: l.table, row: l.row };
       }
     });
     return best?.row ?? null;
   };
+  const winners = new Map();
+  for (const p of out.plan.puts) {
+    if (p.target.node === undefined) continue;
+    const [sid, attr] = p.by[0];
+    if (!S.byId.get(sid)) continue;
+    const row = declaredOf(sid, attr, p.attr, p.target.node);
+    if (row) winners.set(p, row);
+  }
+  return { counterpart, winners };
+}
+
+function leavesOf(ctx, trust = false) {
+  const { S, R, T, out } = planOf(ctx, null, trust);
+  const { counterpart, winners } = winningRowsOf(S, R, T, out);
 
   const leaves = [];
   const facts = {};
@@ -293,7 +358,7 @@ function leavesOf(ctx, trust = false) {
     if (target === undefined) { waiting.add(p.target.seed); continue; }
     const [sid, attr] = p.by[0];
     const e = S.byId.get(sid);
-    const declared = e && declaredOf(sid, attr, p.attr, target);
+    const declared = winners.get(p);
     if (!declared) continue;
     const leaf = { pair: [declared[0], declared[1], target, declared[3]], declared, at: sid };
     if (attr === SELF) { if (!counterpart.has(sid)) continue; leaf.value = { $ref: counterpart.get(sid) }; }
@@ -302,7 +367,7 @@ function leavesOf(ctx, trust = false) {
     leaves.push(leaf);
     facts[sid] ??= Object.fromEntries(cellsOf(e.node).map(x => [x.path, x.v]));
   }
-  return { S, out, leaves, facts, waiting };
+  return { S, R, out, leaves, facts, waiting };
 }
 
 export function syncReconcile(ctx) {
@@ -317,10 +382,11 @@ export function syncReconcile(ctx) {
 
 export function fieldLeavesOf(ctx, e) {
   const sid = e.names[0].key;
-  const mine = leavesOf(ctx, true).leaves.filter(l => l.at === sid);
+  const planned = leavesOf(ctx, true);
+  const mine = planned.leaves.filter(l => l.at === sid);
   const best = new Map();
   e.names.forEach((n, i) => {
-    for (const r of ctx.rows) {
+    for (const r of planned.R.rows) {
       if (r[0] !== n.key || r.table === ctx.recordTable || whole(r)) continue;
       const slot = JSON.stringify([r[1], r[2], r[3]]), b = best.get(slot);
       if (!b || i < b.i || (i === b.i && r.table < b.r.table)) best.set(slot, { i, r });
@@ -405,6 +471,27 @@ function addPlan(ctx, top, into) {
 }
 
 
+
+const reverseZ = entries => {
+  const byId = new Map(entries.map(e => [e.node.id, e]));
+  const roots = [];
+  const kids = new Map();
+  for (const e of entries) {
+    const p = e.parent && byId.get(e.parent.node.id);
+    if (!p) { roots.push(e); continue; }
+    if (!kids.has(p)) kids.set(p, []);
+    kids.get(p).push(e);
+  }
+  const out = [];
+  const walk = e => {
+    out.push(e);
+    const xs = kids.get(e) ?? [];
+    for (let i = xs.length - 1; i >= 0; i--) walk(xs[i]);
+  };
+  for (let i = roots.length - 1; i >= 0; i--) walk(roots[i]);
+  return out;
+};
+
 export function treeReconcile(ctx, d) {
   const { S, R, out } = planOf(ctx, null, true);
   const pairOf = new Map(out.plan.pairs.map(([sid, t, via]) => [sid, { t, via }]));
@@ -418,15 +505,18 @@ export function treeReconcile(ctx, d) {
   const namesOf = new Map(S.nodes.map(n => [n.id, n.names]));
   const excludedBy = sid => (namesOf.get(sid) ?? []).find(x => x.reach === 'spec' && R.lowered.some(l => l.k[0] === x.key && l.k[2] === 'none'))?.key ?? null;
   const skipOf = e => { for (let x = e; x; x = x.parent) { const k = excludedBy(S.idOf(x)); if (k) return k; } return null; };
-  return d.index.all.filter(e => !e.internal && (e.frame != null || isMasterType(e.node))).map(e => {
+  const shown = d.index.all.filter(e => !e.internal && (e.frame != null || isMasterType(e.node)));
+  const projected = new Map(S.nodes.map(n => [n.id, n]));
+  return reverseZ(shown).map(e => {
     const sid = S.idOf(e), p = pairOf.get(sid);
     const ab = e.node.absoluteBoundingBox;
     const root = d.index.byId.get(e.frame)?.node.absoluteBoundingBox;
+    const wireNames = projected.get(sid)?.names ?? [];
     return {
-      id: e.node.id, key: e.names[0].key, names: e.names.map(n => ({ key: n.key, at: n.at })), name: e.node.name, type: e.node.type,
+      id: e.node.id, key: e.names[0].key, names: e.names.map((n, i) => ({ key: n.key, at: n.at, reach: wireNames[i]?.reach ?? 'gen' })), name: e.node.name, type: e.node.type,
       depth: e.depth, parent: e.parent?.node.id ?? null, unity: p?.t ?? null, pair: p ? rowOf(sid, p) : null,
       rect: ab ? [ab.x - (root?.x ?? 0), ab.y - (root?.y ?? 0), ab.width, ab.height] : [0, 0, e.node.size?.x ?? 0, e.node.size?.y ?? 0],
-      visible: e.node.visible !== false, skip: skipOf(e),
+      visible: e.node.visible !== false, skip: skipOf(e), role: S.roles.get(sid) ?? null,
     };
   });
 }

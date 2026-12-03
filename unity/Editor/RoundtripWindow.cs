@@ -672,8 +672,7 @@ namespace F2U
         bool IsOwnRule(TreeNode n, string key)
         {
             var i = n != null ? n.names.IndexOf(key) : -1;
-            var scope = i >= 0 && i < n.scopes.Count ? n.scopes[i] : "own";
-            return scope == "own" || scope == "only";
+            return TreeScope.OwnAt(n, i);
         }
 
         bool IsWritableRow(List<object> row)

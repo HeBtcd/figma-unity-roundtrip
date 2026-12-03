@@ -37,7 +37,7 @@ namespace F2U
 
     class TreeNode
     {
-        public string id, key, name, type, parent, state, unity, frame, skip;
+        public string id, key, name, type, parent, state, unity, frame, skip, role;
         public List<object> pair;
         public int depth;
         public bool visible = true;
@@ -46,6 +46,7 @@ namespace F2U
         public float x, y, w, h;
         public List<string> names = new List<string>();
         public List<string> scopes = new List<string>();
+        public List<string> reaches = new List<string>();
         public List<TreeNode> children = new List<TreeNode>();
 
         public static List<TreeNode> ReadAll(object answer)
@@ -64,6 +65,7 @@ namespace F2U
                     parent = v.At("parent").Str(),
                     unity = v.At("unity").Str(),
                     skip = v.At("skip").Str(),
+                    role = v.At("role").Str(),
                     pair = v.At("pair") as List<object>,
                     depth = v.At("depth").Int(),
                     visible = v.At("visible").Flag(),
@@ -73,6 +75,7 @@ namespace F2U
                     h = rect.Count > 3 ? (float)rect[3].Num() : 0,
                     names = v.At("names").Arr().ConvertAll(x => x.At("key").Str()),
                     scopes = v.At("names").Arr().ConvertAll(x => x.At("at").Str()),
+                    reaches = v.At("names").Arr().ConvertAll(x => x.At("reach").Str()),
                 };
                 n.state = n.unity != null ? "paired" : "unpaired";
                 n.inComponent = n.type == "COMPONENT" || n.type == "INSTANCE" || n.type == "COMPONENT_SET";
@@ -97,9 +100,26 @@ namespace F2U
         }
     }
 
+    static class TreeScope
+    {
+        public static bool Own(string scope) => scope == "own" || scope == "only";
+
+        public static string At(TreeNode n, int i) =>
+            n != null && i >= 0 && i < n.scopes.Count ? n.scopes[i] : "own";
+
+        public static bool OwnAt(TreeNode n, int i) => Own(At(n, i));
+
+        public static bool Defines(TreeNode n, string key)
+        {
+            var i = n != null ? n.names.IndexOf(key) : -1;
+            return i >= 0 && i < n.reaches.Count && n.reaches[i] == "spec";
+        }
+    }
+
     class Field
     {
-        public string path, kind;
+        public string path, kind, section, label;
+        public int sectionOrder;
         public object value;
         public List<Leaf> pairs = new List<Leaf>();
         public List<(string key, List<List<object>> rows)> refs = new List<(string, List<List<object>>)>();
@@ -108,6 +128,9 @@ namespace F2U
         {
             path = f.At("path").Str(),
             kind = f.At("kind").Str(),
+            section = f.At("section").Str() ?? "Other",
+            label = f.At("label").Str() ?? f.At("path").Str(),
+            sectionOrder = f.At("sectionOrder") == null ? 99 : f.At("sectionOrder").Int(),
             value = f.At("value"),
             pairs = f.At("pairs").Arr().ConvertAll(p => new Leaf
             {

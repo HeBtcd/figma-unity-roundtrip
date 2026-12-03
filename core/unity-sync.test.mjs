@@ -488,6 +488,20 @@ test('κ tree: a pair row pairs (and is the row to remove to unpair); a record p
   } finally { w.done(); }
 });
 
+test('SPEC 5.4: tree wire is reverse-Z display order and carries authoritative reach', () => {
+  const w = world({ fileKey: 'TZ', page: [nodeD('1:0', 'FRAME', 'Screen', { children: [nodeD('1:1', 'FRAME', 'Box'), nodeD('1:2', 'FRAME', 'Card')] })] });
+  try {
+    const a = dispatch({ command: 'tree', project: w.proj, work: w.work, docs: [w.doc], pairs: [], records: [], doc: 0, refresh: true });
+    assert.equal(a.ok, true, a.error);
+    assert.deepEqual(a.nodes.map(n => n.id), ['1:0', '1:2', '1:1']);
+    const first = a.nodes[0];
+    assert.equal(first.names[0].reach, 'spec');
+    assert.ok(first.names.every(n => typeof n.reach === 'string' && (n.reach === 'spec' || n.reach === 'gen')));
+    assert.equal(first.names.find(n => n.at === 'type')?.reach, 'gen');
+    assert.equal(first.role, null);
+  } finally { w.done(); }
+});
+
 test('κ tree: an instance under a paired prefab pairs by derivation (no row)', () => {
   const BTN = Hx(0x7e), HOST = Hx(0x7f);
   const w = world({ fileKey: 'T2',
@@ -503,6 +517,7 @@ test('κ tree: an instance under a paired prefab pairs by derivation (no row)', 
     const k = treeOf(w, 'reconcile', pairs).get('1:1');
     assert.equal(k.unity, gidX(1, HOST, fold(['555', '1021'])), 'κ did not derive the instance inside Host');
     assert.equal(k.pair, null, 'a derived pairing has no row to remove');
+    assert.equal(k.role, 'instance', 'tree carries the authoritative instance role');
   } finally { w.done(); }
 });
 

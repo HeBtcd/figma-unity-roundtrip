@@ -182,7 +182,7 @@ namespace F2U
             byId.Clear();
             if (nodes != null)
             {
-                allNodes.AddRange(FigmaProjection.OrderReverseZ(nodes));
+                allNodes.AddRange(nodes);
                 foreach (var n in allNodes) byId[n.id] = n;
             }
             this.keyStates = keyStates ?? new Dictionary<string, LeafFault>();
@@ -464,7 +464,7 @@ namespace F2U
                 if (f.path.StartsWith("transform.m") && f.path != "transform.m02" && f.path != "transform.m12" && f.pairs.Count == 0
                     && f.value is double m && m == (f.path == "transform.m00" || f.path == "transform.m11" ? 1 : 0))
                     continue;
-                var sec = FigmaProjection.SectionOf(f.path);
+                var sec = f.section ?? "Other";
                 if (!bySection.TryGetValue(sec, out var list))
                 {
                     list = new List<Field>();
@@ -474,7 +474,7 @@ namespace F2U
             }
 
             var orderedSections = bySection
-                .OrderBy(kv => FigmaProjection.SectionOrderOf(kv.Key))
+                .OrderBy(kv => kv.Value.Count > 0 ? kv.Value[0].sectionOrder : 99)
                 .ThenBy(kv => kv.Key, StringComparer.Ordinal);
 
             foreach (var kv in orderedSections)
@@ -502,7 +502,7 @@ namespace F2U
                     row.userData = f;
                     row.EnableInClassList("f2u-row--selected", f.path == selectedFieldPath);
 
-                    var pathLabel = new Label(FigmaProjection.LabelOf(f.path)) { tooltip = f.path, pickingMode = PickingMode.Ignore };
+                    var pathLabel = new Label(f.label ?? f.path) { tooltip = f.path, pickingMode = PickingMode.Ignore };
                     pathLabel.AddToClassList("f2u-field-key");
                     row.Add(pathLabel);
 

@@ -165,6 +165,8 @@ test('SPEC 5.4: fields answer carries key/names/fields/components and no flat no
     assert.ok(Array.isArray(ans.fields) && ans.fields.length > 0, 'per-cell fields present');
     assert.ok(ans.fields.every(f => typeof f.path === 'string' && 'value' in f && Array.isArray(f.pairs) && Array.isArray(f.refs)),
       'field entries keep path/value/pairs/refs shape');
+    assert.ok(ans.fields.every(f => typeof f.section === 'string' && typeof f.label === 'string' && typeof f.sectionOrder === 'number'),
+      'field entries carry display section, label and section order');
     assert.ok(ans.components && typeof ans.components === 'object' && typeof ans.components.kind === 'string',
       'component decision present');
     assert.ok(!('nodeFacts' in ans), 'fields answer must not serialize a flat nodeFacts map');

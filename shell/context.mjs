@@ -14,7 +14,12 @@ const rowsOf = (pairs, records) => {
     }
     out.push(Object.assign([r.key, r.field, targetText(r.target), r.property], { table: r.table, target: r.target }));
   }
-  return { rows: out, faults, recordTable: tables.length };
+  const byKey = new Map();
+  for (const r of out) {
+    if (!byKey.has(r[0])) byKey.set(r[0], []);
+    byKey.get(r[0]).push(r);
+  }
+  return { rows: out, faults, recordTable: tables.length, byKey };
 };
 
 export const whole = r => r[1] === '' && r[3] === '';
@@ -27,14 +32,10 @@ export const isObject = (ctx, u) => {
 };
 
 export const contextOf = (req, opts = {}) => {
-  const { rows, faults, recordTable } = rowsOf(req.pairs, req.records);
+  const rowIndex = rowsOf(req.pairs, req.records);
+  const { rows, faults, recordTable } = rowIndex;
   const ws = workspace({ work: req.work, docs: req.docs ?? [], fresh: req.refresh === true, adapter: opts?.adapter ?? null });
   let view = projectView(req.project, req.work, req.packages, req.refresh === true);
-  const byKey = new Map();
-  for (const r of rows) {
-    if (!byKey.has(r[0])) byKey.set(r[0], []);
-    byKey.get(r[0]).push(r);
-  }
   const files = new Map();
   const unityFile = guid => {
     if (files.has(guid)) return files.get(guid);
@@ -44,19 +45,20 @@ export const contextOf = (req, opts = {}) => {
     files.set(guid, f);
     return f;
   };
-  const objectsOf = new Map();
+  const objectRows = new Map();
   for (const r of rows)
     if (whole(r) && r.target.family === 'unity' && isObject({ view: () => view }, r[2])) {
-      if (!objectsOf.has(r[2])) objectsOf.set(r[2], []);
-      objectsOf.get(r[2]).push(r[0]);
+      if (!objectRows.has(r[2])) objectRows.set(r[2], []);
+      objectRows.get(r[2]).push(r[0]);
     }
+  rowIndex.objectRows = objectRows;
   return {
-    req, ws, rows, faults, recordTable, byKey, unityFile, view: () => view, sourceOf: guid => view.prefabs.get(guid),
-    held: req.objects ?? {}, unseen: new Set(), objectsOf,
+    req, ws, rows, faults, recordTable, rowIndex, unityFile, view: () => view, sourceOf: guid => view.prefabs.get(guid),
+    held: req.objects ?? {}, unseen: new Set(), objectsOf: objectRows,
   };
 };
 
-export const rowsAt = (ctx, key) => ctx.byKey.get(key) ?? [];
+export const rowsAt = (ctx, key) => ctx.rowIndex.byKey.get(key) ?? [];
 
 export const tokenOf = key => key.split('/')[0];
 
