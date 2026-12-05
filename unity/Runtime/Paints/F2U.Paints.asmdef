@@ -1,0 +1,20 @@
+{
+  "name": "F2U.Paints",
+  "rootNamespace": "F2U",
+  "references": [
+    "FigmaGraph"
+  ],
+  "includePlatforms": [],
+  "excludePlatforms": [],
+  "autoReferenced": true,
+  "defineConstraints": [
+    "F2U_FIGMA_GRAPH"
+  ],
+  "versionDefines": [
+    {
+      "name": "com.roundtrip.figma-graph",
+      "expression": "0.1.0",
+      "define": "F2U_FIGMA_GRAPH"
+    }
+  ]
+}

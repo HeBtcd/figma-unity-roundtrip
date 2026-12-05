@@ -1,0 +1,8 @@
+{
+  "name": "F2U.Runtime",
+  "rootNamespace": "F2U",
+  "references": [],
+  "includePlatforms": [],
+  "excludePlatforms": [],
+  "autoReferenced": true
+}

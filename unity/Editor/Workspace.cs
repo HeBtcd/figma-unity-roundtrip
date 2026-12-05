@@ -171,7 +171,6 @@ namespace F2U
             foreach (var e in mine.Where(e => e.assets != null)) Park(e, info.isRedo);
             if (info.isRedo) { foreach (var e in mine) w.Put(e.path, e.AfterText()); w.Follow(); }
             else for (var i = mine.Count - 1; i >= 0; i--) w.Put(mine[i].path, mine[i].BeforeText());
-            // A prefab an edit changed in place is written back now, as Unity's own undo would.
             foreach (var path in mine.Select(e => e.path).Where(p => p.EndsWith(".prefab", StringComparison.Ordinal)).Distinct())
                 if (w.WritePending(path)) AssetDatabase.ImportAsset(path);
             foreach (var e in mine)

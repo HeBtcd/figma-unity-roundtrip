@@ -15,9 +15,6 @@ const scopeOf = (node, outer) => {
   return own === null ? outer : [...outer, { token: own, addr: node.address, node }];
 };
 
-// A component name: its token, or `token/rel` for a member at relative path `rel`. A token may itself
-// contain '/' (an unpublished component's is `~doc/id`), so a name is read back through the token
-// it carries, never by splitting. relOf(componentName(t, r), t) = r.
 export const componentName = (token, rel) => (rel === '' ? token : `${token}/${rel}`);
 export const relOf = n => n.key === n.token ? '' : n.key.startsWith(`${n.token}/`) ? n.key.slice(n.token.length + 1) : null;
 

@@ -119,7 +119,6 @@ namespace F2U
             return map.TryGetValue(gid, out var found) ? found : null;
         }
 
-        // Whether the prefab instance `o` is part of overrides `path` (or a field under it).
         public static bool IsOverridden(Object o, string path)
         {
             var source = PrefabUtility.GetCorrespondingObjectFromSource(o);
@@ -262,7 +261,6 @@ namespace F2U
             return d;
         }
 
-        // A serialized property as a slot of the structural map (Mirror.cs).
         public sealed class PropertySlot : IMirrorSlot
         {
             static readonly string[] XY = { "x", "y" }, XYZ = { "x", "y", "z" }, XYZW = { "x", "y", "z", "w" };
@@ -533,16 +531,11 @@ namespace F2U
         {
             made = new List<GameObject>();
             kernels = new List<string>();
-            // Every entry that is not made as planned is reported (Ax3), even when others are made.
             var problems = new List<string>();
-            // `known`: objects to put entries under in place of the ones their ids name (an object of a
-            // prefab, opened for editing).
             var byKernel = known != null ? new Dictionary<string, GameObject>(known) : new Dictionary<string, GameObject>();
             foreach (var entry in answer.At("added").Arr())
             {
                 var parentGid = entry.At("parent").Str();
-                // The holder, an object made earlier in this answer (or a place in an instance), or an
-                // existing object; a parent that is none of these is reported, never replaced by the holder.
                 GameObject parent;
                 if (byKernel.TryGetValue(parentGid ?? "", out var m)) parent = m;
                 else if (parentGid == Holder) parent = holder.gameObject;
@@ -571,8 +564,6 @@ namespace F2U
                     var src = AssetDatabase.LoadAssetAtPath<GameObject>(AssetDatabase.GUIDToAssetPath(template));
                     if (src == null) { problems.Add($"{entry.At("key").Str()}: template {template} does not exist; not made"); continue; }
                     go = (GameObject)PrefabUtility.InstantiatePrefab(src, parent.transform);
-                    // κ planned a copy of `planned`. When that is an instance of the template nested in
-                    // another prefab, the copy carries that prefab's overrides on it, not the bare template.
                     var planned = entry.At("planned").Str();
                     var at = planned != null ? Resolve(planned) as GameObject : null;
                     if (at != null && at != src && PrefabUtility.IsPartOfPrefabInstance(at))
@@ -580,8 +571,6 @@ namespace F2U
                         var why = CopyOverrides(at, src, go);
                         if (why != null) problems.Add($"{entry.At("key").Str()}: {why}");
                     }
-                    // Members of the instance that other entries go under, found by the object each copies.
-                    // One that cannot be found is reported only by the entries that needed it.
                     foreach (var place in entry.At("places").Arr())
                     {
                         var part = Resolve(place.At("source").Str()) as GameObject;
@@ -612,10 +601,6 @@ namespace F2U
             return records;
         }
 
-        // The overrides the prefab holding `at` makes on its instance of `template`, applied to `go`, a
-        // new instance of the same template. A reference to an object inside `at` is mapped to its
-        // counterpart in `go`; a modification that cannot be carried over exactly is not applied and is
-        // named. → null when every one was carried.
         static string CopyOverrides(GameObject at, GameObject template, GameObject go)
         {
             var mods = PrefabUtility.GetPropertyModifications(at);
@@ -626,8 +611,6 @@ namespace F2U
             foreach (var m in mods)
             {
                 if (m.target == null || AssetDatabase.GetAssetPath(m.target) != templatePath) { lost.Add(m.propertyPath); continue; }
-                // A reference into `at` maps to the copy; any other object of the prefab holding `at`
-                // has no counterpart outside it; an asset of its own (a sprite, a material) is kept.
                 if (m.objectReference != null && IsUnder(m.objectReference, at))
                 {
                     var mapped = Mapped(m.objectReference, at, go);
@@ -647,7 +630,6 @@ namespace F2U
             return t != null && (t == root.transform || t.IsChildOf(root.transform));
         }
 
-        // The object in `go` at the place `o` has in `at` (same path, same component index).
         static Object Mapped(Object o, GameObject at, GameObject go)
         {
             if (!IsUnder(o, at)) return null;

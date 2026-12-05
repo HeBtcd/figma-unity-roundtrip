@@ -6,12 +6,9 @@ namespace F2U
 {
     enum MirrorShape { Number, Integer, Bool, String, Enum, Color, Vector, List, Struct, Other }
 
-    // One serialized slot of a mirror component, as the structural map sees it. The editor adapts
-    // SerializedProperty to it (Apply.PropertySlot); nothing here depends on the engine.
     interface IMirrorSlot
     {
         MirrorShape Shape { get; }
-        // Enum: member names. Struct: field names. Vector: component names.
         IReadOnlyList<string> Names { get; }
         IMirrorSlot Field(string name);
         IMirrorSlot Element(int index);
@@ -24,14 +21,6 @@ namespace F2U
         void SetVector(double[] components);
     }
 
-    // The structural map from a Figma value (as JSON) into a mirror slot. Every value lands by its
-    // structure or yields errors naming the path; no table converts anything.
-    //   number → Number, or Integer when whole      bool → Bool        string → String
-    //   string → Enum member of exactly that name   {r,g,b,a} → Color  {x,y,…} → Vector
-    //   list → List, element by element
-    //   object → Struct, field by field: a field the value lacks is an error (a value Figma did
-    //            not give is not invented); a key the struct lacks is not read (the struct declares
-    //            what it holds)
     static class Mirror
     {
         public static List<string> Write(IMirrorSlot slot, object value, string at)

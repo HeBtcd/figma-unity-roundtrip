@@ -161,7 +161,6 @@ namespace F2U
         public string at;
         public object value;
         public List<object> box;
-        // Remove the override instead of writing: the object takes the value it derives (Ax7 unset).
         public bool clear;
         public LeafResolution resolution { get; set; }
         public string Key => pair[0].Str();

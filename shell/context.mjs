@@ -61,8 +61,6 @@ export const contextOf = (req, opts = {}) => {
 
 export const rowsAt = (ctx, key) => ctx.rowIndex.byKey.get(key) ?? [];
 
-// A member of a component's definition, by the name it is known by (relOf in model.mjs).
-
 export const memberOfDef = (def, n) => {
   const rel = relOf(n);
   if (rel === null) return null;

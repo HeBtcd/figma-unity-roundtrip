@@ -188,8 +188,6 @@ export function reconcile(sourceIR, targetIR, rules, ownership) {
     const e = evidence(id);
     if (e) state.set(id, e);
   }
-  // A place row (`^t`, at a node's specific name) gives a node with no counterpart a place: it is
-  // created under t when its parent has no counterpart, and derives below t as below a parent's.
   const placeOf = new Map();
   for (const id of S.nodes.keys()) {
     if (excluded.has(id) || state.get(id)?.paired) continue;

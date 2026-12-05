@@ -167,9 +167,6 @@ test('κ sync regression (corpus U2): a write held back for a planned create is 
   } finally { w.done(); }
 });
 
-// Item 5, case-neutral: a mirror component's property has the name and shape of a Figma field, so
-// any field binds by a row naming it twice, and the value arrives as Figma has it. Nothing here is
-// about strokes: `zzFuture` stands for a field no code has heard of.
 const MIRROR = '514c65f340d84c17288acecd63342375';
 const mirrorW = (fileKey, extra) => world({ fileKey,
   store: { [gidX(2, 'c'.repeat(32), 400)]: { comps: [{ cls: 224, object: '401' }, { cls: 114, object: '402', script: MIRROR }] } },
@@ -179,12 +176,14 @@ const byProp = k => Object.fromEntries(k.leaves.map(l => [l.pair[3], l.value]));
 
 test('κ sync (item 5): any Figma field binds to the mirror property of its name, and lands as Figma has it', () => {
   const zzFuture = { mode: 'SOMETHING_NEW', stops: [{ at: 0.5, color: { r: 1, g: 0, b: 0, a: 1 } }], nested: { flag: true } };
-  const strokePaints = [{ type: 'GRADIENT_LINEAR', visible: true, opacity: 0.5, blendMode: 'MULTIPLY', color: { r: 0, g: 0, b: 1, a: 1 } }];
+  const paint = { type: 'GRADIENT_LINEAR', visible: true, opacity: 0.5, blendMode: 'MULTIPLY', color: { r: 0, g: 0, b: 1, a: 1 } };
+  const strokePaints = [paint];
+  const AFFINE = { m00: 1, m01: 0, m02: 0, m10: 0, m11: 1, m12: 0 };
   const w = mirrorW('M1', { zzFuture, strokePaints, strokeWeight: 3, strokeAlign: 'OFFSET' });
   try {
     const k = w.run('reconcile', [mirrorRows('M1;8:1', ['zzFuture', 'strokePaints', 'strokeWeight', 'strokeAlign'])]);
     assert.deepEqual(k.faults.filter(x => x.kind === 'unencodable'), []);
-    assert.deepEqual(byProp(k), { zzFuture, strokePaints, strokeWeight: 3, strokeAlign: 'OFFSET' });
+    assert.deepEqual(byProp(k), { zzFuture, strokePaints: [{ ...paint, gradientStops: [], gradientTransform: AFFINE }], strokeWeight: 3, strokeAlign: 'OFFSET' });
     assert.ok(k.leaves.every(l => l.pair[2] === gidX(2, 'c'.repeat(32), 402)), 'every write lands on the mirror component');
   } finally { w.done(); }
 });
@@ -199,9 +198,7 @@ test('κ sync (item 5): with stroke.json before default.json, a stroke-only rect
       strokePaints: [{ type: 'SOLID', visible: true, opacity: 1, blendMode: 'NORMAL', color: { r: 1, g: 0, b: 0, a: 1 } }] })] });
   try {
     const enabled = tables => w.run('reconcile', tables).leaves.filter(l => l.pair[3] === 'm_Enabled').map(l => [l.declared[1], l.value]);
-    // The editor's chain puts a project's added tables before default.json.
     assert.deepEqual(enabled([[[KEY, '', GO, ''], ...at(table('stroke'))], at(table('default'))]), [['drawn', true]]);
-    // Without it, the Image follows the fill alone (μ's paint codec decides from the layers).
     assert.deepEqual(enabled([[[KEY, '', GO, '']], at(table('default'))]).map(x => x[0]), ['fillPaints']);
   } finally { w.done(); }
 });
@@ -647,9 +644,6 @@ test('κ preview: a paired node shows its counterpart; an excluded one is skippe
   } finally { w.done(); }
 });
 
-// A library component bound to a hand-made prefab. The consuming document carries the master's copy
-// on its dependency canvas; the library document holds the master itself, in a component set.
-// Popup.prefab: Popup(100) → [Button(110) →] btn(120).
 const LIBP = 'a'.repeat(32), LIBH = 'b'.repeat(32);
 const libWorld = ({ wrapper }) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'f2u-lib-'));
@@ -688,8 +682,6 @@ test('κ add: an instance of a library component stays a template instance when 
     const rows = [['popk', '', w.root, '']];
     const alone = w.add([w.consumer], rows), both = w.add([w.consumer, w.library], rows);
     assert.equal(alone.added.find(x => x.key === 'CONS;1:1')?.template, LIBP);
-    // The library's master sits in a component set: where a definition sits does not decide
-    // whether its instances are template instances.
     assert.deepEqual(shape(both), shape(alone));
     assert.deepEqual(kinds(both), kinds(alone));
   } finally { w.done(); }
@@ -714,7 +706,6 @@ test('κ add: a master-member row binds through a target wrapper; the member is 
     for (const docs of [[w.consumer], [w.consumer, w.library]]) {
       const a = w.add(docs, [['popk', '', w.root, ''], ['popk/5:1', '', w.btn, '']]);
       assert.deepEqual(shape(a), [['CONS;1:0', null], ['CONS;1:1', LIBP], ['CONS;1:1;5:2', null]], 'btn is the template copy of Popup/Button/btn');
-      // Lbl has no counterpart in btn: it is made, under btn's place in the new instance.
       assert.deepEqual(kinds(a), ['underived:CONS;1:1;5:2']);
       const inst = a.added.find(x => x.key === 'CONS;1:1');
       const btn = inst.places.find(p => p.key === 'CONS;1:1;5:1');
@@ -745,8 +736,6 @@ test('κ sync: a record from an earlier fallback keeps its pairing; a member row
   } finally { w.done(); }
 });
 
-// Whether a planned copy is a prefab instance is a fact of its target alone (κ plans `from`; ρ says
-// what that object is), never of where its source sits.
 test('κ add: a create copying a prefab root is an instance of it; one copying an inner object is uninstantiable', () => {
   const w = libWorld({ wrapper: false });
   try {
@@ -767,7 +756,6 @@ test('κ add: a create copying a prefab root is an instance of it; one copying a
 test('λ (Aλ2): a field the adapter omits at one value reads back as that value, and only where the node has it', async () => {
   const { cellsOf, PRINTED_UNLESS } = await import('../frontend/figma/figma.mjs');
   const src = fs.readFileSync(new URL('../figma-adapter/plugin/src/export-doc.mjs', import.meta.url), 'utf8');
-  // Every print guarded by its own value: `d.x = true` (absent means false), `….length) d.x =` (absent means empty).
   const guarded = new Set([...src.matchAll(/d\.(\w+) = true;/g), ...src.matchAll(/\.length\) d\.(\w+) = /g)].map(m => m[1]));
   assert.ok(guarded.size >= 4, `vacuous: ${[...guarded]}`);
   const table = new Map(PRINTED_UNLESS.map(([k, v, g]) => [k, { v, g }]));
@@ -800,7 +788,6 @@ test('μ clear: a planned clear reverts an instance member\'s override, and is a
     const rows = [['popk', '', w.root, ''], ['CONS;1:0', 'name', screen, 'm_Name'], ['CONS;1:1', 'name', inst, 'm_Name']];
     const ctx = contextOf({ project: w.proj, work: w.work, docs: [w.consumer], pairs: [rows], records, made: [], refresh: true });
     const planned = planOf(ctx, null, true);
-    // λ emits no unset today; turn the planned writes of `name` into clears.
     const mine = planned.out.plan.puts.filter(p => p.attr === 'm_Name' && [screen, inst].includes(p.target.node));
     assert.equal(mine.length, 2, 'both writes are planned');
     planned.out.plan.puts = planned.out.plan.puts.filter(p => !mine.includes(p));

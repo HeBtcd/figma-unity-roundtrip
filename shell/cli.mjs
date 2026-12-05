@@ -7,11 +7,6 @@ import { fieldsOf } from './mu.mjs';
 import { DECLARATIONS } from '../frontend/figma/figma.mjs';
 import { syncReconcile, addReconcile, treeReconcile, fieldLeavesOf, previewReconcile, componentsOf } from './unity-sync.mjs';
 
-const ENGINE = 'reconcile';
-const engineError = req => {
-  const engine = req.engine ?? process.env.F2U_ENGINE;
-  return engine === undefined || engine === ENGINE ? null : `engine '${engine}' is not available: the legacy kernel was removed, and '${ENGINE}' is the only engine`;
-};
 
 const adapterArgOf = argv => {
   const i = argv.indexOf('--adapter');
@@ -67,8 +62,7 @@ const COMMANDS = {
 const dispatch = (req, opts = {}) => {
   const f = COMMANDS[req.command];
   if (!f) return { ok: false, error: `unknown command '${req.command}'` };
-  const refused = engineError(req);
-  return refused ? { ok: false, error: refused } : { ok: true, ...f(req, opts) };
+  return { ok: true, ...f(req, opts) };
 };
 
 const answer = (req, opts = {}) => {

@@ -79,8 +79,11 @@ export function cellsOf(node) {
   put('paddingBottom', node.paddingBottom);
   put('cornerRadius', node.cornerRadius);
   put('rectangleCornerRadii', node.rectangleCornerRadii);
-  put('fillPaints', node.fillPaints);
-  if (Array.isArray(node.fillPaints)) node.fillPaints.forEach((p, i) => put(`fillPaints.${i}`, [p]));
+  put('fillPaints', paints(node.fillPaints));
+  put('strokePaints', paints(node.strokePaints));
+  put('effects', effects(node.effects));
+  put('fillGeometry', geoms(node.fillGeometry));
+  if (Array.isArray(node.fillPaints)) node.fillPaints.forEach((p, i) => put(`fillPaints.${i}`, [paint(p)]));
   put('fontSize', node.fontSize);
   put('textAutoResize', node.textAutoResize);
   put('textAlignHorizontal', node.textAlignHorizontal);
@@ -95,20 +98,13 @@ export function cellsOf(node) {
     if (segs) put('styledTextSegments', segs);
   }
   if (Array.isArray(node.fillPaints) || Array.isArray(node.strokePaints)) put('drawn', drawn(node));
-  // The adapter prints these fields only when they differ from one value. Where a field of the same
-  // group was printed (so the node has the field), its absence reads back as that value.
   for (const [k, v, group] of PRINTED_UNLESS) if (node[k] === undefined && node[group] !== undefined) put(k, structuredClone(v));
-  // Every other field of the node, under its Figma name and as Figma encodes it, so any field can
-  // bind to a property of the same name and shape (μ's structural map) without a change here.
   const done = new Set(out.map(c => c.path.split('.')[0]));
   for (const k of Object.keys(node).sort())
     if (!STRUCTURE.has(k) && !done.has(k)) put(k, node[k]);
   return out;
 }
 
-// [field, the value at which the adapter omits it, a field printed whenever the node has it]
-// (figma-adapter/plugin/src/export-doc.mjs). Read back, not assumed: core/unity-sync.test.mjs checks
-// this table against every print in that file that is guarded by the value.
 export const PRINTED_UNLESS = [
   ['locked', false, 'name'],
   ['borderStrokeWeightsIndependent', false, 'strokeWeight'],
@@ -117,12 +113,28 @@ export const PRINTED_UNLESS = [
   ['symbolData', { symbolOverrides: [] }, 'componentId'],
 ];
 
-// The tree itself, not a field of a node.
 const STRUCTURE = new Set(['id', 'type', 'children']);
 
-// Whether the node paints anything of its own: a visible fill, or a visible stroke of some weight.
+const RGBA0 = { r: 0, g: 0, b: 0, a: 0 };
+const AFFINE0 = { m00: 1, m01: 0, m02: 0, m10: 0, m11: 1, m12: 0 };
+const paint = p => p == null ? p : {
+  type: p.type, visible: p.visible ?? true, opacity: p.opacity ?? 1, blendMode: p.blendMode,
+  color: p.color ?? RGBA0, gradientStops: p.gradientStops ?? [], gradientTransform: p.gradientTransform ?? AFFINE0,
+  ...p,
+};
+const effect = e => e == null ? e : {
+  type: e.type, visible: e.visible ?? true, blendMode: e.blendMode,
+  color: e.color ?? RGBA0, offset: e.offset ?? { x: 0, y: 0 }, radius: e.radius ?? 0,
+  spread: e.spread ?? 0, showShadowBehindNode: e.showShadowBehindNode ?? false,
+  ...e,
+};
+const geom = g => g == null ? g : { ...g, overrideID: g.overrideID ?? 0 };
+const paints = ps => Array.isArray(ps) ? ps.map(paint) : ps;
+const effects = es => Array.isArray(es) ? es.map(effect) : es;
+const geoms = gs => Array.isArray(gs) ? gs.map(geom) : gs;
+
 const shows = ps => Array.isArray(ps) && ps.some(p => p && p.visible !== false);
-const drawn = node => shows(node.fillPaints) || (shows(node.strokePaints)
+const drawn = node => shows(node.fillPaints) || shows(node.effects) || (shows(node.strokePaints)
   && (node.borderStrokeWeightsIndependent === true
     ? [node.borderTopWeight, node.borderRightWeight, node.borderBottomWeight, node.borderLeftWeight].some(w => w > 0)
     : node.strokeWeight > 0));

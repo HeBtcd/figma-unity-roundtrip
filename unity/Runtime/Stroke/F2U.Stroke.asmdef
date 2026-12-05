@@ -4,19 +4,19 @@
   "references": [
     "F2U.Runtime",
     "UnityEngine.UI",
-    "LiveGraph"
+    "FigmaGraph"
   ],
   "includePlatforms": [],
   "excludePlatforms": [],
   "autoReferenced": true,
   "defineConstraints": [
-    "F2U_LIVE_GRAPH"
+    "F2U_FIGMA_GRAPH"
   ],
   "versionDefines": [
     {
-      "name": "com.roundtrip.live-graph",
+      "name": "com.roundtrip.figma-graph",
       "expression": "0.1.0",
-      "define": "F2U_LIVE_GRAPH"
+      "define": "F2U_FIGMA_GRAPH"
     }
   ]
 }

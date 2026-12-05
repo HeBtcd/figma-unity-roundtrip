@@ -7,7 +7,6 @@ import { isObject, defines, whole, memberOfDef, relOf } from './context.mjs';
 import { valueAt } from './mu.mjs';
 
 const NONE = 'none';
-// Faults that stop a node from being paired or made.
 const BLOCKING = new Set(['conflict', 'ambiguous', 'unplaced', 'unplaceable']);
 
 const baseMemo = new WeakMap();
@@ -275,8 +274,6 @@ function targetOf(ctx, seeds) {
 }
 
 
-// `place` ({ node, into }) asks for one node to be made under `into`: a place row at the node's
-// specific name, in the request's first table. The source is never changed (Ax1).
 export function planOf(ctx, place = null, trust = place != null) {
   const S = sourceOf(ctx);
   const compiled = compileRules(ctx, S.typeKeys);
@@ -344,9 +341,6 @@ function winningRowsOf(S, R, T, out) {
   return { counterpart, winners };
 }
 
-// The one lowering of κ's puts and clears. A put on an existing object becomes a leaf; a put on an
-// object this answer makes (`made`: seed → { unity, index, cells }) becomes a leaf on it (`fresh`);
-// a put on any other planned object waits for add; anything μ cannot lower is a fault.
 export function leavesOf(ctx, trust = false, planned = null, made = null) {
   const { S, R, T, out } = planned ?? planOf(ctx, null, trust);
   const { counterpart, winners } = winningRowsOf(S, R, T, out);
@@ -355,8 +349,6 @@ export function leavesOf(ctx, trust = false, planned = null, made = null) {
   const leaves = [];
   const facts = {};
   const waiting = new Set();
-  // Every planned put and clear ends as a leaf, a wait for an object add makes, or a fault (Ax3);
-  // `ledger` counts each outcome so the accounting can be checked (Aμ5).
   const unencodable = [];
   const ledger = { leaf: 0, awaits: 0, fault: 0 };
   const fault = x => { unencodable.push(x); ledger.fault++; };
@@ -392,10 +384,6 @@ export function leavesOf(ctx, trust = false, planned = null, made = null) {
     leaves.push(leaf); ledger.leaf++;
     facts[sid] ??= Object.fromEntries(cellsOf(e.node).map(x => [x.path, x.v]));
   }
-  // A clear removes the value's override, so the object takes the value of the object it derives
-  // from (Ax7 `unset` clears; in Unity, a prefab instance's property override is reverted). An object
-  // that derives from nothing has no value to return to: that clear is a fault. An object this answer
-  // makes has no overrides yet, so a clear on it already holds.
   const ownerOf = new Map();
   for (const n of T.values()) { ownerOf.set(n.id, n); for (const id of Object.values(n.parts ?? {})) ownerOf.set(id, n); }
   for (const c of out.plan.clears) {
@@ -414,7 +402,6 @@ export function leavesOf(ctx, trust = false, planned = null, made = null) {
 
 export function syncReconcile(ctx) {
   const { S, R, out, leaves, facts, waiting, unencodable, ledger } = leavesOf(ctx);
-  // The same partition add answers in: a node κ plans to create is `planned` (add makes it).
   const outcome = settle(S, R, out, S.nodes.map(n => n.id), new Map(out.plan.creates.map(c => [c.seed, 'planned'])), 'sync');
   const count = {};
   for (const o of outcome.values()) count[o] = (count[o] ?? 0) + 1;
@@ -477,12 +464,9 @@ function addPlan(ctx, top, into) {
   const mint = (parent, seed) => { const g = parseGid(parent); return gidOf(g.type === GID_FILE ? GID_FILE : g.type, g.guid, `${mintFileId(seed)}`, '0'); };
   const unityOf = new Map(), kind = new Map();
   const added = [], records = [];
-  // Each node under the top gets exactly one outcome (Ax5, in the answer's own terms).
   const outcome = new Map();
   for (const c of creates) {
     const parentKind = c.parent.seed !== undefined ? kind.get(c.parent.seed) : null;
-    // An implied member of a template instance is made by instantiating the template, not on its own.
-    // Its place in the instance is named (`places`), so what is made under it can go there.
     if (c.implied && parentKind?.template) {
       kind.set(c.seed, parentKind); outcome.set(c.seed, 'implied');
       if (c.from) {
@@ -493,8 +477,6 @@ function addPlan(ctx, top, into) {
       continue;
     }
     const parentUnity = c.parent.node !== undefined ? (c.parent.node === into ? into : undefined) : unityOf.get(c.parent.seed);
-    // Any other create needs a place: one under an existing object other than `into` has none here
-    // (Ax3: a fault, not a skip).
     if (parentUnity === undefined) { faults.push({ kind: 'unplaceable', source: c.seed, parent: c.parent.seed ?? c.parent.node }); outcome.set(c.seed, 'unplaceable'); continue; }
     const e = S.byId.get(c.seed);
     if (c.implied && parentKind?.copy) {
@@ -504,12 +486,8 @@ function addPlan(ctx, top, into) {
       unityOf.set(c.seed, unity); kind.set(c.seed, parentKind); outcome.set(c.seed, 'copied');
       continue;
     }
-    // A component set has no object of its own: its members go under its parent.
     if (e?.node.type === 'COMPONENT_SET') { unityOf.set(c.seed, parentUnity); kind.set(c.seed, {}); outcome.set(c.seed, 'flattened'); continue; }
     const name = e?.node.name ?? c.seed;
-    // κ plans the create as a copy of `c.from`. Whether that is a prefab instance, a scene copy or
-    // nothing Unity can instantiate is a fact of the target alone; the source plays no part.
-    // An implied member whose parent is not a template instance is made like any other create.
     let proto = c.from ?? null;
     while (proto && parseGid(proto)?.type === GID_FILE && T.get(proto)?.parent != null && T.get(proto)?.from) proto = T.get(proto).from;
     const from = proto && (parseGid(proto)?.type !== GID_FILE || T.get(proto)?.parent == null) ? parseGid(proto) : null;
@@ -541,10 +519,6 @@ function addPlan(ctx, top, into) {
 
 
 
-// Ax5 in an answer's own terms: every node in `ids` that the lowering did not decide (`outcome`) is
-// kept on its counterpart, excluded by a `none` row, blocked by a fault on it or an ancestor, or
-// waiting for an object its own pair row or record names. A node with none of these is a broken
-// invariant, and an error rather than a silent drop.
 function settle(S, R, out, ids, outcome, command) {
   const pairOf = new Map(out.plan.pairs.map(([sid, t]) => [sid, t]));
   const byId = new Map(S.nodes.map(n => [n.id, n]));
@@ -566,7 +540,6 @@ function settle(S, R, out, ids, outcome, command) {
   return outcome;
 }
 
-// The objects an answer makes, as μ's frame lookups see them (each under its parent).
 const registerMade = (ctx, added) => {
   for (const a of added) {
     if (!ctx.objectsOf.has(a.unity)) ctx.objectsOf.set(a.unity, []);
@@ -575,8 +548,6 @@ const registerMade = (ctx, added) => {
   }
 };
 
-// add: make what κ plans under `into`, then lower κ's puts on what it made with the one lowering
-// sync uses, so its faults include every write it cannot land. `atOrigin` draws the top at (0, 0).
 function generate(ctx, top, into, atOrigin = false) {
   const { added, records, faults, implied, paired, outcomes, planned } = addPlan(ctx, top, into);
   registerMade(ctx, added);
@@ -649,8 +620,6 @@ export function previewReconcile(ctx, d, top) {
   const t = tree.get(top.node.id);
   if (t?.unity) return { paired: t.unity, w, h, added: [], leaves: [] };
   if (t?.skip) return { skipped: true, w: 0, h: 0, added: [], leaves: [] };
-  // preview is add's answer, drawn: the generated node at its own origin, and of the writes on the
-  // objects add makes, those on plain objects' components (a template or copy draws its own content).
   const { added, faults, implied, paired, outcomes, fresh } = generate(ctx, top, HOLDER, true);
   const plain = new Set(added.flatMap((a, i) => (a.template || a.copy ? [] : [i])));
   return { w, h, added, faults, implied, paired, outcomes, leaves: fresh.filter(l => plain.has(l.index) && parseType(l.type) && !l.clear) };

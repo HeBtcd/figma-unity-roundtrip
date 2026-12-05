@@ -431,8 +431,6 @@ namespace F2U
         public void CollectWrites(RoundtripNodeContext ctx, List<RoundtripWrite> writes) { }
     }
 
-    // Every IFigmaMirror component (unity/Runtime/FigmaMirror.cs): a Figma value lands by its
-    // structure alone (Mirror.cs). No mirror component needs code here.
     sealed class MirrorCompanion : IRoundtripCompanion
     {
         public bool AppliesTo(Object target) => target is IFigmaMirror;

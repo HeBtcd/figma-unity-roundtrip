@@ -380,7 +380,6 @@ namespace F2U
                     if (Apply.IsOverridden(target, path)) dropped.Add(("clear did not take", leaf));
                     else cleared++;
 
-                // A mirror component renders nothing it cannot render exactly, and says what.
                 var unrendered = new List<(string why, Leaf leaf)>();
                 foreach (var g in leaves.GroupBy(l => (l.resolution as Land.LandedResolution)?.target).Where(g => g.Key is IFigmaMirror))
                     foreach (var why in ((IFigmaMirror)g.Key).Unsupported())
@@ -425,8 +424,6 @@ namespace F2U
             return allPassesUsedUndo;
         }
 
-        // A node whose parent already has a counterpart is made under that counterpart, where κ plans it
-        // (Ax5), in its scene or in its prefab; any other node is made as a new prefab.
         async Task<Dictionary<string, object>> GenerateInto(int doc, string id, string name, string into, List<Object> made)
         {
             var target = Apply.Resolve(into) as GameObject;
@@ -448,7 +445,6 @@ namespace F2U
                 return answer;
             }
 
-            // In a prefab: edit its contents, save, and give each new object the id it has in the asset.
             var path = AssetDatabase.GetAssetPath(target);
             var before = File.ReadAllText(path);
             var assetRoot = AssetDatabase.LoadAssetAtPath<GameObject>(path);
@@ -494,8 +490,6 @@ namespace F2U
             return t;
         }
 
-        // One add request, whatever the generation goes into: the answer, and the records file with the
-        // answer's records merged in (null when the answer makes nothing).
         async Task<(Dictionary<string, object> answer, string recordsFile, string recordsText)> AskAdd(int doc, string id, string name, string into, bool refresh)
         {
             var docs = w.KernelDocs();
@@ -595,8 +589,6 @@ namespace F2U
             }
         }
 
-// Remove the property modifications at `path` (and under it) from each target's prefab instance, so
-        // it takes its source's value again: the lowering of a cleared value.
         static void RevertOverrides(List<(Object target, string path)> clears)
         {
             foreach (var g in clears.Where(c => c.target != null).GroupBy(c => PrefabUtility.GetPrefabInstanceHandle(c.target)))
