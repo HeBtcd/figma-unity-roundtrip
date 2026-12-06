@@ -79,11 +79,12 @@ export function cellsOf(node) {
   put('paddingBottom', node.paddingBottom);
   put('cornerRadius', node.cornerRadius);
   put('rectangleCornerRadii', node.rectangleCornerRadii);
-  put('fillPaints', paints(node.fillPaints));
-  put('strokePaints', paints(node.strokePaints));
+  put('fillPaints', paints(node.fillPaints ?? node.fills));
+  put('strokePaints', paints(node.strokePaints ?? node.strokes));
   put('effects', effects(node.effects));
   put('fillGeometry', geoms(node.fillGeometry));
-  if (Array.isArray(node.fillPaints)) node.fillPaints.forEach((p, i) => put(`fillPaints.${i}`, [paint(p)]));
+  const fp = node.fillPaints ?? node.fills;
+  if (Array.isArray(fp)) fp.forEach((p, i) => put(`fillPaints.${i}`, [paint(p)]));
   put('fontSize', node.fontSize);
   put('textAutoResize', node.textAutoResize);
   put('textAlignHorizontal', node.textAlignHorizontal);
@@ -97,7 +98,7 @@ export function cellsOf(node) {
     const segs = styledRuns(node.styledTextSegments, node);
     if (segs) put('styledTextSegments', segs);
   }
-  if (Array.isArray(node.fillPaints) || Array.isArray(node.strokePaints)) put('drawn', drawn(node));
+  if (Array.isArray(node.fillPaints ?? node.fills) || Array.isArray(node.strokePaints ?? node.strokes)) put('drawn', drawn(node));
   for (const [k, v, group] of PRINTED_UNLESS) if (node[k] === undefined && node[group] !== undefined) put(k, structuredClone(v));
   const done = new Set(out.map(c => c.path.split('.')[0]));
   for (const k of Object.keys(node).sort())
@@ -118,18 +119,25 @@ const STRUCTURE = new Set(['id', 'type', 'children']);
 const RGBA0 = { r: 0, g: 0, b: 0, a: 0 };
 const AFFINE0 = { m00: 1, m01: 0, m02: 0, m10: 0, m11: 1, m12: 0 };
 const paint = p => p == null ? p : {
-  type: p.type, visible: p.visible ?? true, opacity: p.opacity ?? 1, blendMode: p.blendMode ?? 'NORMAL',
-  color: p.color ?? RGBA0, gradientStops: p.gradientStops ?? [], gradientTransform: p.gradientTransform ?? p.transform ?? AFFINE0,
   ...p,
+  type: p.type,
+  visible: p.visible ?? true,
+  opacity: p.opacity ?? 1,
   blendMode: p.blendMode ?? 'NORMAL',
+  color: p.color ?? RGBA0,
+  gradientStops: p.gradientStops ?? p.stops ?? [],
   gradientTransform: p.gradientTransform ?? p.transform ?? AFFINE0,
 };
 const effect = e => e == null ? e : {
-  type: e.type, visible: e.visible ?? true, blendMode: e.blendMode ?? 'NORMAL',
-  color: e.color ?? RGBA0, offset: e.offset ?? { x: 0, y: 0 }, radius: e.radius ?? 0,
-  spread: e.spread ?? 0, showShadowBehindNode: e.showShadowBehindNode ?? false,
   ...e,
+  type: e.type,
+  visible: e.visible ?? true,
   blendMode: e.blendMode ?? 'NORMAL',
+  color: e.color ?? RGBA0,
+  offset: e.offset ?? { x: 0, y: 0 },
+  radius: e.radius ?? 0,
+  spread: e.spread ?? 0,
+  showShadowBehindNode: e.showShadowBehindNode ?? false,
 };
 const geom = g => g == null ? g : { ...g, overrideID: g.overrideID ?? 0 };
 const paints = ps => Array.isArray(ps) ? ps.map(paint) : ps;
@@ -137,7 +145,7 @@ const effects = es => Array.isArray(es) ? es.map(effect) : es;
 const geoms = gs => Array.isArray(gs) ? gs.map(geom) : gs;
 
 const shows = ps => Array.isArray(ps) && ps.some(p => p && p.visible !== false);
-const drawn = node => shows(node.fillPaints) || shows(node.effects) || (shows(node.strokePaints)
+const drawn = node => shows(node.fillPaints ?? node.fills) || shows(node.effects) || (shows(node.strokePaints ?? node.strokes)
   && (node.borderStrokeWeightsIndependent === true
     ? [node.borderTopWeight, node.borderRightWeight, node.borderBottomWeight, node.borderLeftWeight].some(w => w > 0)
     : node.strokeWeight > 0));

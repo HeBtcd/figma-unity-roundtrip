@@ -1,6 +1,8 @@
 const UNSET = 0xffffffff;
 const g = (x) => (x && x.sessionID !== undefined && x.sessionID !== UNSET ? `${x.sessionID}:${x.localID}` : null);
 
+export const stripI = (s) => (/^I(?!\:)/.test(s) ? s.slice(1) : s);
+
 export function identity(design, fileKey = design?._origin?.fileKey ?? null) {
   const layer = new Map(), key = new Map(), name = new Map(), setName = new Map(), setKey = new Map(), remote = new Map();
   const put = (id, n) => {

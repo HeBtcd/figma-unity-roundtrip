@@ -7,7 +7,6 @@ import { fieldsOf } from './mu.mjs';
 import { DECLARATIONS } from '../frontend/figma/figma.mjs';
 import { syncReconcile, addReconcile, treeReconcile, fieldLeavesOf, previewReconcile, componentsOf } from './unity-sync.mjs';
 
-
 const adapterArgOf = argv => {
   const i = argv.indexOf('--adapter');
   if (i >= 0) {
@@ -93,8 +92,12 @@ const main = async () => {
   });
 };
 
-const invoked = process.argv[1]
-  && import.meta.url === new URL(`file:///${`${process.argv[1]}`.replaceAll('\\', '/')}`).href;
-if (invoked) main();
+const isInvoked = (argv1 = process.argv[1]) => {
+  if (!argv1) return false;
+  let target;
+  try { target = fs.realpathSync(argv1); } catch { target = path.resolve(argv1); }
+  return import.meta.url === pathToFileURL(target).href;
+};
+if (isInvoked()) main();
 
-export { dispatch };
+export { dispatch, isInvoked };

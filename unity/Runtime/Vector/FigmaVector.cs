@@ -14,7 +14,7 @@ namespace F2U
         public enum StrokeCap { NONE, ROUND, SQUARE, ARROW_LINES, ARROW_EQUILATERAL, TRIANGLE_ARROW_LINES, TRIANGLE_ARROW_FILLED }
         public enum StrokeJoin { MITER, BEVEL, ROUND }
         public enum WindingRule { NONZERO, EVENODD }
-        public enum BooleanOperation { UNION, INTERSECT, SUBTRACT, EXCLUDE }
+        public enum BooleanOperation { NONE, UNION, INTERSECT, SUBTRACT, EXCLUDE }
 
         [Serializable]
         public struct Geometry
@@ -50,6 +50,8 @@ namespace F2U
 
         public IEnumerable<string> Unsupported()
         {
+            if (booleanOperation != BooleanOperation.NONE)
+                yield return $"booleanOperation {booleanOperation}";
             var keptFills = FigmaPaints.Kept(fillPaints.layers);
             for (var i = 0; i < keptFills.Count; i++)
             {
@@ -79,15 +81,21 @@ namespace F2U
                     yield return $"strokeCap {strokeCap}";
             }
             if (dashPattern != null && dashPattern.Count > 0) yield return "dashPattern";
-            for (var i = 0; i < fillGeometry.Count; i++)
-                if (fillGeometry[i].windingRule != fillGeometry[0].windingRule)
-                    yield return "mixed windingRule";
             if (fillGeometry != null && fillGeometry.Count > 0)
             {
+                for (var i = 0; i < fillGeometry.Count; i++)
+                    if (fillGeometry[i].windingRule != fillGeometry[0].windingRule)
+                        yield return "mixed windingRule";
+                List<VectorMesh.Subpath> subpaths = null;
                 Path.PathError err = null;
-                try { Flattened(); }
+                try { subpaths = Flattened(); }
                 catch (Path.PathError e) { err = e; }
                 if (err != null) yield return $"fillGeometry {err.Reason}";
+                else if (keptFills.Count > 0)
+                {
+                    foreach (var s in subpaths)
+                        if (!s.Closed) { yield return "fillGeometry open subpath"; break; }
+                }
             }
         }
 
@@ -113,36 +121,18 @@ namespace F2U
                 h = h * 31 + (int)strokeCap;
                 h = h * 31 + (int)strokeJoin;
                 h = h * 31 + strokeMiterAngle.GetHashCode();
+                h = h * 31 + (int)booleanOperation;
                 h = h * 31 + (dashPattern == null ? 0 : dashPattern.Count);
                 if (fillPaints.layers != null)
-                    foreach (var p in fillPaints.layers) h = h * 31 + PaintHash(p);
-                foreach (var p in strokePaints) h = h * 31 + PaintHash(p);
-                foreach (var g in fillGeometry)
-                {
-                    h = h * 31 + (g.path == null ? 0 : g.path.GetHashCode());
-                    h = h * 31 + (int)g.windingRule;
-                }
-                return h;
-            }
-        }
-
-        static int PaintHash(FigmaPaint p)
-        {
-            unchecked
-            {
-                var h = (int)p.type * 31 + p.color.GetHashCode();
-                h = h * 31 + p.opacity.GetHashCode();
-                h = h * 31 + p.visible.GetHashCode();
-                h = h * 31 + (int)p.blendMode;
-                if (p.gradientStops != null)
-                    foreach (var s in p.gradientStops)
-                        h = h * 31 + s.position.GetHashCode() * 31 + s.color.GetHashCode();
-                h = h * 31 + p.gradientTransform.m00.GetHashCode();
-                h = h * 31 + p.gradientTransform.m01.GetHashCode();
-                h = h * 31 + p.gradientTransform.m02.GetHashCode();
-                h = h * 31 + p.gradientTransform.m10.GetHashCode();
-                h = h * 31 + p.gradientTransform.m11.GetHashCode();
-                h = h * 31 + p.gradientTransform.m12.GetHashCode();
+                    foreach (var p in fillPaints.layers) h = h * 31 + FigmaPaints.PaintHash(p);
+                if (strokePaints != null)
+                    foreach (var p in strokePaints) h = h * 31 + FigmaPaints.PaintHash(p);
+                if (fillGeometry != null)
+                    foreach (var g in fillGeometry)
+                    {
+                        h = h * 31 + (g.path == null ? 0 : g.path.GetHashCode());
+                        h = h * 31 + (int)g.windingRule;
+                    }
                 return h;
             }
         }
@@ -167,20 +157,25 @@ namespace F2U
             var w = rect.width;
             var h = rect.height;
 
-            VectorMesh.Mesh fill;
-            try { fill = VectorMesh.FillMesh(subpaths, fillRule); }
-            catch (VectorMesh.MeshError ex)
+            var keptFills = FigmaPaints.Kept(fillPaints.layers);
+            if (keptFills.Count > 0)
             {
-                Debug.LogError($"Figma Vector on '{name}': {ex.Message}", this);
-                return;
+                VectorMesh.Mesh fill;
+                try { fill = VectorMesh.FillMesh(subpaths, fillRule); }
+                catch (VectorMesh.MeshError ex)
+                {
+                    Debug.LogError($"Figma Vector on '{name}': {ex.Message}", this);
+                    return;
+                }
+                Emit(fill, keptFills, rect, w, h);
             }
-            Emit(fill, FigmaPaints.Kept(fillPaints.layers), rect, w, h);
 
-            if (strokeWeight > 0 && FigmaPaints.Kept(strokePaints).Count > 0)
+            var keptStrokes = FigmaPaints.Kept(strokePaints);
+            if (strokeWeight > 0 && keptStrokes.Count > 0)
             {
                 var cap = strokeCap == StrokeCap.ROUND ? "round" : strokeCap == StrokeCap.SQUARE ? "square" : "none";
                 var join = strokeJoin == StrokeJoin.ROUND ? "round" : strokeJoin == StrokeJoin.MITER ? "miter" : "bevel";
-                var miterLimit = strokeMiterAngle > 0 ? 1.0 / Math.Sin(strokeMiterAngle * (Math.PI / 180.0) / 2.0) : 1.0;
+                var miterLimit = FigmaVectorMath.MiterLimitFromAngle(strokeMiterAngle);
                 foreach (var s in subpaths)
                 {
                     VectorMesh.Mesh stroke;
@@ -190,7 +185,7 @@ namespace F2U
                         Debug.LogError($"Figma Vector on '{name}': {ex.Message}", this);
                         continue;
                     }
-                    Emit(stroke, FigmaPaints.Kept(strokePaints), rect, w, h);
+                    Emit(stroke, keptStrokes, rect, w, h);
                 }
             }
         }

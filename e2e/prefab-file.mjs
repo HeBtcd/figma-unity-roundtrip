@@ -126,11 +126,109 @@ const paintFacts = value => {
     }
     return { none: false, color: { r: round4(r), g: round4(g), b: round4(b), a: round4(coverage) } };
   }
-  if (layers.length === 1 && layers[0].type === 'IMAGE') return { none: false, image: layers[0], color: { r: 1, g: 1, b: 1, a: layers[0].opacity ?? 1 } };
+  if (layers.length === 1 && layers[0].type === 'IMAGE') {
+    if (layers[0].imageScaleMode === 'CROP') throw new Error('unsupported image CROP scale mode');
+    const hash = layers[0].image?.hash ?? layers[0].imageHash;
+    if (!hash) throw new Error('image paint has no hash');
+    return { none: false, image: layers[0], color: { r: 1, g: 1, b: 1, a: layers[0].opacity ?? 1 } };
+  }
   throw new Error('unsupported paint layer composition');
 };
 
 const escapeTmp = text => `${text ?? ''}`.replaceAll('<', '<noparse><</noparse>');
+
+const hex8 = c => [c?.r ?? 0, c?.g ?? 0, c?.b ?? 0, c?.a ?? 1]
+  .map(v => Math.max(0, Math.min(255, Math.round(v * 255))).toString(16).padStart(2, '0'))
+  .join('');
+
+const SUPPORTED_RUN_KEYS = new Set(['fills', 'fillPaints', 'fontSize', 'fontWeight', 'fontName', 'letterSpacing', 'lineHeight', 'textCase', 'textDecoration', 'hyperlink', 'styleID']);
+const TEXT_CASE_TAG = { ORIGINAL: '', UPPER: 'uppercase', LOWER: 'lowercase' };
+const DECORATION_TAG = { NONE: '', UNDERLINE: 'u', STRIKETHROUGH: 's' };
+
+function buildRunTags(style) {
+  if (!isObject(style)) return { open: '', close: '' };
+  for (const k of Object.keys(style)) if (!SUPPORTED_RUN_KEYS.has(k)) throw new Error(`unsupported TMP run style key ${k}`);
+  const tags = [];
+  const rawPaints = style.fillPaints ?? style.fills;
+  if (rawPaints != null) {
+    const wrapped = Array.isArray(rawPaints) ? { layers: rawPaints } : rawPaints;
+    const p = paintFacts(wrapped);
+    if (p.image) throw new Error('TMP image paints are not representable in rich text');
+    tags.push(['color', `=#${hex8(p.none ? { r: 0, g: 0, b: 0, a: 0 } : p.color)}`]);
+  }
+  if (style.fontSize !== undefined) {
+    if (typeof style.fontSize !== 'number') throw new Error('invalid TMP run fontSize');
+    tags.push(['size', `=${style.fontSize}`]);
+  }
+  let boldAdded = false;
+  if (style.fontWeight !== undefined) {
+    if (typeof style.fontWeight !== 'number') throw new Error('invalid TMP run fontWeight');
+    if (style.fontWeight >= 600) { tags.push(['b', '']); boldAdded = true; }
+  }
+  if (style.fontName !== undefined) {
+    if (!isObject(style.fontName)) throw new Error('invalid TMP run fontName');
+    const fs = `${style.fontName.style ?? ''}`;
+    if (!boldAdded && /bold/i.test(fs)) tags.push(['b', '']);
+    if (/italic/i.test(fs)) tags.push(['i', '']);
+  }
+  if (style.letterSpacing !== undefined) {
+    if (!isObject(style.letterSpacing) || typeof style.letterSpacing.value !== 'number') throw new Error('invalid TMP run letterSpacing');
+    const u = style.letterSpacing.units;
+    if (u === 'PIXELS') tags.push(['cspace', `=${round4(style.letterSpacing.value)}`]);
+    else if (u === 'PERCENT') tags.push(['cspace', `=${round4(style.letterSpacing.value / 100)}em`]);
+    else throw new Error(`unsupported TMP letterSpacing units ${u}`);
+  }
+  if (style.lineHeight !== undefined) {
+    if (!isObject(style.lineHeight)) throw new Error('invalid TMP run lineHeight');
+    const u = style.lineHeight.units;
+    if (u === 'PIXELS' && typeof style.lineHeight.value === 'number') tags.push(['line-height', `=${round4(style.lineHeight.value)}`]);
+    else if (u === 'PERCENT' && typeof style.lineHeight.value === 'number') tags.push(['line-height', `=${round4(style.lineHeight.value)}%`]);
+    else if (u !== 'AUTO') throw new Error(`unsupported TMP lineHeight units ${u}`);
+  }
+  if (style.textCase !== undefined) {
+    if (!(style.textCase in TEXT_CASE_TAG)) throw new Error(`unsupported TMP textCase ${style.textCase}`);
+    const t = TEXT_CASE_TAG[style.textCase];
+    if (t) tags.push([t, '']);
+  }
+  if (style.textDecoration !== undefined) {
+    if (!(style.textDecoration in DECORATION_TAG)) throw new Error(`unsupported TMP textDecoration ${style.textDecoration}`);
+    const t = DECORATION_TAG[style.textDecoration];
+    if (t) tags.push([t, '']);
+  }
+  return {
+    open: tags.map(([t, a]) => `<${t}${a}>`).join(''),
+    close: [...tags].reverse().map(([t]) => `</${t}>`).join(''),
+  };
+}
+
+function toTmpText(v) {
+  if (typeof v === 'string') return escapeTmp(v);
+  const chars = `${v?.characters ?? v?.text ?? ''}`;
+  const runs = Array.isArray(v?.runs) ? v.runs : [];
+  if (runs.length === 0) return escapeTmp(chars);
+  const valid = runs
+    .filter(Boolean)
+    .map(r => ({ start: Math.max(0, Math.trunc(r.start ?? 0)), end: Math.min(chars.length, Math.trunc(r.end ?? 0)), style: r.style }))
+    .filter(r => r.end > r.start)
+    .sort((a, b) => a.start - b.start || a.end - b.end);
+  let out = '';
+  let i = 0;
+  while (i < chars.length) {
+    const hit = valid.find(r => r.start <= i && i < r.end);
+    if (!hit) {
+      let nextStart = chars.length;
+      for (const r of valid) if (r.start > i && r.start < nextStart) nextStart = r.start;
+      out += escapeTmp(chars.slice(i, nextStart));
+      i = nextStart;
+      continue;
+    }
+    const slice = escapeTmp(chars.slice(i, hit.end));
+    const tags = buildRunTags(hit.style);
+    out += `${tags.open}${slice}${tags.close}`;
+    i = hit.end;
+  }
+  return out;
+}
 
 export class PrefabFile {
   constructor(file, guid) {
@@ -303,10 +401,7 @@ export class PrefabFile {
       case 'm_enableWordWrapping': return value !== 'WIDTH_AND_HEIGHT' && value !== 'False' ? 1 : 0;
       case 'm_fontSize':
       case 'm_fontSizeBase': return round4(value);
-      case 'm_text': {
-        if ((value?.runs ?? []).length !== 0) throw new Error('headless TMP text apply supports empty runs only');
-        return escapeTmp(value?.characters ?? value);
-      }
+      case 'm_text': return toTmpText(value);
       case 'm_fontColor': {
         const paint = paintFacts(value);
         if (paint.image) throw new Error('TMP image paints are not representable as m_fontColor');
@@ -317,7 +412,10 @@ export class PrefabFile {
         if (paint.image) return paint.color;
         return paint.none ? { r: 1, g: 1, b: 1, a: 0 } : paint.color;
       }
-      case 'm_Enabled': return paintFacts(value).none ? 0 : 1;
+      case 'm_Enabled':
+        return typeof value === 'boolean' ? (value ? 1 : 0)
+          : typeof value === 'number' ? (value !== 0 ? 1 : 0)
+          : (paintFacts(value).none ? 0 : 1);
       case 'm_Sprite': {
         const paint = paintFacts(value);
         if (!paint.image) return ref(null);

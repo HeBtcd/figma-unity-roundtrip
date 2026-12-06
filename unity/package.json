@@ -1,7 +1,7 @@
 {
   "name": "com.roundtrip",
   "displayName": "Roundtrip",
-  "version": "0.2.0",
+  "version": "0.4.0",
   "unity": "2022.3",
   "license": "MIT",
   "description": "Pair Figma nodes and fields with your own Unity objects and properties, make new frames into GameObjects, and sync values in place.",

@@ -133,6 +133,23 @@ const parseMap = (lines, i, base, key, obj) => {
   return { v: obj, i };
 };
 
+const seqMapEntry = rt => {
+  if (rt[0] === '"' || rt[0] === "'") {
+    const q = rt[0];
+    for (let k = 1; k < rt.length; k++) {
+      if (q === '"' && rt[k] === '\\') { k++; continue; }
+      if (q === "'" && rt[k] === "'" && rt[k + 1] === "'") { k++; continue; }
+      if (rt[k] === q) {
+        const cm = /^\s*:(?:\s+(.*)|)$/.exec(rt.slice(k + 1));
+        return cm ? [scalar(rt.slice(0, k + 1), ''), cm[1] ?? ''] : null;
+      }
+    }
+    return null;
+  }
+  const m = /^([^:]+):(?:\s+(.*)|)$/.exec(rt);
+  return m ? [m[1].trim(), m[2] ?? ''] : null;
+};
+
 const parseSeq = (lines, i, base, key) => {
   const arr = [];
   while (i < lines.length) {
@@ -155,10 +172,10 @@ const parseSeq = (lines, i, base, key) => {
     }
     const rt = rest.trim();
     if (rt.startsWith('{') || rt.startsWith('[')) { arr.push(atom(rt, key)); i++; continue; }
-    const m = /^([^:]+):\s*(.*)$/.exec(rt);
-    if (m) {
+    const entry = seqMapEntry(rt);
+    if (entry) {
       const obj = {};
-      const k = m[1].trim(), v = m[2];
+      const [k, v] = entry;
       if (v !== '') obj[k] = atom(v, k);
       else {
         const sub = parseValue(lines, i + 1, ind + 2, k);
@@ -190,6 +207,7 @@ const parseValue = (lines, i, parentInd, key) => {
 const parseObject = (lines, i) => {
   const header = lines[i];
   const m = /^--- !u!(\d+) &(-?\d+)( stripped)?\s*$/.exec(header.trim());
+  if (!m) throw new Error(`invalid unity yaml object header: ${header}`);
   const doc = { fileID: m[2], classId: Number(m[1]), typeName: '', stripped: m[3] !== undefined, members: {} };
   i++;
   while (i < lines.length && lines[i].trim() === '') i++;

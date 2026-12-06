@@ -1,8 +1,8 @@
-import { identity } from './identity.mjs';
+import { identity, stripI } from './identity.mjs';
 
 const annotate = node => {
   if (typeof node.id === 'string' && node.id.includes(';'))
-    node.master = node.id.split(';').at(-1).replace(/^I(?!\:)/, '');
+    node.master = stripI(node.id.split(';').at(-1));
   node.origin = node.master ?? node.id;
   for (const c of node.children ?? []) annotate(c);
 };

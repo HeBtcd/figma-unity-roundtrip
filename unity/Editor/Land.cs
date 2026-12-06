@@ -225,8 +225,8 @@ namespace F2U
                 t.localScale = real.localScale;
                 if (rt != null)
                 {
-                    if (f.TryGetValue("m_SizeDelta.x", out var w)) { rect.SetSizeWithCurrentAnchors(RectTransform.Axis.Horizontal, (float)(double)w); rect.sizeDelta = new Vector2(R(rect.sizeDelta.x), rect.sizeDelta.y); }
-                    if (f.TryGetValue("m_SizeDelta.y", out var h)) { rect.SetSizeWithCurrentAnchors(RectTransform.Axis.Vertical, (float)(double)h); rect.sizeDelta = new Vector2(rect.sizeDelta.x, R(rect.sizeDelta.y)); }
+                    if (f.TryGetValue("m_SizeDelta.x", out var w) && w is double wd) { rect.SetSizeWithCurrentAnchors(RectTransform.Axis.Horizontal, (float)wd); rect.sizeDelta = new Vector2(R(rect.sizeDelta.x), rect.sizeDelta.y); }
+                    if (f.TryGetValue("m_SizeDelta.y", out var h) && h is double hd) { rect.SetSizeWithCurrentAnchors(RectTransform.Axis.Vertical, (float)hd); rect.sizeDelta = new Vector2(rect.sizeDelta.x, R(rect.sizeDelta.y)); }
                 }
                 var m = f.TryGetValue("m_LocalRotation", out var mq) ? mq : f.TryGetValue("m_LocalScale.x", out var ms) ? ms : f.TryGetValue("m_LocalEulerAnglesHint.z", out var md) ? md : null;
                 float deg = 0, mirror = 1;
@@ -242,8 +242,8 @@ namespace F2U
                 {
                     var ap = rect.anchoredPosition;
                     var rootless = real.parent == null && !boxes.ContainsKey(real);
-                    if (f.TryGetValue("m_AnchoredPosition.x", out var x)) { ap.x = 0; rect.anchoredPosition = ap; ap.x = rootless ? R((float)(double)x) : R(pr.xMin + (float)(double)x - Corner().x); rect.anchoredPosition = ap; }
-                    if (f.TryGetValue("m_AnchoredPosition.y", out var y)) { ap.y = 0; rect.anchoredPosition = ap; ap.y = rootless ? R(-(float)(double)y) : R(pr.yMax - (float)(double)y - Corner().y); rect.anchoredPosition = ap; }
+                    if (f.TryGetValue("m_AnchoredPosition.x", out var x) && x is double xd) { ap.x = 0; rect.anchoredPosition = ap; ap.x = rootless ? R((float)xd) : R(pr.xMin + (float)xd - Corner().x); rect.anchoredPosition = ap; }
+                    if (f.TryGetValue("m_AnchoredPosition.y", out var y) && y is double yd) { ap.y = 0; rect.anchoredPosition = ap; ap.y = rootless ? R(-(float)yd) : R(pr.yMax - (float)yd - Corner().y); rect.anchoredPosition = ap; }
                 }
                 so = new SerializedObject(t);
                 if (m != null && f.ContainsKey("m_LocalEulerAnglesHint.z"))

@@ -248,6 +248,13 @@ namespace F2U
                         return new Dictionary<string, object> { ["$ref"] = fid.ToString(CultureInfo.InvariantCulture), ["guid"] = guid, ["type"] = 3.0 };
                     return new Dictionary<string, object> { ["$ref"] = Gid(o) };
             }
+            if (p.isArray)
+            {
+                var arr = new List<object>();
+                for (var i = 0; i < p.arraySize; i++)
+                    arr.Add(Read(p.GetArrayElementAtIndex(i)));
+                return arr;
+            }
             if (!p.hasChildren) return null;
             var d = new Dictionary<string, object>();
             var it = p.Copy();

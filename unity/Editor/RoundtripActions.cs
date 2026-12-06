@@ -367,8 +367,9 @@ namespace F2U
                             dynamicChecks.Add((wWrite.Target, wWrite.PropertyPath, Apply.Read(wp)));
                             wWrite.ApplyValue(wp);
                             var wt = wp.serializedObject.targetObject;
-                            if (wt != null && PrefabUtility.IsPartOfPrefabInstance(wt) && EditorUtility.IsPersistent(wt))
-                                overrideWrites.Add((wt, wWrite.PropertyPath, OverrideValue(wp)));
+                            if (wt != null && PrefabUtility.IsPartOfPrefabInstance(wt) && EditorUtility.IsPersistent(wt)
+                                && TryOverrideValue(wp, out var ovVal))
+                                overrideWrites.Add((wt, wWrite.PropertyPath, ovVal));
                         }
                     }
                 }
@@ -569,23 +570,23 @@ namespace F2U
             return done.Task;
         }
 
-        static object OverrideValue(SerializedProperty p)
+        static bool TryOverrideValue(SerializedProperty p, out object value)
         {
             switch (p.propertyType)
             {
-                case SerializedPropertyType.String: return p.stringValue;
+                case SerializedPropertyType.String: value = p.stringValue; return true;
                 case SerializedPropertyType.Integer:
-                case SerializedPropertyType.Enum: return (object)p.longValue;
-                case SerializedPropertyType.Boolean: return p.boolValue;
-                case SerializedPropertyType.Float: return p.doubleValue;
-                case SerializedPropertyType.Color: return p.colorValue;
-                case SerializedPropertyType.Vector2: return p.vector2Value;
-                case SerializedPropertyType.Vector3: return p.vector3Value;
-                case SerializedPropertyType.Vector4: return p.vector4Value;
-                case SerializedPropertyType.Quaternion: return p.quaternionValue;
-                case SerializedPropertyType.Rect: return p.rectValue;
-                case SerializedPropertyType.ObjectReference: return p.objectReferenceValue;
-                default: return null;
+                case SerializedPropertyType.Enum: value = (object)p.longValue; return true;
+                case SerializedPropertyType.Boolean: value = p.boolValue; return true;
+                case SerializedPropertyType.Float: value = p.doubleValue; return true;
+                case SerializedPropertyType.Color: value = p.colorValue; return true;
+                case SerializedPropertyType.Vector2: value = p.vector2Value; return true;
+                case SerializedPropertyType.Vector3: value = p.vector3Value; return true;
+                case SerializedPropertyType.Vector4: value = p.vector4Value; return true;
+                case SerializedPropertyType.Quaternion: value = p.quaternionValue; return true;
+                case SerializedPropertyType.Rect: value = p.rectValue; return true;
+                case SerializedPropertyType.ObjectReference: value = p.objectReferenceValue; return true;
+                default: value = null; return false;
             }
         }
 
@@ -608,7 +609,7 @@ namespace F2U
             var byHandle = new Dictionary<Object, List<(Object source, string path, object value)>>();
             foreach (var (target, path, value) in writes)
             {
-                if (target == null || value == null) continue;
+                if (target == null) continue;
                 var handle = PrefabUtility.GetPrefabInstanceHandle(target);
                 var source = PrefabUtility.GetCorrespondingObjectFromSource(target);
                 if (handle == null || source == null) continue;
@@ -680,6 +681,9 @@ namespace F2U
                             break;
                         case Object o:
                             entries.Add((path, "", o));
+                            break;
+                        case null:
+                            entries.Add((path, "", null));
                             break;
                     }
 

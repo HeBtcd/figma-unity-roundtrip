@@ -52,6 +52,27 @@ namespace F2U
             return kept;
         }
 
+        public static int PaintHash(FigmaPaint p)
+        {
+            unchecked
+            {
+                var h = (int)p.type * 31 + p.color.GetHashCode();
+                h = h * 31 + p.opacity.GetHashCode();
+                h = h * 31 + p.visible.GetHashCode();
+                h = h * 31 + (int)p.blendMode;
+                if (p.gradientStops != null)
+                    foreach (var s in p.gradientStops)
+                        h = h * 31 + s.position.GetHashCode() * 31 + s.color.GetHashCode();
+                h = h * 31 + p.gradientTransform.m00.GetHashCode();
+                h = h * 31 + p.gradientTransform.m01.GetHashCode();
+                h = h * 31 + p.gradientTransform.m02.GetHashCode();
+                h = h * 31 + p.gradientTransform.m10.GetHashCode();
+                h = h * 31 + p.gradientTransform.m11.GetHashCode();
+                h = h * 31 + p.gradientTransform.m12.GetHashCode();
+                return h;
+            }
+        }
+
         public static Color Sample(FigmaPaint p, Vector2 uv)
         {
             Color c;
@@ -77,18 +98,21 @@ namespace F2U
         static Color Ramp(List<FigmaGradientStop> stops, float t)
         {
             var n = stops.Count;
-            if (t <= stops[0].position) return stops[0].color;
-            if (t >= stops[n - 1].position) return stops[n - 1].color;
+            if (n == 1) return stops[0].color;
+            var sorted = new List<FigmaGradientStop>(stops);
+            sorted.Sort((a, b) => a.position.CompareTo(b.position));
+            if (t <= sorted[0].position) return sorted[0].color;
+            if (t >= sorted[n - 1].position) return sorted[n - 1].color;
             for (var i = 1; i < n; i++)
             {
-                if (t > stops[i].position) continue;
-                var a = stops[i - 1];
-                var b = stops[i];
+                if (t > sorted[i].position) continue;
+                var a = sorted[i - 1];
+                var b = sorted[i];
                 var span = b.position - a.position;
                 var f = span > 0 ? (t - a.position) / span : 0f;
                 return Color.Lerp(a.color, b.color, f);
             }
-            return stops[n - 1].color;
+            return sorted[n - 1].color;
         }
 
         public static Color Composite(List<FigmaPaint> kept, Vector2 uv)

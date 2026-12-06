@@ -10,22 +10,10 @@ namespace F2U
     [DisallowMultipleComponent]
     public class FigmaStroke : BaseMeshEffect, IFigmaMirror
     {
-        public enum PaintType { SOLID, GRADIENT_LINEAR, GRADIENT_RADIAL, GRADIENT_ANGULAR, GRADIENT_DIAMOND, IMAGE, EMOJI, VIDEO, PATTERN, NOISE, CUSTOM }
-        public enum BlendMode { PASS_THROUGH, NORMAL, DARKEN, MULTIPLY, LINEAR_BURN, COLOR_BURN, LIGHTEN, SCREEN, LINEAR_DODGE, COLOR_DODGE, OVERLAY, SOFT_LIGHT, HARD_LIGHT, DIFFERENCE, EXCLUSION, HUE, SATURATION, COLOR, LUMINOSITY, UNSET }
         public enum StrokeAlign { CENTER, INSIDE, OUTSIDE, OFFSET }
         public enum StrokeJoin { MITER, BEVEL, ROUND }
 
-        [Serializable]
-        public struct Paint
-        {
-            public PaintType type;
-            public Color color;
-            public float opacity;
-            public bool visible;
-            public BlendMode blendMode;
-        }
-
-        public List<Paint> strokePaints = new List<Paint>();
+        public List<FigmaPaint> strokePaints = new List<FigmaPaint>();
         public float strokeWeight;
         public StrokeAlign strokeAlign;
         public StrokeJoin strokeJoin;
@@ -42,23 +30,28 @@ namespace F2U
 
         public IEnumerable<string> Unsupported()
         {
-            for (var i = 0; i < strokePaints.Count; i++)
+            if (strokePaints != null)
             {
-                var p = strokePaints[i];
-                if (!p.visible) continue;
-                if (p.type != PaintType.SOLID) yield return $"strokePaints[{i}].type {p.type}";
-                if (p.blendMode != BlendMode.NORMAL && p.blendMode != BlendMode.PASS_THROUGH) yield return $"strokePaints[{i}].blendMode {p.blendMode}";
+                for (var i = 0; i < strokePaints.Count; i++)
+                {
+                    var p = strokePaints[i];
+                    if (!p.visible) continue;
+                    if (p.type != FigmaPaintType.SOLID) yield return $"strokePaints[{i}].type {p.type}";
+                    if (p.blendMode != FigmaBlendMode.NORMAL && p.blendMode != FigmaBlendMode.PASS_THROUGH)
+                        yield return $"strokePaints[{i}].blendMode {p.blendMode}";
+                }
             }
-            if (dashPattern.Count > 0) yield return "dashPattern";
+            if (dashPattern != null && dashPattern.Count > 0) yield return "dashPattern";
             if (strokeAlign == StrokeAlign.OFFSET) yield return "strokeAlign OFFSET";
             if (borderStrokeWeightsIndependent && !(borderTopWeight == borderRightWeight && borderTopWeight == borderBottomWeight && borderTopWeight == borderLeftWeight))
                 yield return "border weights differ";
-            if (graphic != null && graphic.mainTexture != Texture2D.whiteTexture) yield return $"{graphic.GetType().Name} is textured";
+            if (graphic != null && graphic.mainTexture != null && graphic.mainTexture != Texture2D.whiteTexture)
+                yield return $"{graphic.GetType().Name} is textured";
         }
 
         public override void ModifyMesh(VertexHelper vh)
         {
-            if (!IsActive() || strokePaints.Count == 0) return;
+            if (!IsActive() || strokePaints == null || strokePaints.Count == 0) return;
             var key = Fingerprint();
             if (key != _key) Rebuild(key);
             if (_indices.Count > 0) vh.AddUIVertexStream(_stream, _indices);
@@ -87,14 +80,8 @@ namespace F2U
                 h = h * 31 + rectangleTopRightCornerRadius.GetHashCode();
                 h = h * 31 + rectangleBottomRightCornerRadius.GetHashCode();
                 h = h * 31 + rectangleBottomLeftCornerRadius.GetHashCode();
-                foreach (var p in strokePaints)
-                {
-                    h = h * 31 + (int)p.type;
-                    h = h * 31 + p.color.GetHashCode();
-                    h = h * 31 + p.opacity.GetHashCode();
-                    h = h * 31 + p.visible.GetHashCode();
-                    h = h * 31 + (int)p.blendMode;
-                }
+                if (strokePaints != null)
+                    foreach (var p in strokePaints) h = h * 31 + FigmaPaints.PaintHash(p);
                 var tex = graphic != null ? graphic.mainTexture : null;
                 h = h * 31 + (tex == null ? 0 : tex.GetHashCode());
                 return h;
@@ -127,9 +114,8 @@ namespace F2U
             }
 
             var n = mesh.Vertices.Length / 2;
-            foreach (var p in strokePaints)
+            foreach (var p in FigmaPaints.Kept(strokePaints))
             {
-                if (!p.visible) continue;
                 var c = p.color;
                 c.a *= p.opacity;
                 var color = (Color32)c;

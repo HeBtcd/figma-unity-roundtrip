@@ -1,8 +1,10 @@
 
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { unzip } from '../frontend/figma/zip.mjs';
+import { designJsonOf, documentOf } from '../frontend/figma/session.mjs';
 
 export const IR_VERSION = 'figma-render/1';
 
@@ -58,11 +60,12 @@ const hex8 = c => [c.r, c.g, c.b, c.a].map(v => Math.round(Math.max(0, Math.min(
 
 const radiiOf = n => {
   const base = num(n.cornerRadius);
+  const arr = Array.isArray(n.rectangleCornerRadii) && n.rectangleCornerRadii.length === 4 ? n.rectangleCornerRadii : null;
   return [
-    num(n.rectangleTopLeftCornerRadius, base),
-    num(n.rectangleTopRightCornerRadius, base),
-    num(n.rectangleBottomRightCornerRadius, base),
-    num(n.rectangleBottomLeftCornerRadius, base),
+    num(n.rectangleTopLeftCornerRadius ?? arr?.[0], base),
+    num(n.rectangleTopRightCornerRadius ?? arr?.[1], base),
+    num(n.rectangleBottomRightCornerRadius ?? arr?.[2], base),
+    num(n.rectangleBottomLeftCornerRadius ?? arr?.[3], base),
   ];
 };
 
@@ -75,7 +78,8 @@ const clips = n => {
 
 const PAINT = {
   SOLID: 'solid', IMAGE: 'image',
-  GRADIENT_LINEAR: 'gradient-linear', GRADIENT_RADIAL: 'gradient-radial', GRADIENT_ANGULAR: 'gradient-angular',
+  GRADIENT_LINEAR: 'gradient-linear', GRADIENT_RADIAL: 'gradient-radial',
+  GRADIENT_ANGULAR: 'gradient-angular', GRADIENT_DIAMOND: 'gradient-diamond',
 };
 const OK_BLEND = new Set(['NORMAL', 'PASS_THROUGH']);
 
@@ -96,16 +100,19 @@ function normPaint(p) {
         },
       };
     }
-    case 'GRADIENT_LINEAR': case 'GRADIENT_RADIAL': case 'GRADIENT_ANGULAR': {
-      const stops = (Array.isArray(p.gradientStops) ? p.gradientStops : [])
+    case 'GRADIENT_LINEAR': case 'GRADIENT_RADIAL': case 'GRADIENT_ANGULAR': case 'GRADIENT_DIAMOND': {
+      const rawStops = Array.isArray(p.gradientStops) ? p.gradientStops : Array.isArray(p.stops) ? p.stops : [];
+      const stops = rawStops
         .map(s => ({ position: num(s?.position), color: colorOf(s?.color) }))
         .sort((a, b) => a.position - b.position || hex8(a.color).localeCompare(hex8(b.color)));
+      const rawHandles = Array.isArray(p.gradientHandlePositions)
+        ? p.gradientHandlePositions
+        : Array.isArray(p.handles) ? p.handles : null;
       return {
         paint: {
           ...common, kind: PAINT[p.type], stops,
           transform: tOf(p.gradientTransform ?? p.transform),
-          ...(Array.isArray(p.gradientHandlePositions)
-            ? { handles: p.gradientHandlePositions.map(h => ({ x: num(h?.x), y: num(h?.y) })) } : {}),
+          ...(rawHandles ? { handles: rawHandles.map(h => ({ x: num(h?.x), y: num(h?.y) })) } : {}),
         },
       };
     }
@@ -179,6 +186,23 @@ function textProps(n) {
 
 const MAX_INSTANCE_DEPTH = 16;
 
+const guidText = g => (typeof g === 'string' ? g
+  : g && g.sessionID !== undefined && g.localID !== undefined ? `${g.sessionID}:${g.localID}` : null);
+
+function matchOverride(o, members, matched) {
+  if (!isObj(o)) return null;
+  const guids = Array.isArray(o.guidPath?.guids) ? o.guidPath.guids.map(guidText).filter(Boolean) : [];
+  if (guids.length > 0) {
+    const tail = guids[guids.length - 1];
+    return members.find(m => !matched.has(m)
+      && (m.sourceId === tail || guidText(m.overrideKey) === tail || m.id?.split(';').at(-1) === tail)) ?? null;
+  }
+  if (o.id) {
+    return members.find(m => !matched.has(m) && (m.id === o.id || m.sourceId === o.id)) ?? null;
+  }
+  return o.name ? (members.find(m => !matched.has(m) && m.name === o.name) ?? null) : null;
+}
+
 function materialize(member, instId, ctx, depth, seen, warnings) {
   const pseudo = structuredClone(member);
   const src = member.id;
@@ -229,7 +253,7 @@ function expandChildren(inst, ctx, depth, seen, warnings) {
   const extras = [];
   for (let i = 0; i < overrides.length; i++) {
     const o = overrides[i];
-    const hit = isObj(o) ? members.find(m => !matched.has(m) && m.name === o.name) : null;
+    const hit = matchOverride(o, members, matched);
     if (hit) {
       matched.add(hit);
       const { guidPath, ...rest } = o;
@@ -343,11 +367,24 @@ export function renderDocument(docJson, nodeId = null) {
       visible: own.visible, opacity: own.opacity,
       effectiveVisible: eff.visible, effectiveOpacity: eff.opacity,
       transform: local, world: eff.world,
-      rect: { x: num(local.m02), y: num(local.m12), w: num(n.size?.x), h: num(n.size?.y) },
+      rect: {
+        x: num(local.m02),
+        y: num(local.m12),
+        w: num(n.size?.x ?? n.absoluteBoundingBox?.width),
+        h: num(n.size?.y ?? n.absoluteBoundingBox?.height),
+      },
+      ...(isObj(n.absoluteBoundingBox) ? {
+        absoluteBoundingBox: {
+          x: num(n.absoluteBoundingBox.x),
+          y: num(n.absoluteBoundingBox.y),
+          width: num(n.absoluteBoundingBox.width),
+          height: num(n.absoluteBoundingBox.height),
+        },
+      } : {}),
       radii: radiiOf(n),
       ops: [],
     };
-    if (n.mask === true) un.push({ feature: 'mask', detail: `${n.id} masks lower siblings` });
+    if (n.mask === true || n.isMask === true) un.push({ feature: 'mask', detail: `${n.id} masks lower siblings` });
     if (n.componentId !== undefined) entry.componentId = n.componentId;
     if (n.sourceId !== undefined) entry.instanceMember = n.sourceId;
     if (n.stackMode !== undefined) {
@@ -509,20 +546,40 @@ function isMain() {
   } catch { return false; }
 }
 
+async function loadDefaultAdapter(argv) {
+  const ai = argv.indexOf('--adapter');
+  const explicit = ai >= 0 ? argv[ai + 1] : process.env.F2U_ADAPTER;
+  const candidate = explicit
+    ? path.resolve(explicit)
+    : fileURLToPath(new URL('../node_modules/figma-adapter/translator/translator.bundle.mjs', import.meta.url));
+  if (!fs.existsSync(candidate)) return {};
+  const mod = await import(pathToFileURL(candidate).href);
+  return { fig2design: mod.fig2design, fig2designPath: candidate, resolveDesign: mod.resolveDesign };
+}
+
 if (isMain()) {
   const args = process.argv.slice(2);
   if (args.includes('--selftest')) { selftest(); process.exit(0); }
-  const [file, nodeId] = args;
-  if (!file) { console.error(usage); process.exit(2); }
-  let text;
-  if (file.toLowerCase().endsWith('.zip')) {
-    const entry = unzip(fs.readFileSync(file)).get('design.json');
-    if (!entry) { console.error(`${file}: no design.json entry in zip`); process.exit(2); }
-    text = entry.toString('utf8');
-  } else {
-    text = fs.readFileSync(file, 'utf8');
+  const positional = [];
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--adapter') { i++; continue; }
+    positional.push(args[i]);
   }
-  if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
-  const ir = renderDocument(JSON.parse(text), nodeId ?? null);
+  const [file, nodeId] = positional;
+  if (!file) { console.error(usage); process.exit(2); }
+  const adapter = await loadDefaultAdapter(args);
+  let doc;
+  if (file.toLowerCase().endsWith('.zip')) {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'f2u-render-zip-'));
+    try {
+      const designPath = designJsonOf(file, tmp, adapter);
+      doc = documentOf(designPath, adapter).document;
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  } else {
+    doc = documentOf(file, adapter).document;
+  }
+  const ir = renderDocument(doc, nodeId ?? null);
   process.stdout.write(stringify(ir));
 }

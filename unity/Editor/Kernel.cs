@@ -72,7 +72,7 @@ namespace F2U
                     var info = new ProcessStartInfo
                     {
                         FileName = node,
-                        Arguments = $"\"{script}\" \"{abs}\" \"{frameId}\"",
+                        Arguments = KernelArgs.Join(script, abs, frameId),
                         UseShellExecute = false,
                         CreateNoWindow = true,
                         RedirectStandardOutput = true,
@@ -234,8 +234,8 @@ namespace F2U
             if (!string.IsNullOrEmpty(adapter) && !File.Exists(adapter)) return Failure("adapter", $"Figma adapter bundle not found at '{adapter}'");
 
             var args = string.IsNullOrEmpty(adapter)
-                ? $"\"{cli}\""
-                : $"\"{cli}\" --adapter \"{adapter}\"";
+                ? KernelArgs.Quote(cli)
+                : KernelArgs.Join(cli, "--adapter", adapter);
             Process process;
             try
             {
@@ -287,8 +287,15 @@ namespace F2U
                 var text = output?.Trim();
                 if (!string.IsNullOrEmpty(text))
                 {
-                    var answer = Json.Parse(text).Obj();
-                    if (answer != null) return answer;
+                    try
+                    {
+                        var answer = Json.Parse(text).Obj();
+                        if (answer != null) return answer;
+                    }
+                    catch (Exception ex) when (ex is FormatException || ex is OverflowException)
+                    {
+                        return Failure("crash", $"invalid json from kernel ({ex.Message}): {Short(text)}");
+                    }
                 }
                 if (!string.IsNullOrEmpty(error)) return Failure("crash", Short(error));
                 if (process.ExitCode != 0) return Failure("crash", $"kernel exited with code {process.ExitCode}");

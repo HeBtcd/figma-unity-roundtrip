@@ -127,8 +127,7 @@ namespace F2U
                 el.style.width = (float)rect.At("w").Num();
                 el.style.height = (float)rect.At("h").Num();
                 if (!e.At("effectiveVisible").Flag()) el.style.display = DisplayStyle.None;
-                var op = e.At("opacity").Num();
-                if (op < 1.0) el.style.opacity = (float)op;
+                if (e.At("opacity") is double op && op < 1.0) el.style.opacity = Mathf.Clamp01((float)op);
                 if (e.At("clip").Obj() != null) el.style.overflow = Overflow.Hidden;
                 var radii = e.At("radii").Arr();
                 if (radii.Count == 4)

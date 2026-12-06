@@ -32,30 +32,43 @@ namespace F2U
         readonly List<int> _indices = new List<int>();
 
         bool RectSilhouette => GetComponent<FigmaVector>() == null;
+        bool IsTextured => graphic != null && graphic.mainTexture != null && graphic.mainTexture != Texture2D.whiteTexture;
+
+        static string UnsupportedReason(Effect e, int i, bool rect)
+        {
+            if (e.type != EffectType.DROP_SHADOW && e.type != EffectType.INNER_SHADOW)
+                return $"effects[{i}].type {e.type}";
+            if (e.radius != 0) return $"effects[{i}].radius {e.radius}";
+            if (e.type == EffectType.INNER_SHADOW && e.spread != 0) return $"effects[{i}].spread {e.spread}";
+            if (e.spread != 0 && !rect) return $"effects[{i}].spread {e.spread}";
+            if (e.type == EffectType.INNER_SHADOW && !rect) return $"effects[{i}].type INNER_SHADOW on vector silhouette";
+            if (e.blendMode != BlendMode.NORMAL && e.blendMode != BlendMode.PASS_THROUGH)
+                return $"effects[{i}].blendMode {e.blendMode}";
+            if (e.type == EffectType.DROP_SHADOW && !e.showShadowBehindNode)
+                return $"effects[{i}].showShadowBehindNode false";
+            return null;
+        }
 
         public IEnumerable<string> Unsupported()
         {
+            if (effects == null) yield break;
             var rect = RectSilhouette;
+            var anyVisible = false;
             for (var i = 0; i < effects.Count; i++)
             {
                 var e = effects[i];
                 if (!e.visible) continue;
-                if (e.type != EffectType.DROP_SHADOW && e.type != EffectType.INNER_SHADOW)
-                    yield return $"effects[{i}].type {e.type}";
-                if (e.radius != 0) yield return $"effects[{i}].radius {e.radius}";
-                if (e.type == EffectType.INNER_SHADOW && e.spread != 0) yield return $"effects[{i}].spread {e.spread}";
-                if (e.spread != 0 && !rect) yield return $"effects[{i}].spread {e.spread}";
-                if (e.type == EffectType.INNER_SHADOW && !rect) yield return $"effects[{i}].type INNER_SHADOW on vector silhouette";
-                if (e.blendMode != BlendMode.NORMAL && e.blendMode != BlendMode.PASS_THROUGH)
-                    yield return $"effects[{i}].blendMode {e.blendMode}";
-                if (e.type == EffectType.DROP_SHADOW && !e.showShadowBehindNode)
-                    yield return $"effects[{i}].showShadowBehindNode false";
+                anyVisible = true;
+                var reason = UnsupportedReason(e, i, rect);
+                if (reason != null) yield return reason;
             }
+            if (anyVisible && IsTextured)
+                yield return $"{graphic.GetType().Name} is textured";
         }
 
         public override void ModifyMesh(VertexHelper vh)
         {
-            if (!IsActive() || effects.Count == 0) return;
+            if (!IsActive() || effects == null || effects.Count == 0) return;
             var key = Fingerprint(vh);
             if (key != _key) Rebuild(vh, key);
             if (_indices.Count == 0) return;
@@ -72,6 +85,8 @@ namespace F2U
                 h = h * 31 + rect.width.GetHashCode();
                 h = h * 31 + rect.height.GetHashCode();
                 h = h * 31 + RectSilhouette.GetHashCode();
+                var tex = graphic != null ? graphic.mainTexture : null;
+                h = h * 31 + (tex == null ? 0 : tex.GetHashCode());
                 foreach (var e in effects)
                 {
                     h = h * 31 + (int)e.type;
@@ -91,6 +106,7 @@ namespace F2U
                     vh.PopulateUIVertex(ref vert, i);
                     h = h * 31 + vert.position.GetHashCode();
                     h = h * 31 + vert.color.GetHashCode();
+                    h = h * 31 + vert.uv0.GetHashCode();
                 }
                 return h;
             }
@@ -101,53 +117,66 @@ namespace F2U
             _key = key;
             _stream.Clear();
             _indices.Clear();
-            using (var e = Unsupported().GetEnumerator()) if (e.MoveNext()) return;
+            if (IsTextured) return;
+
+            var rectOK = RectSilhouette;
+            var supported = new List<Effect>();
+            for (var i = 0; i < effects.Count; i++)
+            {
+                var fx = effects[i];
+                if (fx.visible && UnsupportedReason(fx, i, rectOK) == null) supported.Add(fx);
+            }
+            if (supported.Count == 0) return;
+
+            var n = vh.currentVertCount;
+            if (n == 0) return;
+            var origVerts = new UIVertex[n];
+            for (var i = 0; i < n; i++) vh.PopulateUIVertex(ref origVerts[i], i);
 
             var mesh = new Mesh();
             vh.FillMesh(mesh);
-            var verts = mesh.vertices;
-            var cols = mesh.colors32;
             var tris = mesh.triangles;
             DestroyImmediate(mesh);
-            var n = verts.Length;
             var rect = graphic.rectTransform.rect;
-            var rectOK = RectSilhouette;
 
-            foreach (var fx in effects)
+            foreach (var fx in supported)
             {
-                if (!fx.visible || fx.type != EffectType.DROP_SHADOW || fx.color.a <= 0) continue;
+                if (fx.type != EffectType.DROP_SHADOW || fx.color.a <= 0) continue;
                 var c = (Color32)fx.color;
                 var off = new Vector3(fx.offset.x, -fx.offset.y, 0f);
                 if (fx.spread == 0 || !rectOK)
                 {
                     var b = _stream.Count;
-                    for (var i = 0; i < n; i++) { var sv = UIVertex.simpleVert; sv.position = verts[i] + off; sv.color = c; _stream.Add(sv); }
+                    for (var i = 0; i < n; i++)
+                    {
+                        var sv = origVerts[i];
+                        sv.position += off;
+                        sv.color = c;
+                        _stream.Add(sv);
+                    }
                     for (var i = 0; i < tris.Length; i++) _indices.Add(b + tris[i]);
                 }
-                else
+                else if (FigmaEffectMath.TrySpreadRect(rect.xMin, rect.yMin, rect.xMax, rect.yMax, fx.spread,
+                    out var sx0, out var sy0, out var sx1, out var sy1))
                 {
-                    var r = rect;
-                    r.xMin -= fx.spread; r.xMax += fx.spread;
-                    r.yMin -= fx.spread; r.yMax += fx.spread;
-                    Quad(r.xMin + off.x, r.yMin + off.y, r.xMax + off.x, r.yMax + off.y, c);
+                    Quad(sx0 + off.x, sy0 + off.y, sx1 + off.x, sy1 + off.y, c);
                 }
             }
 
             var b0 = _stream.Count;
-            for (var i = 0; i < n; i++) { var sv = UIVertex.simpleVert; sv.position = verts[i]; sv.color = cols[i]; _stream.Add(sv); }
+            for (var i = 0; i < n; i++) _stream.Add(origVerts[i]);
             for (var i = 0; i < tris.Length; i++) _indices.Add(b0 + tris[i]);
 
-            foreach (var fx in effects)
+            foreach (var fx in supported)
             {
-                if (!fx.visible || fx.type != EffectType.INNER_SHADOW || fx.color.a <= 0) continue;
+                if (fx.type != EffectType.INNER_SHADOW || fx.color.a <= 0) continue;
                 var c = (Color32)fx.color;
-                float xBandL = rect.xMin + Mathf.Max(0, fx.offset.x);
-                float xBandR = rect.xMax + Mathf.Min(0, fx.offset.x);
-                float yBandT = rect.yMax - Mathf.Max(0, fx.offset.y);
-                float yBandB = rect.yMin - Mathf.Min(0, fx.offset.y);
+                FigmaEffectMath.ComputeInnerShadowBands(rect.xMin, rect.yMin, rect.xMax, rect.yMax,
+                    fx.offset.x, fx.offset.y, out var xBandL, out var xBandR, out var yBandB, out var yBandT);
                 if (xBandL > rect.xMin) Quad(rect.xMin, rect.yMin, xBandL, rect.yMax, c);
                 if (xBandR < rect.xMax) Quad(xBandR, rect.yMin, rect.xMax, rect.yMax, c);
-                float mx0 = Mathf.Max(rect.xMin, xBandL), mx1 = Mathf.Min(rect.xMax, xBandR);
+                var mx0 = Math.Max(rect.xMin, xBandL);
+                var mx1 = Math.Min(rect.xMax, xBandR);
                 if (mx1 > mx0)
                 {
                     if (yBandB > rect.yMin) Quad(mx0, rect.yMin, mx1, yBandB, c);

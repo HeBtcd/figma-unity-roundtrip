@@ -1,11 +1,20 @@
 import test from 'node:test';
-import { dispatch } from '../shell/cli.mjs';
+import { dispatch, isInvoked } from '../shell/cli.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { fold } from '../backend/unity/ids.mjs';
+import { cellsOf } from '../frontend/figma/figma.mjs';
+import { unzip } from '../frontend/figma/zip.mjs';
+import { parseUnityYaml } from '../backend/unity/yaml.mjs';
+import { renderDocument } from '../render/figma-render.mjs';
+import { ensurePinnedTool } from '../e2e/tool-pins.mjs';
+import { loadPrefab } from '../e2e/prefab-file.mjs';
 
 const HEX_A = '1'.repeat(32);
 const HEX_B = '2'.repeat(32);
@@ -317,5 +326,279 @@ test('REGRESSION kernel.prefab_member_content_domain: a wrapper the prefab lacks
     assert.deepEqual(wrapperLeaves, [], 'FRAME layout/fill rules from default.json do not leak into PrefabInstance children');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+const ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
+
+test('REGRESSION P0-28 & Unity package: .asmdef F2U_FIGMA_GRAPH constraints, .meta coverage, and version parity', () => {
+  const rootPkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+  const unityPkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'unity', 'package.json'), 'utf8'));
+  const lock = JSON.parse(fs.readFileSync(path.join(ROOT, 'package-lock.json'), 'utf8'));
+  assert.equal(unityPkg.version, rootPkg.version);
+  assert.ok(!JSON.stringify(lock).includes('git+ssh://'));
+  assert.ok(!('figma-headless' in (lock.packages ?? {})));
+
+  const unityDir = path.join(ROOT, 'unity');
+  const asmdefs = new Map();
+  const guids = new Map();
+  const walk = dir => {
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, ent.name);
+      const rel = path.relative(unityDir, full).replaceAll('\\', '/');
+      if (rel === 'Check~' || rel.startsWith('Check~/')) continue;
+      if (ent.name.endsWith('.meta')) {
+        const m = /^guid:\s*([0-9a-f]{32})$/m.exec(fs.readFileSync(full, 'utf8'));
+        assert.ok(m, `${rel}: missing valid 32-hex guid`);
+        assert.equal(guids.has(m[1]), false, `${rel}: duplicate guid ${m[1]} (also in ${guids.get(m[1])})`);
+        guids.set(m[1], rel);
+        continue;
+      }
+      assert.ok(fs.existsSync(`${full}.meta`), `missing .meta for unity/${rel}`);
+      if (ent.isDirectory()) walk(full);
+      else if (ent.name.endsWith('.asmdef')) {
+        const data = JSON.parse(fs.readFileSync(full, 'utf8'));
+        asmdefs.set(data.name, { rel, data });
+      }
+    }
+  };
+  walk(unityDir);
+
+  const hasGraphConstraint = name => {
+    const def = asmdefs.get(name)?.data;
+    if (!def) return false;
+    return (def.defineConstraints ?? []).includes('F2U_FIGMA_GRAPH')
+      && (def.versionDefines ?? []).some(v => v.name === 'com.roundtrip.figma-graph' && v.define === 'F2U_FIGMA_GRAPH');
+  };
+  assert.ok(hasGraphConstraint('F2U.Paints'));
+  assert.ok(hasGraphConstraint('F2U.Vector'));
+  assert.ok(hasGraphConstraint('F2U.Stroke'));
+  assert.ok(hasGraphConstraint('F2U.Effect'));
+  assert.ok(hasGraphConstraint('F2U.Fill'));
+
+  const constrained = new Set([...asmdefs.keys()].filter(hasGraphConstraint));
+  for (const [name, { rel, data }] of asmdefs) {
+    const refsGraph = (data.references ?? []).some(r => r === 'FigmaGraph' || constrained.has(r));
+    if (refsGraph) {
+      assert.ok(hasGraphConstraint(name), `${rel}: references FigmaGraph-constrained assembly without declaring F2U_FIGMA_GRAPH`);
+    }
+  }
+});
+
+test('REGRESSION P0-29 & CLI: relative path, POSIX-style URL matching, and # directory path', () => {
+  const cliAbs = path.join(ROOT, 'shell', 'cli.mjs');
+  assert.equal(isInvoked(cliAbs), true);
+  assert.equal(isInvoked(path.join('shell', 'cli.mjs')), true);
+  assert.equal(isInvoked(path.join(ROOT, 'shell', 'other.mjs')), false);
+  const res = spawnSync(process.execPath, ['shell/cli.mjs'], {
+    cwd: ROOT,
+    input: JSON.stringify({ command: 'unknown-check' }),
+    encoding: 'utf8',
+  });
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(JSON.parse(res.stdout.trim()).ok, false);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'f2u-hash#dir-'));
+  try {
+    const copy = path.join(tmp, 'probe.mjs');
+    fs.writeFileSync(copy, [
+      'import { pathToFileURL } from "node:url";',
+      'import path from "node:path";',
+      'console.log(import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href);',
+    ].join('\n'));
+    const out = execFileSync(process.execPath, [copy], { encoding: 'utf8' }).trim();
+    assert.equal(out, 'true');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+function buildTestZip(entries, { zip64 = false, eocdComment = Buffer.alloc(0) } = {}) {
+  const locals = [];
+  const centrals = [];
+  let offset = 0;
+  for (const { name, data, crcOverride } of entries) {
+    const nameBuf = Buffer.from(name, 'utf8');
+    const comp = zlib.deflateRawSync(data);
+    const crc = crcOverride ?? zlib.crc32(data);
+    const local = Buffer.alloc(30 + nameBuf.length);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(zip64 ? 45 : 20, 4);
+    local.writeUInt16LE(0, 6);
+    local.writeUInt16LE(8, 8);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(zip64 ? 0xffffffff : comp.length, 18);
+    local.writeUInt32LE(zip64 ? 0xffffffff : data.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    local.writeUInt16LE(0, 28);
+    nameBuf.copy(local, 30);
+
+    let extra = Buffer.alloc(0);
+    if (zip64) {
+      extra = Buffer.alloc(28);
+      extra.writeUInt16LE(0x0001, 0);
+      extra.writeUInt16LE(24, 2);
+      extra.writeBigUInt64LE(BigInt(data.length), 4);
+      extra.writeBigUInt64LE(BigInt(comp.length), 12);
+      extra.writeBigUInt64LE(BigInt(offset), 20);
+    }
+    const cd = Buffer.alloc(46 + nameBuf.length + extra.length);
+    cd.writeUInt32LE(0x02014b50, 0);
+    cd.writeUInt16LE(zip64 ? 45 : 20, 4);
+    cd.writeUInt16LE(zip64 ? 45 : 20, 6);
+    cd.writeUInt16LE(0, 8);
+    cd.writeUInt16LE(8, 10);
+    cd.writeUInt32LE(crc, 16);
+    cd.writeUInt32LE(zip64 ? 0xffffffff : comp.length, 20);
+    cd.writeUInt32LE(zip64 ? 0xffffffff : data.length, 24);
+    cd.writeUInt16LE(nameBuf.length, 28);
+    cd.writeUInt16LE(extra.length, 30);
+    cd.writeUInt16LE(0, 32);
+    cd.writeUInt32LE(zip64 ? 0xffffffff : offset, 42);
+    nameBuf.copy(cd, 46);
+    extra.copy(cd, 46 + nameBuf.length);
+
+    locals.push(local, comp);
+    centrals.push(cd);
+    offset += local.length + comp.length;
+  }
+  const cdBuf = Buffer.concat(centrals);
+  const extraEocd = [];
+  if (zip64) {
+    const z64 = Buffer.alloc(56);
+    z64.writeUInt32LE(0x06064b50, 0);
+    z64.writeBigUInt64LE(44n, 4);
+    z64.writeUInt16LE(45, 12);
+    z64.writeUInt16LE(45, 14);
+    z64.writeBigUInt64LE(BigInt(entries.length), 24);
+    z64.writeBigUInt64LE(BigInt(entries.length), 32);
+    z64.writeBigUInt64LE(BigInt(cdBuf.length), 40);
+    z64.writeBigUInt64LE(BigInt(offset), 48);
+    const loc = Buffer.alloc(20);
+    loc.writeUInt32LE(0x07064b50, 0);
+    loc.writeBigUInt64LE(BigInt(offset + cdBuf.length), 8);
+    loc.writeUInt32LE(1, 16);
+    extraEocd.push(z64, loc);
+  }
+  const eocd = Buffer.alloc(22 + eocdComment.length);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(zip64 ? 0xffff : entries.length, 8);
+  eocd.writeUInt16LE(zip64 ? 0xffff : entries.length, 10);
+  eocd.writeUInt32LE(zip64 ? 0xffffffff : cdBuf.length, 12);
+  eocd.writeUInt32LE(zip64 ? 0xffffffff : offset, 16);
+  eocd.writeUInt16LE(eocdComment.length, 20);
+  eocdComment.copy(eocd, 22);
+  return Buffer.concat([...locals, cdBuf, ...extraEocd, eocd]);
+}
+
+test('REGRESSION P1 JS: figma.mjs defaults, zip.mjs totality/ZIP64, yaml.mjs quoting/headers, figma-render IR, prefab-file parity, tool-pins offline', () => {
+  const cells = cellsOf({
+    id: '1:1',
+    type: 'RECTANGLE',
+    fills: [{ type: 'GRADIENT_LINEAR', visible: undefined, opacity: null, color: null, stops: [{ position: 0, color: { r: 1, g: 0, b: 0, a: 1 } }], gradientStops: undefined }],
+    effects: [{ type: 'LAYER_BLUR', visible: null, opacity: null, color: null, offset: undefined, radius: undefined, spread: undefined, showShadowBehindNode: null }],
+  });
+  const fp = cells.find(c => c.path === 'fillPaints').v[0];
+  assert.equal(fp.visible, true);
+  assert.equal(fp.opacity, 1);
+  assert.deepEqual(fp.color, { r: 0, g: 0, b: 0, a: 0 });
+  assert.equal(fp.gradientStops.length, 1);
+  const ef = cells.find(c => c.path === 'effects').v[0];
+  assert.equal(ef.visible, true);
+  assert.equal(ef.radius, 0);
+  assert.equal(ef.spread, 0);
+  assert.equal(ef.showShadowBehindNode, false);
+  assert.deepEqual(ef.offset, { x: 0, y: 0 });
+
+  const z64 = buildTestZip([{ name: 'design.json', data: Buffer.from('{"ok":64}') }], { zip64: true });
+  assert.equal(unzip(z64).get('design.json').toString('utf8'), '{"ok":64}');
+  const fakeSig = Buffer.concat([Buffer.from('{"sig":"'), Buffer.from([0x50, 0x4b, 0x05, 0x06]), Buffer.from('"}')]);
+  const zFake = buildTestZip([{ name: 'design.json', data: fakeSig }]);
+  assert.deepEqual(unzip(zFake).get('design.json'), fakeSig);
+  const zBadCrc = buildTestZip([{ name: 'design.json', data: Buffer.from('hi'), crcOverride: 0x12345678 }]);
+  assert.throws(() => unzip(zBadCrc), /CRC-32/);
+  assert.throws(() => unzip(zFake.subarray(0, 10)), /too small/);
+
+  const parsedYaml = parseUnityYaml([
+    '--- !u!114 &10',
+    'MonoBehaviour:',
+    '  m_Items:',
+    '  - "http://example.com:8080/a"',
+    '  - "quoted:key": 42',
+  ].join('\n'));
+  assert.equal(parsedYaml[0].members.m_Items[0], 'http://example.com:8080/a');
+  assert.deepEqual(parsedYaml[0].members.m_Items[1], { 'quoted:key': 42 });
+  assert.throws(() => parseUnityYaml('--- !u!badheader\n'), /invalid unity yaml object header/);
+
+  const ir = renderDocument({
+    document: {
+      id: '0:0', type: 'DOCUMENT', name: 'd', children: [{
+        id: '0:1', type: 'CANVAS', name: 'p', children: [
+          {
+            id: '9:0', type: 'COMPONENT', name: 'comp', size: { x: 10, y: 10 },
+            children: [
+              { id: '9:1', type: 'RECTANGLE', name: 'dup', size: { x: 5, y: 5 }, opacity: 1 },
+              { id: '9:2', type: 'RECTANGLE', name: 'dup', size: { x: 5, y: 5 }, opacity: 1 },
+            ],
+          },
+          {
+            id: '1:1', type: 'INSTANCE', name: 'inst', componentId: '9:0', size: { x: 10, y: 10 },
+            symbolData: { symbolOverrides: [{ guidPath: { guids: ['9:2'] }, name: 'dup', opacity: 0.25 }] },
+          },
+          {
+            id: '1:2', type: 'RECTANGLE', name: 'diamond', isMask: true,
+            rectangleCornerRadii: [1, 2, 3, 4],
+            absoluteBoundingBox: { x: 10, y: 20, width: 30, height: 40 },
+            fillPaints: [{
+              type: 'GRADIENT_DIAMOND',
+              stops: [{ position: 0, color: { r: 1, g: 0, b: 0, a: 1 } }],
+              handles: [{ x: 0, y: 0.5 }, { x: 1, y: 0.5 }],
+            }],
+          },
+        ],
+      }],
+    },
+  });
+  assert.equal(ir.entries.find(e => e.id === '1:1;9:1').opacity, 1);
+  assert.equal(ir.entries.find(e => e.id === '1:1;9:2').opacity, 0.25);
+  const dEntry = ir.entries.find(e => e.id === '1:2');
+  assert.deepEqual(dEntry.radii, [1, 2, 3, 4]);
+  assert.deepEqual(dEntry.rect, { x: 0, y: 0, w: 30, h: 40 });
+  assert.equal(dEntry.ops[0].paint.kind, 'gradient-diamond');
+  assert.equal(dEntry.ops[0].paint.handles.length, 2);
+  assert.ok(dEntry.unsupported.some(u => u.feature === 'mask'));
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'f2u-prefab-parity-'));
+  try {
+    const pfPath = path.join(tmpDir, 'Box.prefab');
+    fs.copyFileSync(path.join(ROOT, 'unity', 'Templates', 'Box.prefab'), pfPath);
+    const pf = loadPrefab(pfPath, '5b0c2a11a11a4b0b8f2a01b0c2a11b01');
+    assert.throws(() => pf.convertedValue({ pair: ['', '', '', 'm_Sprite'], value: { layers: [{ type: 'IMAGE', imageScaleMode: 'CROP', imageHash: 'abc' }] } }, { fileID: '1001' }), /CROP/);
+    assert.equal(pf.convertedValue({ pair: ['', '', '', 'm_Enabled'], value: true }, { fileID: '1001' }), 1);
+    assert.equal(pf.convertedValue({ pair: ['', '', '', 'm_Enabled'], value: false }, { fileID: '1001' }), 0);
+    assert.equal(
+      pf.convertedValue({
+        pair: ['', '', '', 'm_text'],
+        value: {
+          characters: 'a<b c d',
+          runs: [
+            { start: 4, end: 5, style: { fontSize: 24 } },
+            { start: 6, end: 7, style: { fontWeight: 700 } },
+          ],
+        },
+      }, { fileID: '1001' }),
+      'a<noparse><</noparse>b <size=24>c</size> <b>d</b>'
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  const prevSim = process.env.F2U_SIMULATOR_DIR;
+  process.env.F2U_SIMULATOR_DIR = path.join(os.tmpdir(), 'f2u-missing-sim-offline-check');
+  try {
+    assert.throws(() => ensurePinnedTool('unity-editor-simulator'), /not provisioned/);
+  } finally {
+    if (prevSim === undefined) delete process.env.F2U_SIMULATOR_DIR;
+    else process.env.F2U_SIMULATOR_DIR = prevSim;
   }
 });

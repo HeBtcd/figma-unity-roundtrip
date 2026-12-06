@@ -9,6 +9,7 @@ namespace F2U
     {
         public static object Parse(string text)
         {
+            if (text == null) throw new FormatException("json: null input");
             var i = 0;
             var value = Value(text, ref i);
             Space(text, ref i);
@@ -24,15 +25,13 @@ namespace F2U
         }
 
         public static Dictionary<string, object> Obj(this object v) => v as Dictionary<string, object>;
-        public static List<object> Arr(this object v) => v as List<object> ?? Empty;
+        public static List<object> Arr(this object v) => v as List<object> ?? new List<object>();
         public static string Str(this object v) => v as string;
         public static double Num(this object v) => v is double d ? d : 0;
         public static int Int(this object v) => (int)Math.Round(v.Num());
         public static bool Flag(this object v) => v is bool b && b;
         public static object At(this object v, string key) =>
             v is Dictionary<string, object> d && d.TryGetValue(key, out var x) ? x : null;
-
-        static readonly List<object> Empty = new List<object>();
 
         static void Space(string s, ref int i)
         {
@@ -55,6 +54,7 @@ namespace F2U
 
         static bool Word(string s, ref int i, string word)
         {
+            if (i + word.Length > s.Length) return false;
             if (string.CompareOrdinal(s, i, word, 0, word.Length) != 0) return false;
             i += word.Length;
             return true;
@@ -63,34 +63,62 @@ namespace F2U
         static object Number(string s, ref int i)
         {
             var start = i;
-            while (i < s.Length && "+-0123456789.eE".IndexOf(s[i]) >= 0) i++;
-            if (start == i) throw new FormatException("json: unexpected character at " + i);
-            return double.Parse(s.Substring(start, i - start), CultureInfo.InvariantCulture);
+            if (i < s.Length && s[i] == '-') i++;
+            if (i >= s.Length) throw new FormatException("json: invalid number at " + start);
+            if (s[i] == '0') i++;
+            else if (s[i] >= '1' && s[i] <= '9') { while (i < s.Length && s[i] >= '0' && s[i] <= '9') i++; }
+            else throw new FormatException("json: unexpected character at " + i);
+            if (i < s.Length && s[i] == '.')
+            {
+                i++;
+                if (i >= s.Length || s[i] < '0' || s[i] > '9') throw new FormatException("json: invalid fraction at " + i);
+                while (i < s.Length && s[i] >= '0' && s[i] <= '9') i++;
+            }
+            if (i < s.Length && (s[i] == 'e' || s[i] == 'E'))
+            {
+                i++;
+                if (i < s.Length && (s[i] == '+' || s[i] == '-')) i++;
+                if (i >= s.Length || s[i] < '0' || s[i] > '9') throw new FormatException("json: invalid exponent at " + i);
+                while (i < s.Length && s[i] >= '0' && s[i] <= '9') i++;
+            }
+            if (!double.TryParse(s.Substring(start, i - start), NumberStyles.Float, CultureInfo.InvariantCulture, out var d)
+                || double.IsNaN(d) || double.IsInfinity(d))
+                throw new FormatException("json: number out of range at " + start);
+            return d;
         }
 
         static string String(string s, ref int i)
         {
             var sb = new StringBuilder();
+            if (i >= s.Length || s[i] != '"') throw new FormatException("json: expected string at " + i);
             i++;
             while (i < s.Length && s[i] != '"')
             {
                 var c = s[i++];
                 if (c != '\\') { sb.Append(c); continue; }
+                if (i >= s.Length) throw new FormatException("json: unterminated escape");
                 c = s[i++];
                 switch (c)
                 {
+                    case '"': sb.Append('"'); break;
+                    case '\\': sb.Append('\\'); break;
+                    case '/': sb.Append('/'); break;
                     case 'n': sb.Append('\n'); break;
                     case 't': sb.Append('\t'); break;
                     case 'r': sb.Append('\r'); break;
                     case 'b': sb.Append('\b'); break;
                     case 'f': sb.Append('\f'); break;
                     case 'u':
-                        sb.Append((char)int.Parse(s.Substring(i, 4), NumberStyles.HexNumber, CultureInfo.InvariantCulture));
+                        if (i + 4 > s.Length) throw new FormatException("json: truncated unicode escape at " + i);
+                        if (!int.TryParse(s.Substring(i, 4), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var code))
+                            throw new FormatException("json: invalid unicode escape at " + i);
+                        sb.Append((char)code);
                         i += 4;
                         break;
-                    default: sb.Append(c); break;
+                    default: throw new FormatException("json: invalid escape '\\" + c + "' at " + (i - 1));
                 }
             }
+            if (i >= s.Length || s[i] != '"') throw new FormatException("json: unterminated string");
             i++;
             return sb.ToString();
         }
@@ -100,12 +128,16 @@ namespace F2U
             var list = new List<object>();
             i++;
             Space(s, ref i);
+            if (i >= s.Length) throw new FormatException("json: unterminated array");
             if (s[i] == ']') { i++; return list; }
             while (true)
             {
                 list.Add(Value(s, ref i));
                 Space(s, ref i);
-                if (s[i++] == ']') return list;
+                if (i >= s.Length) throw new FormatException("json: unterminated array");
+                if (s[i] == ']') { i++; return list; }
+                if (s[i] != ',') throw new FormatException("json: expected ',' or ']' at " + i);
+                i++;
             }
         }
 
@@ -114,16 +146,22 @@ namespace F2U
             var map = new Dictionary<string, object>();
             i++;
             Space(s, ref i);
+            if (i >= s.Length) throw new FormatException("json: unterminated object");
             if (s[i] == '}') { i++; return map; }
             while (true)
             {
                 Space(s, ref i);
+                if (i >= s.Length || s[i] != '"') throw new FormatException("json: expected string key at " + i);
                 var key = String(s, ref i);
                 Space(s, ref i);
+                if (i >= s.Length || s[i] != ':') throw new FormatException("json: expected ':' at " + i);
                 i++;
                 map[key] = Value(s, ref i);
                 Space(s, ref i);
-                if (s[i++] == '}') return map;
+                if (i >= s.Length) throw new FormatException("json: unterminated object");
+                if (s[i] == '}') { i++; return map; }
+                if (s[i] != ',') throw new FormatException("json: expected ',' or '}' at " + i);
+                i++;
             }
         }
 
@@ -135,7 +173,11 @@ namespace F2U
                 case bool b: sb.Append(b ? "true" : "false"); break;
                 case string s: Quote(sb, s); break;
                 case int n: sb.Append(n.ToString(CultureInfo.InvariantCulture)); break;
-                case double d: sb.Append(d.ToString("R", CultureInfo.InvariantCulture)); break;
+                case double d:
+                    if (double.IsNaN(d) || double.IsInfinity(d))
+                        throw new ArgumentException("json: cannot write non-finite double");
+                    sb.Append(d.ToString("R", CultureInfo.InvariantCulture));
+                    break;
                 case IDictionary<string, object> map:
                     sb.Append('{');
                     var first = true;
