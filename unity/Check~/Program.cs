@@ -20,6 +20,7 @@ namespace F2U
         {
             if (args.Length < 1) { Console.Error.WriteLine("usage: F2UCheck <transcript.json>..."); return 2; }
             MirrorLaws.Run(Check);
+            PureFixLaws.Run(Check);
             string firstLeaves = null;
             foreach (var file in args)
             {
@@ -165,6 +166,91 @@ namespace F2U
             }
             check(roundTrips > 0 && absences > 50 && located > 50, $"mirror laws vacuous: {roundTrips} round trips, {absences} absences, {located} located");
             Console.WriteLine($"MirrorLaws: {roundTrips} round trips, {absences} absences, {located} wrong shapes");
+        }
+    }
+
+    static class PureFixLaws
+    {
+        public static void Run(Action<bool, string> check)
+        {
+            CheckJson(check);
+            CheckVectorAndEffects(check);
+            CheckGradientSplit(check);
+            CheckTmpAndArgs(check);
+            Console.WriteLine("PureFixLaws: Json, VectorMath, EffectMath, GradientMesh, TmpRichText, KernelArgs verified");
+        }
+
+        static void CheckJson(Action<bool, string> check)
+        {
+            var a1 = Json.Arr(null);
+            a1.Add("mutated");
+            check(Json.Arr(null).Count == 0, "Json.Arr(null) must not share mutable static Empty list");
+
+            foreach (var bad in new[] { "", "[", "{", "\"abc", "\"\\u12\"", "[1x2]", "{\"a\"X1}", "[1,]", "{\"a\":1,}", "1..2", "--1" })
+            {
+                var threw = false;
+                try { Json.Parse(bad); }
+                catch (FormatException) { threw = true; }
+                check(threw, $"Json.Parse should reject invalid input '{bad}' with FormatException");
+            }
+
+            var threwNan = false;
+            try { Json.Write(double.NaN); }
+            catch (ArgumentException) { threwNan = true; }
+            check(threwNan, "Json.Write(NaN) must throw ArgumentException");
+        }
+
+        static void CheckVectorAndEffects(Action<bool, string> check)
+        {
+            var ml4 = FigmaVectorMath.MiterLimitFromAngle(2.0 * Math.Asin(0.25) * 180.0 / Math.PI);
+            check(Math.Abs(ml4 - 4.0) < 1e-6, $"MiterLimitFromAngle expected 4.0, got {ml4}");
+            check(FigmaVectorMath.MiterLimitFromAngle(0) == 1.0, "MiterLimitFromAngle(0) == 1.0");
+            check(FigmaVectorMath.MiterLimitFromAngle(180) == 1.0, "MiterLimitFromAngle(180) == 1.0");
+            check(FigmaVectorMath.MiterLimitFromAngle(360) == 1.0, "MiterLimitFromAngle(360) == 1.0");
+            check(FigmaVectorMath.MiterLimitFromAngle(double.NaN) == 1.0, "MiterLimitFromAngle(NaN) == 1.0");
+
+            FigmaEffectMath.ComputeInnerShadowBands(0, 0, 100, 50, 250, -120, out var xL, out var xR, out var yB, out var yT);
+            check(xL >= 0 && xL <= 100 && xR >= 0 && xR <= 100 && yB >= 0 && yB <= 50 && yT >= 0 && yT <= 50,
+                $"InnerShadowBands must clamp to rect: ({xL},{xR},{yB},{yT})");
+            check(!FigmaEffectMath.TrySpreadRect(0, 0, 10, 10, -6, out _, out _, out _, out _),
+                "TrySpreadRect must reject negative spread larger than half-extent");
+            check(FigmaEffectMath.TrySpreadRect(0, 0, 10, 10, -2, out var sx0, out var sy0, out var sx1, out var sy1)
+                && sx0 == 2 && sy0 == 2 && sx1 == 8 && sy1 == 8,
+                "TrySpreadRect must shrink rect cleanly");
+        }
+
+        static void CheckGradientSplit(Action<bool, string> check)
+        {
+            var verts = new List<GradientVertex>
+            {
+                new GradientVertex { X = 0, Y = 0, U0x = 0, U0y = 0 },
+                new GradientVertex { X = 100, Y = 0, U0x = 1, U0y = 0 },
+                new GradientVertex { X = 100, Y = 100, U0x = 1, U0y = 1 },
+                new GradientVertex { X = 0, Y = 100, U0x = 0, U0y = 1 },
+            };
+            var tris = new List<int> { 0, 1, 2, 0, 2, 3 };
+            FigmaGradientMesh.SplitTriangles(verts, tris, new[] { 0.25f, 0.5f, 0.75f }, gv => gv.X / 100f);
+            check(tris.Count >= 8 * 3, $"SplitTriangles 3 interior stops expected >= 8 tris, got {tris.Count / 3}");
+            var hasMid = false;
+            foreach (var v in verts) if (Math.Abs(v.X - 50f) < 1e-4f) { hasMid = true; break; }
+            check(hasMid, "SplitTriangles must emit interior vertices at stop position 0.5");
+        }
+
+        static void CheckTmpAndArgs(Action<bool, string> check)
+        {
+            var payload = Json.Parse("{\"characters\":\"a<b c d\",\"runs\":[{\"start\":4,\"end\":5,\"style\":{\"fontSize\":24.0}},{\"start\":6,\"end\":7,\"style\":{\"fontWeight\":700.0}}]}");
+            var formatted = TmpRichText.Format("text.figma", payload, out var unsupported);
+            check(!unsupported && formatted == "a<noparse><</noparse>b <size=24>c</size> <b>d</b>",
+                $"TmpRichText gap/escape failed: {formatted}");
+
+            var badPayload = Json.Parse("{\"characters\":\"a<b\",\"runs\":[{\"start\":0,\"end\":3,\"style\":{\"unknownKey\":1}}]}");
+            var safeFallback = TmpRichText.Format("text.figma", badPayload, out var badFlag);
+            check(badFlag && safeFallback == "a<noparse><</noparse>b",
+                $"TmpRichText unsupported style must flag unsupported and escape '<': {safeFallback}");
+
+            var joined = KernelArgs.Join("node", "tools/dir with space/cli.mjs", "a\"b");
+            check(joined == "node \"tools/dir with space/cli.mjs\" \"a\\\"b\"",
+                $"KernelArgs.Join unexpected: {joined}");
         }
     }
 }

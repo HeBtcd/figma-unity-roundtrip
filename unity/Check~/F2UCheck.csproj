@@ -11,8 +11,11 @@
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../Runtime/FigmaMirror.cs" />
+    <Compile Include="../Runtime/FigmaPure.cs" />
     <Compile Include="../Editor/AssemblyInfo.cs" />
     <Compile Include="../Editor/Json.cs" />
+    <Compile Include="../Editor/EditorPure.cs" />
     <Compile Include="../Editor/TextCache.cs" />
     <Compile Include="../Editor/Model.cs" />
     <Compile Include="../Editor/EditorFold.cs" />

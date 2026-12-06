@@ -1,6 +1,6 @@
 {
   "name": "figma-unity-roundtrip",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Table-driven Figma-to-Unity UI generation and non-destructive roundtrip sync for Unity uGUI and Prefabs.",
   "license": "MIT",
   "type": "module",
@@ -16,7 +16,7 @@
     "url": "https://github.com/HeBtcd/figma-unity-roundtrip.git"
   },
   "dependencies": {
-    "figma-adapter": "git+https://github.com/HeBtcd/figma-adapter.git#v0.2.0"
+    "figma-adapter": "github:HeBtcd/figma-adapter#v0.3.0"
   },
   "scripts": {
     "test": "node --test core/kernel.test.mjs core/unity-sync.test.mjs core/regressions.test.mjs core/rules-table.test.mjs core/spec.test.mjs core/guardrails.test.mjs core/reconcile.laws.test.mjs core/lowering.laws.test.mjs e2e/cli-process.test.mjs e2e/closed-loop.test.mjs && node render/figma-render.mjs --selftest",
