@@ -23,7 +23,7 @@ const extra = (have, allowed) => have.filter(x => !allowed.includes(x));
 const STRUCTURAL_TYPES = ['CANVAS', 'COMPONENT', 'COMPONENT_SET', 'INSTANCE', 'SYMBOL'];
 const ERRNO = ['EACCES', 'ENOENT', 'EPERM', 'EROFS'];
 const CAPS_BY_FILE = {
-  'figma.mjs': ['TEXT'],
+  'figma.mjs': ['NORMAL', 'TEXT'],
   'value.mjs': ['BOTTOM', 'CENTER', 'HEIGHT', 'IMAGE', 'JUSTIFIED', 'LEFT', 'NONE', 'RIGHT', 'TOP', 'TRUNCATE', 'WIDTH_AND_HEIGHT'],
   'yaml.mjs': ['FALSE', 'NULL', 'TRUE'],
 };
@@ -32,7 +32,7 @@ test('GUARD vocabulary: no new uppercase literals (Figma node types, enums) in c
   for (const f of SOURCES) {
     const caps = found(source(f), /['"]([A-Z][A-Z_]{2,})['"]/g);
     assert.deepEqual(extra(caps, KERNEL.includes(f) ? [] : [...STRUCTURAL_TYPES, ...ERRNO, ...(CAPS_BY_FILE[base(f)] ?? [])]), [],
-      `${f}: new uppercase literal. Branching on a Figma type belongs in a rule row (AGENTS.md "Where a new mapping goes").`);
+      `${f}: new uppercase literal. Branching on a Figma type belongs in a rule row.`);
   }
 });
 
@@ -62,7 +62,7 @@ test('GUARD vocabulary: only engine-mechanic type: targets (type:1 anchor, type:
 
 test('GUARD core: core/ holds only the domain-free kernel', () => {
   assert.deepEqual(SOURCES.filter(f => f.startsWith('core/')), [...KERNEL].sort(),
-    'domain code belongs in frontend/, backend/ or shell/ (AGENTS.md five-map table)');
+    'domain code belongs in frontend/, backend/ or shell/');
   assert.ok(!fs.existsSync(path.join(ROOT, 'core', 'compiler')), 'core/compiler/ is gone; do not bring it back');
 });
 

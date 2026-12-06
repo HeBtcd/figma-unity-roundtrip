@@ -9,6 +9,7 @@ export const GUARDS = [
   /^scripts\//,
   /^core\/guardrails\.test\.mjs$/,
   /^core\/reconcile\.laws\.test\.mjs$/,
+  /^core\/lowering\.laws\.test\.mjs$/,
   /^unity\/Check~\//,
 ];
 export const isGuard = file => GUARDS.some(re => re.test(file));
@@ -29,7 +30,7 @@ for (const sha of commits) {
   console.error(`  code:   ${code.join(', ')}`);
 }
 if (mixed) {
-  console.error(`\n${mixed} commit(s) change guards and code together. Split each into a guard-only commit and a code commit (AGENTS.md "Hard constraints").`);
+  console.error(`\n${mixed} commit(s) change guards and code together. Split each into a guard-only commit and a code commit.`);
   process.exit(1);
 }
 console.log(`guard-commits: ${commits.length} commit(s) checked, none mixes guards with code`);

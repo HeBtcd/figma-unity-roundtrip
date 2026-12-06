@@ -17,6 +17,7 @@
     <Compile Include="../Editor/Model.cs" />
     <Compile Include="../Editor/EditorFold.cs" />
     <Compile Include="../Editor/Gids.cs" />
+    <Compile Include="../Editor/Mirror.cs" />
     <Compile Include="Program.cs" />
   </ItemGroup>
 </Project>

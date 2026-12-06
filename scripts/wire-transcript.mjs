@@ -5,8 +5,7 @@ import path from 'node:path';
 import { dispatch } from '../shell/cli.mjs';
 
 const out = process.argv[2];
-const engine = process.argv[3];
-if (!out) { console.error('usage: node scripts/wire-transcript.mjs <out.json> [engine]'); process.exit(2); }
+if (!out) { console.error('usage: node scripts/wire-transcript.mjs <out.json>'); process.exit(2); }
 
 const GUID = '0123456789abcdef0123456789abcdef';
 const GO = `GlobalObjectId_V1-2-${GUID}-100-0`;
@@ -26,7 +25,7 @@ try {
     ['WIRE;7:2', 'name', GO, 'm_Name'],
     ['WIRE;7:2', 'textData.characters', `type:114:${GUID}`, 'm_text'],
   ]];
-  const request = extra => ({ command: 'sync', project, work, docs: [doc], pairs, ...(engine ? { engine } : {}), ...extra });
+  const request = extra => ({ command: 'sync', project, work, docs: [doc], pairs, ...extra });
 
   const transcript = [];
   const ask = req => { const line = JSON.stringify(dispatch(req)); transcript.push({ answer: line }); return JSON.parse(line); };
@@ -41,7 +40,7 @@ try {
 
   fs.mkdirSync(path.dirname(path.resolve(out)), { recursive: true });
   fs.writeFileSync(out, JSON.stringify(transcript, null, 1));
-  console.log(`wire transcript (${engine ?? 'default engine'}): ${transcript.length} answers → ${out}`);
+  console.log(`wire transcript: ${transcript.length} answers → ${out}`);
 } finally {
   fs.rmSync(dir, { recursive: true, force: true });
 }

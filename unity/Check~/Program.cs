@@ -19,6 +19,7 @@ namespace F2U
         static int Main(string[] args)
         {
             if (args.Length < 1) { Console.Error.WriteLine("usage: F2UCheck <transcript.json>..."); return 2; }
+            MirrorLaws.Run(Check);
             string firstLeaves = null;
             foreach (var file in args)
             {
@@ -57,6 +58,113 @@ namespace F2U
             Check(leaves > 0 && needs > 0, $"{file}: vacuous transcript: {leaves} leaves, {needs} needs");
             Console.WriteLine($"F2UCheck {file}: {transcript.Count} answers, {leaves} leaves, {needs} needs");
             return last;
+        }
+    }
+
+    static class MirrorLaws
+    {
+        sealed class Slot : IMirrorSlot
+        {
+            public MirrorShape Shape { get; set; }
+            public List<string> N = new List<string>();
+            public IReadOnlyList<string> Names => N;
+            public Dictionary<string, Slot> F = new Dictionary<string, Slot>();
+            public List<Slot> E = new List<Slot>();
+            public Func<Slot> Proto;
+            public object V;
+            public IMirrorSlot Field(string n) => F[n];
+            public IMirrorSlot Element(int i) => E[i];
+            public void Resize(int c) { while (E.Count > c) E.RemoveAt(E.Count - 1); while (E.Count < c) E.Add(Proto()); }
+            public void SetNumber(double v) => V = v;
+            public void SetBool(bool v) => V = v;
+            public void SetString(string v) => V = v;
+            public void SetMember(int i) => V = N[i];
+            public void SetColor(double r, double g, double b, double a) => V = new Dictionary<string, object> { ["r"] = r, ["g"] = g, ["b"] = b, ["a"] = a };
+            public void SetVector(double[] c) { var d = new Dictionary<string, object>(); for (var i = 0; i < c.Length; i++) d[N[i]] = c[i]; V = d; }
+            public object Read() =>
+                Shape == MirrorShape.Struct ? N.ToDictionary(k => k, k => F[k].Read())
+                : Shape == MirrorShape.List ? (object)E.Select(e => e.Read()).ToList() : V;
+        }
+
+        static Func<Slot> TypeOf(Random r, int depth)
+        {
+            var pick = depth >= 2 ? r.Next(7) : r.Next(9);
+            switch (pick)
+            {
+                case 0: return () => new Slot { Shape = MirrorShape.Number };
+                case 1: return () => new Slot { Shape = MirrorShape.Integer };
+                case 2: return () => new Slot { Shape = MirrorShape.Bool };
+                case 3: return () => new Slot { Shape = MirrorShape.String };
+                case 4: { var names = new List<string> { "A", "B_C", "D" }; return () => new Slot { Shape = MirrorShape.Enum, N = new List<string>(names) }; }
+                case 5: return () => new Slot { Shape = MirrorShape.Color };
+                case 6: return () => new Slot { Shape = MirrorShape.Vector, N = new List<string> { "x", "y" } };
+                case 7: { var el = TypeOf(r, depth + 1); return () => new Slot { Shape = MirrorShape.List, Proto = el }; }
+                default:
+                {
+                    var fields = Enumerable.Range(0, 1 + r.Next(3)).Select(i => ("f" + i, TypeOf(r, depth + 1))).ToList();
+                    return () => { var s = new Slot { Shape = MirrorShape.Struct }; foreach (var (k, t) in fields) { s.N.Add(k); s.F[k] = t(); } return s; };
+                }
+            }
+        }
+
+        static object ValueOf(Random r, Slot t)
+        {
+            switch (t.Shape)
+            {
+                case MirrorShape.Number: return Math.Round(r.NextDouble() * 100, 3);
+                case MirrorShape.Integer: return (double)r.Next(-5, 50);
+                case MirrorShape.Bool: return r.Next(2) == 1;
+                case MirrorShape.String: return "s" + r.Next(100);
+                case MirrorShape.Enum: return t.N[r.Next(t.N.Count)];
+                case MirrorShape.Color: return new Dictionary<string, object> { ["r"] = r.NextDouble(), ["g"] = r.NextDouble(), ["b"] = r.NextDouble(), ["a"] = r.NextDouble() };
+                case MirrorShape.Vector: return new Dictionary<string, object> { ["x"] = r.NextDouble(), ["y"] = r.NextDouble() };
+                case MirrorShape.List: return Enumerable.Range(0, r.Next(3)).Select(_ => ValueOf(r, t.Proto())).ToList();
+                default: return t.N.ToDictionary(k => k, k => ValueOf(r, t.F[k]));
+            }
+        }
+
+        static IEnumerable<(Dictionary<string, object> owner, string key, string path)> Fields(object v, string at)
+        {
+            if (v is Dictionary<string, object> d && !(d.ContainsKey("r") && d.Count == 4) && !(d.ContainsKey("x") && d.Count == 2))
+                foreach (var k in d.Keys.ToList())
+                {
+                    yield return (d, k, at + "." + k);
+                    foreach (var x in Fields(d[k], at + "." + k)) yield return x;
+                }
+            else if (v is List<object> l)
+                for (var i = 0; i < l.Count; i++) foreach (var x in Fields(l[i], at + "[" + i + "]")) yield return x;
+        }
+
+        public static void Run(Action<bool, string> check)
+        {
+            int roundTrips = 0, absences = 0, located = 0;
+            for (var seed = 1; seed <= 300; seed++)
+            {
+                var r = new Random(seed);
+                Func<Slot> type; do type = TypeOf(r, 0); while (type().Shape != MirrorShape.Struct);
+                var value = ValueOf(r, type());
+                var slot = type();
+                var errors = Mirror.Write(slot, value, "v");
+                check(errors.Count == 0, $"mirror seed {seed}: a value of the slot's shape did not land: {string.Join("; ", errors)}");
+                check(Json.Write(slot.Read()) == Json.Write(value), $"mirror seed {seed}: read back {Json.Write(slot.Read())}, wrote {Json.Write(value)}");
+                roundTrips++;
+
+                var fields = Fields(value, "v").ToList();
+                if (fields.Count > 0)
+                {
+                    var (owner, key, path) = fields[r.Next(fields.Count)];
+                    owner.Remove(key);
+                    var e = Mirror.Write(type(), value, "v");
+                    check(e.Count == 1 && e[0] == path + ": absent", $"mirror seed {seed}: removing {path} gave [{string.Join("; ", e)}], not one absence");
+                    absences++;
+                    owner[key] = null;
+                    var w = Mirror.Write(type(), value, "v");
+                    check(w.Any(x => x.StartsWith(path + ":") || x.StartsWith(path + "[") || x.StartsWith(path + ".")), $"mirror seed {seed}: a wrong shape at {path} was not located: [{string.Join("; ", w)}]");
+                    located++;
+                }
+            }
+            check(roundTrips > 0 && absences > 50 && located > 50, $"mirror laws vacuous: {roundTrips} round trips, {absences} absences, {located} located");
+            Console.WriteLine($"MirrorLaws: {roundTrips} round trips, {absences} absences, {located} wrong shapes");
         }
     }
 }

@@ -592,3 +592,35 @@ test('LAW Ax4 derivation chain: a node derives to the nearest unbound target in 
   assert.ok(deep > TRIALS && tied > 20 && shared > 20 && stolen > 20 && implied === TRIALS,
     `vacuous: ${deep} two-step derivations, ${tied} ties, ${shared} shared targets, ${stolen} bound targets, ${implied} implied`);
 });
+
+test('LAW place rows: a placed node is paired below its place, created under it, or blocked by a fault naming it; a place never overrides a parent\'s counterpart', () => {
+  let under = 0, overridden = 0;
+  forAll('place', 11, r => {
+    const w = world(r);
+    const out = run(w);
+    const byId = new Map(w.S.nodes.map(n => [n.id, n]));
+    const paired = new Map(out.plan.pairs.map(([s, t]) => [s, t]));
+    const excluded = id => { for (let x = id; x != null; x = byId.get(x).parent) if (w.rules.flat().some(row => row[2] === 'none' && row[0] === `k:${x}`)) return true; return false; };
+    const free = w.S.nodes.filter(n => !paired.has(n.id) && !excluded(n.id));
+    if (!free.length) return;
+    const s = pick(r, free);
+    const T = pick(r, w.T.nodes).id;
+    const placed = clone(w);
+    placed.rules.push([[`k:${s.id}`, '', `^${T}`, '']]);
+    const after = run(placed);
+    const tByParent = new Map(); for (const t of w.T.nodes) tByParent.set(t.parent, [...(tByParent.get(t.parent) ?? []), t.id]);
+    const below = id => { const out = new Set(); const st = [id]; while (st.length) { const x = st.pop(); for (const k of tByParent.get(x) ?? []) { out.add(k); st.push(k); } } return out; };
+    const parentPair = s.parent != null ? paired.get(s.parent) : undefined;
+    const mine = after.plan.creates.find(c => c.seed === s.id);
+    if (parentPair !== undefined && parentPair !== T) {
+      assert.ok(!(mine && canon(mine.parent) === canon({ node: T })), `${s.id} was moved from its parent's counterpart ${parentPair} to ${T}`);
+      overridden++;
+      return;
+    }
+    const pair = after.plan.pairs.find(([x]) => x === s.id)?.[1];
+    if (mine) { assert.deepEqual(mine.parent, { node: T }, `${s.id} created under ${canon(mine.parent)}, not its place ${T}`); under++; return; }
+    if (pair !== undefined) { assert.ok(pair === T || below(T).has(pair) || paired.get(s.id) === pair, `${s.id} paired to ${pair}, outside its place ${T}`); return; }
+    assert.ok(after.faults.some(f => f.source === s.id), `${s.id} placed at ${T} was neither paired, created nor faulted`);
+  });
+  assert.ok(under > TRIALS / 4 && overridden > 10, `vacuous: ${under} created under their place, ${overridden} with a parent's counterpart`);
+});
