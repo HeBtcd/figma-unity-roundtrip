@@ -32,7 +32,7 @@ namespace F2U
                 if (!string.IsNullOrEmpty(overridePath)) return overridePath.Replace('\\', '/');
                 var envPath = Environment.GetEnvironmentVariable("F2U_ADAPTER");
                 if (!string.IsNullOrWhiteSpace(envPath)) return envPath.Trim().Replace('\\', '/');
-                var bundled = Path.GetFullPath(Path.Combine(PackageRoot(), "..", "figma-adapter", "translator", "translator.bundle.mjs")).Replace('\\', '/');
+                var bundled = Path.GetFullPath(Path.Combine(PackageRoot(), "..", "node_modules", "figma-adapter", "translator", "translator.bundle.mjs")).Replace('\\', '/');
                 return File.Exists(bundled) ? bundled : null;
             }
             set

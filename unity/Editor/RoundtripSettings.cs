@@ -22,6 +22,7 @@ namespace F2U
 
         const string InitialDefaultPairs = "Assets/Roundtrip/default.json";
         const string DefaultTemplate = "Packages/com.roundtrip/Templates/default.json";
+        public const string MirrorTemplate = "Packages/com.roundtrip/Templates/mirror.json";
 
         internal static void EnsureSeeded()
         {
@@ -59,6 +60,8 @@ namespace F2U
         public static string DefaultPairs => instance.defaultPairs;
         public static string DefaultDocPath =>
             Path.GetFullPath(Path.Combine(Kernel.PackageRootPath, "Templates", "default.zip")).Replace('\\', '/');
+        public static string MirrorTemplateDocPath =>
+            Path.GetFullPath(Path.Combine(Kernel.PackageRootPath, "Templates", "mirror.json")).Replace('\\', '/');
         public static List<string> Rules => instance.rules;
         public static List<string> Off => instance.off;
         public static string Edit => instance.edit;

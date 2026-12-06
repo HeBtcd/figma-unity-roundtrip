@@ -45,7 +45,7 @@ export function designJsonOf(sourcePath, documentDirectory, opts = {}) {
     const documentSubdirectory = path.join(documentDirectory, "doc");
     designPath = path.join(documentSubdirectory, "design.json");
     const srcNow = sourceHash(sourcePath);
-    const same = fs.existsSync(designPath) && stampOf(documentDirectory, "doc") === srcNow;
+    const same = srcNow != null && fs.existsSync(designPath) && stampOf(documentDirectory, "doc") === srcNow;
     if (!same || stale(designPath, UNZIP)) {
       fs.rmSync(documentSubdirectory, { recursive: true, force: true });
       fs.mkdirSync(documentSubdirectory, { recursive: true });

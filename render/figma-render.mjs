@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { unzip } from '../frontend/figma/zip.mjs';
 
 export const IR_VERSION = 'figma-render/1';
 
@@ -513,7 +514,14 @@ if (isMain()) {
   if (args.includes('--selftest')) { selftest(); process.exit(0); }
   const [file, nodeId] = args;
   if (!file) { console.error(usage); process.exit(2); }
-  let text = fs.readFileSync(file, 'utf8');
+  let text;
+  if (file.toLowerCase().endsWith('.zip')) {
+    const entry = unzip(fs.readFileSync(file)).get('design.json');
+    if (!entry) { console.error(`${file}: no design.json entry in zip`); process.exit(2); }
+    text = entry.toString('utf8');
+  } else {
+    text = fs.readFileSync(file, 'utf8');
+  }
   if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
   const ir = renderDocument(JSON.parse(text), nodeId ?? null);
   process.stdout.write(stringify(ir));

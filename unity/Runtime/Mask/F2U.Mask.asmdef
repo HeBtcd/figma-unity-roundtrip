@@ -3,20 +3,9 @@
   "rootNamespace": "F2U",
   "references": [
     "F2U.Runtime",
-    "UnityEngine.UI",
-    "FigmaGraph"
+    "UnityEngine.UI"
   ],
   "includePlatforms": [],
   "excludePlatforms": [],
-  "autoReferenced": true,
-  "defineConstraints": [
-    "F2U_FIGMA_GRAPH"
-  ],
-  "versionDefines": [
-    {
-      "name": "com.roundtrip.figma-graph",
-      "expression": "0.1.0",
-      "define": "F2U_FIGMA_GRAPH"
-    }
-  ]
+  "autoReferenced": true
 }

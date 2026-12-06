@@ -12,7 +12,7 @@ import { ensurePinnedTool } from './tool-pins.mjs';
 const E2E = path.resolve(fileURLToPath(new URL('.', import.meta.url)));
 const ROOT = path.resolve(E2E, '..');
 const CLI = path.join(ROOT, 'shell', 'cli.mjs');
-const ADAPTER = path.join(ROOT, 'figma-adapter', 'translator', 'translator.bundle.mjs');
+const ADAPTER = path.join(ROOT, 'node_modules', 'figma-adapter', 'translator', 'translator.bundle.mjs');
 const DOC = path.join(ROOT, 'unity', 'Templates', 'default.zip');
 const BOX_GUID = '5b0c2a11a11a4b0b8f2a01b0c2a11b01';
 const PARENT = `GlobalObjectId_V1-1-${BOX_GUID}-1001-0`;

@@ -180,7 +180,7 @@ namespace F2U
             {
                 var cap = strokeCap == StrokeCap.ROUND ? "round" : strokeCap == StrokeCap.SQUARE ? "square" : "none";
                 var join = strokeJoin == StrokeJoin.ROUND ? "round" : strokeJoin == StrokeJoin.MITER ? "miter" : "bevel";
-                var miterLimit = strokeMiterAngle > 0 ? 1.0 / Math.Sin(strokeMiterAngle / 2.0) : 1.0;
+                var miterLimit = strokeMiterAngle > 0 ? 1.0 / Math.Sin(strokeMiterAngle * (Math.PI / 180.0) / 2.0) : 1.0;
                 foreach (var s in subpaths)
                 {
                     VectorMesh.Mesh stroke;

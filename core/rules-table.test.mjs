@@ -99,19 +99,29 @@ test('SPEC 4.2: checked-in formatting is one row per line at four-space indent',
   assert.ok(rowLines.every(line => /^\s{4}\[".*"\],?$/.test(line)), 'row lines do not match canonical indentation');
 });
 
-const strokeText = fs.readFileSync(path.join(root, '..', 'unity', 'Templates', 'stroke.json'), 'utf8');
-const strokeRows = JSON.parse(strokeText).pairs;
-const MIRRORS = ['type:114:514c65f340d84c17288acecd63342375'];
+const mirrorText = fs.readFileSync(path.join(root, '..', 'unity', 'Templates', 'mirror.json'), 'utf8');
+const mirrorRows = JSON.parse(mirrorText).pairs;
+const MIRRORS = [
+  'type:114:002812e29a174a8f8b99e868d4104943',
+  'type:114:457c552c0f1a428ebc0f4d47bc3e9452',
+  'type:114:514c65f340d84c17288acecd63342375',
+  'type:114:c1f1c5bf0a524aa892a5e3dd545a33ec',
+  'type:114:ce17028133c1445ebe8e3b44101f8b63',
+];
+const NON_CLIP_TYPES = ['BOOLEAN_OPERATION', 'ELLIPSE', 'GROUP', 'LINE', 'RECTANGLE', 'REGULAR_POLYGON', 'ROUNDED_RECTANGLE', 'STAR', 'TEXT', 'VECTOR'];
 
 test('item 5: every row onto a mirror component names the Figma field as its property', () => {
-  const onto = strokeRows.filter(r => MIRRORS.includes(r[2]) && r[1] !== '');
+  const onto = mirrorRows.filter(r => MIRRORS.includes(r[2]) && r[1] !== '');
   assert.ok(onto.length > 0, 'no mirror rows');
   for (const r of onto) assert.equal(r[3], r[1], JSON.stringify(r));
 });
 
-test('item 5: stroke.json is a serialized rule table, and no default row targets a mirror', () => {
-  assert.deepEqual([...strokeRows].sort(cmpRow), strokeRows);
-  assert.equal(new Set(strokeRows.map(r => JSON.stringify(r))).size, strokeRows.length);
-  assert.ok(!strokeText.startsWith('﻿'));
-  assert.deepEqual(rows.filter(r => MIRRORS.includes(r[2])), [], 'default.json must not need the figma-graph package');
+test('item 5: mirror.json is sorted, omits frameMaskDisabled on non-clipping types, and default rows never target mirrors', () => {
+  assert.deepEqual([...mirrorRows].sort(cmpRow), mirrorRows);
+  assert.equal(new Set(mirrorRows.map(r => JSON.stringify(r))).size, mirrorRows.length);
+  assert.ok(!mirrorText.startsWith('\ufeff'));
+  for (const t of NON_CLIP_TYPES) {
+    assert.equal(mirrorRows.some(r => r[0] === t && r[1] === 'frameMaskDisabled'), false, `${t} must not bind frameMaskDisabled`);
+  }
+  assert.deepEqual(rows.filter(r => MIRRORS.includes(r[2])), [], 'default.json must not depend on mirror components');
 });

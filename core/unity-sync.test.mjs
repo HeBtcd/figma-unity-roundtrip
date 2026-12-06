@@ -1,3 +1,7 @@
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { cellsOf } from '../frontend/figma/figma.mjs';
+import { designJsonOf } from '../frontend/figma/session.mjs';
 import fs from 'node:fs'; import os from 'node:os'; import path from 'node:path';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -188,7 +192,7 @@ test('κ sync (item 5): any Figma field binds to the mirror property of its name
   } finally { w.done(); }
 });
 
-test('κ sync (item 5): with stroke.json before default.json, a stroke-only rectangle enables its Image', () => {
+test('κ sync (item 5): with mirror.json before default.json, a stroke-only rectangle enables its Image', () => {
   const table = name => JSON.parse(fs.readFileSync(new URL(`../unity/Templates/${name}.json`, import.meta.url), 'utf8')).pairs;
   const IMG = 'fe87c0e1cc204ed48ad3b37840f39efc', KEY = 'M3;8:1', GO = gidX(2, 'c'.repeat(32), 400);
   const at = rows => rows.filter(r => r[0] === 'RECTANGLE').map(r => [KEY, r[1], r[2], r[3]]);
@@ -198,7 +202,7 @@ test('κ sync (item 5): with stroke.json before default.json, a stroke-only rect
       strokePaints: [{ type: 'SOLID', visible: true, opacity: 1, blendMode: 'NORMAL', color: { r: 1, g: 0, b: 0, a: 1 } }] })] });
   try {
     const enabled = tables => w.run('reconcile', tables).leaves.filter(l => l.pair[3] === 'm_Enabled').map(l => [l.declared[1], l.value]);
-    assert.deepEqual(enabled([[[KEY, '', GO, ''], ...at(table('stroke'))], at(table('default'))]), [['drawn', true]]);
+    assert.deepEqual(enabled([[[KEY, '', GO, ''], ...at(table('mirror'))], at(table('default'))]), [['drawn', true]]);
     assert.deepEqual(enabled([[[KEY, '', GO, '']], at(table('default'))]).map(x => x[0]), ['fillPaints']);
   } finally { w.done(); }
 });
@@ -755,7 +759,7 @@ test('κ add: a create copying a prefab root is an instance of it; one copying a
 
 test('λ (Aλ2): a field the adapter omits at one value reads back as that value, and only where the node has it', async () => {
   const { cellsOf, PRINTED_UNLESS } = await import('../frontend/figma/figma.mjs');
-  const src = fs.readFileSync(new URL('../figma-adapter/plugin/src/export-doc.mjs', import.meta.url), 'utf8');
+  const src = fs.readFileSync(new URL('../node_modules/figma-adapter/plugin/src/export-doc.mjs', import.meta.url), 'utf8');
   const guarded = new Set([...src.matchAll(/d\.(\w+) = true;/g), ...src.matchAll(/\.length\) d\.(\w+) = /g)].map(m => m[1]));
   assert.ok(guarded.size >= 4, `vacuous: ${[...guarded]}`);
   const table = new Map(PRINTED_UNLESS.map(([k, v, g]) => [k, { v, g }]));
@@ -797,4 +801,32 @@ test('μ clear: a planned clear reverts an instance member\'s override, and is a
     assert.ok(l.unencodable.some(f => f.kind === 'unlowered-clear' && f.target === screen), 'Screen inherits nothing: a fault');
     assert.equal(l.ledger.leaf + l.ledger.awaits + l.ledger.fault, planned.out.plan.puts.length + planned.out.plan.clears.length, 'the ledger balances');
   } finally { w.done(); }
+});
+
+test('Wave 4 regressions: figma.mjs NORMAL blendMode, session missing zip, and figma-render zip input', () => {
+  const cells = cellsOf({
+    id: '1:1',
+    type: 'RECTANGLE',
+    fillPaints: [{ type: 'GRADIENT_LINEAR', transform: { m00: 0, m01: 1, m02: 2, m10: 3, m11: 4, m12: 5 }, gradientStops: [] }],
+    effects: [{ type: 'DROP_SHADOW', radius: 4 }],
+  });
+  const fills = cells.find(c => c.path === 'fillPaints').v;
+  assert.equal(fills[0].blendMode, 'NORMAL');
+  assert.deepEqual(fills[0].gradientTransform, { m00: 0, m01: 1, m02: 2, m10: 3, m11: 4, m12: 5 });
+  const effs = cells.find(c => c.path === 'effects').v;
+  assert.equal(effs[0].blendMode, 'NORMAL');
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'f2u-w4-'));
+  try {
+    const docDir = path.join(tmp, 'doc');
+    fs.mkdirSync(path.join(docDir, 'doc'), { recursive: true });
+    fs.writeFileSync(path.join(docDir, 'doc', 'design.json'), '{"stale":true}');
+    assert.throws(() => designJsonOf(path.join(tmp, 'missing.zip'), docDir));
+    const renderCli = fileURLToPath(new URL('../render/figma-render.mjs', import.meta.url));
+    const zipFixture = fileURLToPath(new URL('../unity/Templates/default.zip', import.meta.url));
+    const zipOut = execFileSync(process.execPath, [renderCli, zipFixture], { encoding: 'utf8' });
+    assert.equal(JSON.parse(zipOut).ir, 'figma-render/1');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 const CLI = path.join(ROOT, 'shell', 'cli.mjs');
-const ADAPTER = path.join(ROOT, 'figma-adapter', 'translator', 'translator.bundle.mjs');
+const ADAPTER = path.join(ROOT, 'node_modules', 'figma-adapter', 'translator', 'translator.bundle.mjs');
 const DOC = path.join(ROOT, 'unity', 'Templates', 'default.zip');
 const DEFAULT_ROWS = JSON.parse(fs.readFileSync(path.join(ROOT, 'unity', 'Templates', 'default.json'), 'utf8')).pairs;
 const TMP_TEXT = 'f4688fdb7df04437aeb418b961361dc5';

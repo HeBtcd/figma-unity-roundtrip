@@ -118,15 +118,18 @@ const STRUCTURE = new Set(['id', 'type', 'children']);
 const RGBA0 = { r: 0, g: 0, b: 0, a: 0 };
 const AFFINE0 = { m00: 1, m01: 0, m02: 0, m10: 0, m11: 1, m12: 0 };
 const paint = p => p == null ? p : {
-  type: p.type, visible: p.visible ?? true, opacity: p.opacity ?? 1, blendMode: p.blendMode,
-  color: p.color ?? RGBA0, gradientStops: p.gradientStops ?? [], gradientTransform: p.gradientTransform ?? AFFINE0,
+  type: p.type, visible: p.visible ?? true, opacity: p.opacity ?? 1, blendMode: p.blendMode ?? 'NORMAL',
+  color: p.color ?? RGBA0, gradientStops: p.gradientStops ?? [], gradientTransform: p.gradientTransform ?? p.transform ?? AFFINE0,
   ...p,
+  blendMode: p.blendMode ?? 'NORMAL',
+  gradientTransform: p.gradientTransform ?? p.transform ?? AFFINE0,
 };
 const effect = e => e == null ? e : {
-  type: e.type, visible: e.visible ?? true, blendMode: e.blendMode,
+  type: e.type, visible: e.visible ?? true, blendMode: e.blendMode ?? 'NORMAL',
   color: e.color ?? RGBA0, offset: e.offset ?? { x: 0, y: 0 }, radius: e.radius ?? 0,
   spread: e.spread ?? 0, showShadowBehindNode: e.showShadowBehindNode ?? false,
   ...e,
+  blendMode: e.blendMode ?? 'NORMAL',
 };
 const geom = g => g == null ? g : { ...g, overrideID: g.overrideID ?? 0 };
 const paints = ps => Array.isArray(ps) ? ps.map(paint) : ps;

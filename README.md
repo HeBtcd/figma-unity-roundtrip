@@ -10,26 +10,24 @@
 | `shell/` | Command dispatcher (`cli.mjs`), workspace/project context (`context.mjs`, `model.mjs`), field flattening (`mu.mjs`), and sync orchestration (`unity-sync.mjs`) |
 | `backend/unity/` | Unity YAML, GlobalObjectId (`ids.mjs`), cell, value, and project view modules (`unityfile.mjs`, `view.mjs`) |
 | `frontend/figma/` | Figma document session, identity, declarations, and zip handling |
-| `render/` | Deterministic `figma-render/1` IR normalizer (`figma-render.mjs`) |
-| `figma-adapter/` | Git submodule (`HeBtcd/figma-adapter`) supplying the `.fig`/design translator (`translator/translator.bundle.mjs`) and restore runtime |
+| `render/` | Deterministic `figma-render/1` IR normalizer (`figma-render.mjs`, accepts `.json` or `.zip`) |
+| `node_modules/figma-adapter/` | Standalone npm package (`HeBtcd/figma-adapter@v0.2.0`) supplying the `.fig`/design translator (`translator/translator.bundle.mjs`) and restore runtime |
 | `unity/` | Unity Editor/Runtime C# package (`unity/package.json`) and `unity/Check~/F2UCheck.csproj` wire transcript verifier |
 | `e2e/` | Black-box CLI process tests (`cli-process.test.mjs`) and simulator-driven closed-loop tests (`closed-loop.mjs`, `closed-loop.test.mjs`, `e2e/simulator-driver/`) |
-| `scripts/` | Adapter bundle freshness check (`check-adapter-bundle.mjs`), Ax10 commit guard check (`check-guard-commits.mjs`), and wire transcript generator (`wire-transcript.mjs`) |
+| `scripts/` | Adapter bundle relocatability check (`check-adapter-bundle.mjs`), Ax10 commit guard check (`check-guard-commits.mjs`), and wire transcript generator (`wire-transcript.mjs`) |
 
 ## CLI Usage
 
 `shell/cli.mjs` reads one JSON request from `stdin`, optionally loads an adapter module via `--adapter <path>` or `F2U_ADAPTER`, executes one command (`status`, `tree`, `fields`, `sync`, `add`, `preview`), and writes one JSON response line to `stdout`:
 
 ```sh
-node shell/cli.mjs --adapter figma-adapter/translator/translator.bundle.mjs
+node shell/cli.mjs --adapter node_modules/figma-adapter/translator/translator.bundle.mjs
 ```
 
 ## Setup & Verification
 
-Clone with `--recursive` (or initialize submodules after cloning) and install dependencies in `figma-adapter/`:
-
 ```sh
-npm --prefix figma-adapter install --ignore-scripts
+npm ci --ignore-scripts
 npm test
 npm run check:adapter
 npm run check:editor
@@ -39,8 +37,8 @@ Scripts in `package.json`:
 
 | Script | Action |
 | --- | --- |
-| `npm test` | Runs `core/*.test.mjs` and `e2e/*.test.mjs`, runs `npm --prefix figma-adapter test`, and runs `node render/figma-render.mjs --selftest` |
+| `npm test` | Runs `core/*.test.mjs` and `e2e/*.test.mjs`, plus `node render/figma-render.mjs --selftest` |
 | `npm run test:e2e` | Runs `e2e/cli-process.test.mjs` and `e2e/closed-loop.test.mjs` |
-| `npm run check:adapter` | Verifies `figma-adapter/translator/translator.bundle.mjs` matches its sources |
-| `npm run check:editor` | Emits `.work/wire.json` and verifies it with `dotnet run -c Release --project unity/Check~` (.NET SDK 8.0) |
+| `npm run check:adapter` | Verifies `node_modules/figma-adapter/translator/translator.bundle.mjs` loads and relocates cleanly |
+| `npm run check:editor` | Emits `.work/wire.json` and verifies it (plus `MirrorLaws`) with `dotnet run -c Release --project unity/Check~` (.NET SDK 8.0) |
 | `npm run check:guards -- <base-ref>` | Verifies commits in `<base-ref>..HEAD` do not mix guard files with code files |

@@ -15,7 +15,7 @@ namespace F2U
 
         public bool mask;
         public MaskType maskType;
-        public bool frameMaskDisabled;
+        public bool frameMaskDisabled = true;
 
         public IEnumerable<string> Unsupported()
         {
