@@ -21,6 +21,7 @@ namespace F2U
             if (args.Length < 1) { Console.Error.WriteLine("usage: F2UCheck <transcript.json>..."); return 2; }
             MirrorLaws.Run(Check);
             PureFixLaws.Run(Check);
+            WireModelLaws.Run(Check);
             string firstLeaves = null;
             foreach (var file in args)
             {
@@ -165,6 +166,11 @@ namespace F2U
                 }
             }
             check(roundTrips > 0 && absences > 50 && located > 50, $"mirror laws vacuous: {roundTrips} round trips, {absences} absences, {located} located");
+            var intSlot = new Slot { Shape = MirrorShape.Integer };
+            intSlot.V = 42L;
+            var overflowErr = Mirror.Write(intSlot, 1e30, "big");
+            check(overflowErr.Count == 1 && overflowErr[0].Contains("whole number") && Equals(intSlot.V, 42L),
+                $"Mirror.Write(1e30 -> Integer) must fail without mutating slot: [{string.Join("; ", overflowErr)}]");
             Console.WriteLine($"MirrorLaws: {roundTrips} round trips, {absences} absences, {located} wrong shapes");
         }
     }
@@ -177,7 +183,8 @@ namespace F2U
             CheckVectorAndEffects(check);
             CheckGradientSplit(check);
             CheckTmpAndArgs(check);
-            Console.WriteLine("PureFixLaws: Json, VectorMath, EffectMath, GradientMesh, TmpRichText, KernelArgs verified");
+            CheckGidsAndFold(check);
+            Console.WriteLine("PureFixLaws: Json, VectorMath, EffectMath, GradientMesh, TmpRichText, KernelArgs, Gids, EditorFold verified");
         }
 
         static void CheckJson(Action<bool, string> check)
@@ -198,6 +205,21 @@ namespace F2U
             try { Json.Write(double.NaN); }
             catch (ArgumentException) { threwNan = true; }
             check(threwNan, "Json.Write(NaN) must throw ArgumentException");
+
+            var left = Json.Write(Json.Parse("{\"b\":1,\"a\":\"plain text\"}"));
+            var right = Json.Write(Json.Parse("{\"a\":\"plain text\",\"b\":1}"));
+            check(left == "{\"a\":\"plain text\",\"b\":1}" && left == right,
+                $"Json.Write canonical key order unexpected: {left} vs {right}");
+
+            var threwDepth = false;
+            try { Json.Parse(new string('[', 200) + new string(']', 200)); }
+            catch (FormatException) { threwDepth = true; }
+            check(threwDepth, "Json.Parse must reject depth > 128");
+
+            var threwCtrl = false;
+            try { Json.Parse("\"a\nb\""); }
+            catch (FormatException) { threwCtrl = true; }
+            check(threwCtrl, "Json.Parse must reject unescaped control chars");
         }
 
         static void CheckVectorAndEffects(Action<bool, string> check)
@@ -251,6 +273,117 @@ namespace F2U
             var joined = KernelArgs.Join("node", "tools/dir with space/cli.mjs", "a\"b");
             check(joined == "node \"tools/dir with space/cli.mjs\" \"a\\\"b\"",
                 $"KernelArgs.Join unexpected: {joined}");
+        }
+
+        static void CheckGidsAndFold(Action<bool, string> check)
+        {
+            var guid = "0123456789abcdef0123456789abcdef";
+            var srcA = 4UL;
+            var srcB = 7UL;
+            var oldA = Gids.Asset(guid, srcA, 1UL);
+            var oldB = Gids.Asset(guid, srcB, 2UL);
+            var moved = Gids.MoveMembers($"{{\"first\":\"{oldA}\",\"second\":\"{oldB}\"}}", guid, 1UL, 2UL, 0UL, new[] { srcA, srcB });
+            var expectA = Gids.Asset(guid, srcA, 2UL);
+            var expectB = Gids.Asset(guid, srcB, 1UL);
+            check(moved.Contains($"\"first\":\"{expectA}\"") && moved.Contains($"\"second\":\"{expectB}\""),
+                $"Gids.MoveMembers swapped simultaneously failed: {moved}");
+
+            var s = EditorFold.Init;
+            s = EditorFold.Step(s, EditorCmd.OpenDoc("doc.zip"));
+            check(s.CurrentDoc == "doc.zip" && s.Tick == 1, "EditorFold OpenDoc");
+            s = EditorFold.Step(s, EditorCmd.SelectNode("1:2", false));
+            check(s.SelectedNodeId == "1:2" && s.Tick == 2, "EditorFold SelectNode");
+            s = EditorFold.Step(s, EditorCmd.ReportError("boom"));
+            check(s.LastError == "boom", "EditorFold ErrorReported");
+            s = EditorFold.Step(s, EditorCmd.ClearError());
+            check(s.LastError == null, "EditorFold ErrorCleared");
+        }
+    }
+
+    static class WireModelLaws
+    {
+        public static void Run(Action<bool, string> check)
+        {
+            CheckTypeAddr(check);
+            CheckTreeAndFields(check);
+            CheckTargetOpsAndDiagnostics(check);
+            Console.WriteLine("WireModelLaws: TypeAddrPure, TreeNode, Field, TargetOp, SuppressedEntry, SwapPlan, WrittenOverride, FaultReport verified");
+        }
+
+        static void CheckTypeAddr(Action<bool, string> check)
+        {
+            check(TypeAddrPure.TryParse("type:1", out var cls, out var script, out var builtin, out var ord)
+                && cls == 1 && script == null && builtin == null && ord == 0, "parse type:1");
+            check(TypeAddrPure.TryParse("type:224#2", out cls, out script, out builtin, out ord)
+                && cls == 224 && script == null && builtin == null && ord == 2, "parse type:224#2");
+            var guid = "0123456789abcdef0123456789abcdef";
+            check(TypeAddrPure.TryParse("type:114:" + guid + "#1", out cls, out script, out builtin, out ord)
+                && cls == 114 && script == guid && builtin == null && ord == 1, "parse type:114:<guid>#1");
+            check(TypeAddrPure.TryParse("type:builtin:UnityEngine.Animator", out cls, out script, out builtin, out ord)
+                && cls == 0 && script == null && builtin == "UnityEngine.Animator" && ord == 0, "parse type:builtin:UnityEngine.Animator");
+            check(TypeAddrPure.TryParse("type:builtin:UnityEngine.AudioSource#3", out cls, out script, out builtin, out ord)
+                && cls == 0 && script == null && builtin == "UnityEngine.AudioSource" && ord == 3, "parse type:builtin:UnityEngine.AudioSource#3");
+
+            foreach (var bad in new[] { "", "224", "type:", "type:114:short", "type:114:GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG", "type:builtin:", "type:builtin:123bad", "type:224#", "type:224#-1", "type:abc" })
+                check(!TypeAddrPure.TryParse(bad, out _, out _, out _, out _), $"reject invalid type addr '{bad}'");
+
+            check(TypeAddrPure.Format(224) == "type:224", "format type:224");
+            check(TypeAddrPure.Format(114, script: guid, ordinal: 1) == "type:114:" + guid + "#1", "format type:114:<guid>#1");
+            check(TypeAddrPure.Format(0, builtin: "UnityEngine.SpriteRenderer", ordinal: 0) == "type:builtin:UnityEngine.SpriteRenderer", "format type:builtin");
+            check(TypeAddrPure.Format(0, builtin: "UnityEngine.SpriteRenderer", ordinal: 2) == "type:builtin:UnityEngine.SpriteRenderer#2", "format type:builtin#2");
+        }
+
+        static void CheckTreeAndFields(Action<bool, string> check)
+        {
+            var treeJson = Json.Parse("{\"nodes\":[{\"id\":\"1:0\",\"key\":\"D;1:0\",\"name\":\"Root\",\"type\":\"FRAME\",\"parent\":null,\"unity\":\"GlobalObjectId_V1-2-a-1-0\",\"skip\":null,\"pass\":\"D;1:0\",\"corrKind\":\"rule\",\"swap\":{\"from\":\"compA\",\"to\":\"compB\",\"toAssetGuid\":\"0123456789abcdef0123456789abcdef\",\"owned\":true,\"keepCount\":3,\"dropCount\":1},\"internal\":true,\"overrideCount\":4,\"faultCount\":2,\"suppressedCount\":5,\"depth\":0,\"visible\":true,\"rect\":[0,0,100,50],\"names\":[]}]}");
+            var nodes = TreeNode.ReadAll(treeJson);
+            check(nodes.Count == 1, "tree node count");
+            var n = nodes[0];
+            check(n.pass == "D;1:0" && n.corrKind == "rule" && n.isInternal, "tree pass/corrKind/internal");
+            check(n.overrideCount == 4 && n.faultCount == 2 && n.suppressedCount == 5, "tree badge counts");
+            check(n.swap != null && n.swap.from == "compA" && n.swap.to == "compB" && n.swap.owned && n.swap.keepCount == 3 && n.swap.dropCount == 1, "tree swap info");
+
+            var fieldsJson = Json.Parse("{\"fields\":[{\"path\":\"size.x\",\"kind\":\"px.width\",\"section\":\"Layout\",\"label\":\"Width\",\"overrideSource\":\"overridden\",\"sectionOrder\":1,\"value\":120.0,\"pairs\":[{\"key\":\"D;1:0\",\"unity\":\"GlobalObjectId_V1-2-a-2-0\",\"property\":\"m_SizeDelta.x\",\"value\":120.0,\"clear\":true}],\"suppressed\":[{\"kind\":\"claimed\",\"source\":\"D;1:0\",\"attr\":\"size.x\",\"target\":\"GlobalObjectId_V1-2-a-2-0\",\"tattr\":\"m_SizeDelta.x\",\"reason\":\"HorizontalLayoutGroup\"}],\"refs\":[]}]}");
+            var fields = Field.ReadAll(fieldsJson);
+            check(fields.Count == 1 && fields[0].overrideSource == "overridden", "field overrideSource");
+            check(fields[0].pairs.Count == 1 && fields[0].pairs[0].clear, "field pair clear");
+            check(fields[0].suppressed.Count == 1 && fields[0].suppressed[0].kind == "claimed" && fields[0].suppressed[0].reason == "HorizontalLayoutGroup", "field suppressed");
+        }
+
+        static void CheckTargetOpsAndDiagnostics(Action<bool, string> check)
+        {
+            var opsJson = Json.Parse("{\"ops\":["
+                + "{\"kind\":\"create-go\",\"seed\":\"D;1:1\",\"key\":\"D;1:1\",\"name\":\"Card\",\"parent\":\"P\",\"unity\":\"U1\",\"components\":[\"type:builtin:UnityEngine.Animator\"]},"
+                + "{\"kind\":\"instantiate-prefab\",\"seed\":\"D;1:2\",\"key\":\"D;1:2\",\"name\":\"Btn\",\"parent\":\"U1\",\"unity\":\"U2\",\"template\":\"0123456789abcdef0123456789abcdef\",\"places\":[]},"
+                + "{\"kind\":\"swap-prefab\",\"seed\":\"D;1:3\",\"target\":\"G1\",\"from\":\"C1\",\"to\":\"C2\",\"toAssetGuid\":\"fedcba9876543210fedcba9876543210\",\"keepOverrides\":[\"m_text\"],\"dropOverrides\":[\"m_Old\"]},"
+                + "{\"kind\":\"remove-go\",\"target\":\"G2\",\"source\":\"D;1:4\"},"
+                + "{\"kind\":\"reorder\",\"target\":\"G3\",\"parent\":\"U1\",\"siblingIndex\":2},"
+                + "{\"kind\":\"set-prop\",\"target\":\"G4\",\"property\":\"m_Name\",\"value\":\"Hi\",\"source\":\"D;1:5\",\"field\":\"name\"},"
+                + "{\"kind\":\"set-mod\",\"target\":\"G5\",\"property\":\"m_text\",\"value\":\"Go\",\"source\":\"D;1:6\",\"field\":\"characters\",\"recordWritten\":[\"D;1:6\",\"G5\",\"m_text\"]},"
+                + "{\"kind\":\"revert-mod\",\"target\":\"G6\",\"property\":\"m_Color\",\"source\":\"D;1:7\",\"field\":\"fills\",\"consumeWritten\":[\"D;1:7\",\"G6\",\"m_Color\"]}"
+                + "],\"replaces\":[{\"seed\":\"D;1:3\",\"target\":\"G1\",\"from\":\"C1\",\"to\":\"C2\",\"toAssetGuid\":\"fedcba9876543210fedcba9876543210\",\"owned\":true,\"keepOverrides\":[\"m_text\"],\"dropOverrides\":[]}],"
+                + "\"suppressed\":[{\"kind\":\"inherited\",\"source\":\"D;1:8\",\"attr\":\"fills\",\"target\":\"G7\",\"tattr\":\"m_Color\"}],"
+                + "\"faults\":[{\"kind\":\"mismatch\",\"source\":\"D;1:9\"}]}");
+            var ops = opsJson.At("ops").Arr().Select(TargetOp.Read).Where(x => x != null).ToList();
+            check(ops.Count == 8, $"expected 8 TargetOps, got {ops.Count}");
+            check(ops[0].kind == "create-go" && ops[0].components.Count == 1, "create-go op");
+            check(ops[1].kind == "instantiate-prefab" && ops[1].template == "0123456789abcdef0123456789abcdef", "instantiate-prefab op");
+            check(ops[2].kind == "swap-prefab" && ops[2].keepOverrides.Count == 1 && ops[2].dropOverrides.Count == 1, "swap-prefab op");
+            check(ops[3].kind == "remove-go" && ops[3].target == "G2", "remove-go op");
+            check(ops[4].kind == "reorder" && ops[4].siblingIndex == 2, "reorder op");
+            check(ops[5].kind == "set-prop" && ops[5].property == "m_Name", "set-prop op");
+            check(ops[6].kind == "set-mod" && ops[6].recordWritten != null && ops[6].recordWritten.ToTuple()[2] == "m_text", "set-mod recordWritten");
+            check(ops[7].kind == "revert-mod" && ops[7].consumeWritten != null && ops[7].consumeWritten.ToTuple()[2] == "m_Color", "revert-mod consumeWritten");
+
+            var replaces = opsJson.At("replaces").Arr().Select(SwapPlan.Read).Where(x => x != null).ToList();
+            check(replaces.Count == 1 && replaces[0].owned && replaces[0].to == "C2", "SwapPlan.Read");
+
+            var suppressed = opsJson.At("suppressed").Arr().Select(SuppressedEntry.Read).Where(x => x != null).ToList();
+            var supSummary = FaultReport.SuppressedSummary(suppressed, "sync");
+            check(supSummary != null && supSummary.Contains("inherited x1"), "FaultReport.SuppressedSummary");
+
+            var faultSummary = FaultReport.Of(opsJson.Obj(), "sync");
+            check(faultSummary != null && faultSummary.Contains("mismatch x1"), "FaultReport.Of");
         }
     }
 }

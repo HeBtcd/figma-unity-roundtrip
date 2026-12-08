@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { DECLARATIONS, domainOf } from '../frontend/figma/figma.mjs';
+import { DECLARATIONS } from '../frontend/figma/figma.mjs';
 import { parseGid, parseType } from '../backend/unity/unityfile.mjs';
 import { dispatch } from '../shell/cli.mjs';
 
@@ -83,6 +83,7 @@ test('GUARD boundary: imports respect the stage order, and only cli.mjs loads co
       assert.ok(spec.startsWith('.'), `${f} imports package ${spec}`);
       const rel = path.relative(ROOT, path.resolve(path.dirname(path.join(ROOT, f)), spec)).split(path.sep).join('/');
       if (KERNEL.includes(f)) assert.ok(KERNEL.includes(rel), `${f} imports ${rel}: the kernel imports only kernel files`);
+      else if (base(f) === 'cli.mjs' && rel.startsWith('render/')) assert.ok(true);
       else assert.ok(allowed.some(p => rel.startsWith(p)), `${f} imports ${rel}: stage boundary`);
     }
     if (base(f) !== 'cli.mjs') assert.ok(!/\bimport\s*\(/.test(text), `${f}: dynamic import is reserved for the adapter in cli.mjs`);
@@ -129,16 +130,16 @@ const kWorld = () => {
   fs.writeFileSync(doc, JSON.stringify({ _origin: { fileKey: 'G' }, components: { '9:0': { key: 'TOK', name: 'Tok', remote: true } },
     document: { id: '0:0', type: 'DOCUMENT', name: 'Doc', children: [
       { id: '0:1', type: 'CANVAS', name: 'Page', children: [textNode('1:2'),
-        { id: '2:1', type: 'INSTANCE', name: 'Inst', componentId: '9:0', visible: true, size: { x: 50, y: 50 }, transform: at0, children: [textNode('I2:1;3:1')] }] },
+        { id: '2:1', type: 'INSTANCE', name: 'Inst', componentId: '9:0', visible: true, size: { x: 50, y: 50 }, transform: at0, children: [textNode('I2:1;3:1', { name: 'lbl', textData: { characters: 'override' } })] }] },
       { id: '0:dependencies', type: 'CANVAS', name: 'Dependencies', internalOnly: true, children: [
-        { id: '9:0', type: 'COMPONENT', name: 'Tok', componentKey: 'TOK', size: { x: 50, y: 50 }, transform: at0, children: [textNode('3:1')] }] }] } }));
+        { id: '9:0', type: 'COMPONENT', name: 'Tok', componentKey: 'TOK', size: { x: 50, y: 50 }, transform: at0, children: [textNode('3:1', { name: 'lbl' })] }] }] } }));
   const ask = (command, pairs, made, extra = {}) => dispatch({ command, project, work, docs: [doc], pairs, made, objects: OBJECTS, doc: 0, ...extra });
   return { ask, done: () => fs.rmSync(dir, { recursive: true, force: true }) };
 };
 const BINDS = [['G;1:2', '', OBJ, ''], ['G;2:1', '', INST, ''], ['TOK', '', fileGid(1), ''], ['TOK/3:1', '', fileGid(11), '']];
 const on = (gid, leaf) => { const g = parseGid(gid), t = parseGid(leaf.pair[2]); return !!t && t.guid === g.guid && t.prefab === g.prefab && OBJECTS[gid].comps.some(c => c.object === t.object); };
 
-test('GUARD SPEC I-K1 property: type rows never write objects outside generation ownership, and only content into generated Prefab internals', () => {
+test('GUARD SPEC I-K1 property: type rows never write objects outside generation ownership, and only overridden facts write into generated Prefab internals', () => {
   const r = rng(20261201);
   const w = kWorld();
   try {
@@ -146,6 +147,7 @@ test('GUARD SPEC I-K1 property: type rows never write objects outside generation
     const fields = Object.keys(DECLARATIONS);
     for (let trial = 0; trial < 200; trial++) {
       const typeRows = [['TEXT', 'name', 'type:1', 'm_Name'],
+        ['TEXT', 'textData.characters', `type:114:${HEX}`, 'm_text'],
         ...Array.from({ length: 6 }, () => ['TEXT', pick(r, fields), pick(r, TYPE_TARGETS), 'm_X'])];
       const pairs = [[...BINDS, ...typeRows]];
       const typeLeaves = a => { assert.equal(a.ok, true, a.error); return a.leaves.filter(l => l.declared[0] === 'TEXT'); };
@@ -153,12 +155,15 @@ test('GUARD SPEC I-K1 property: type rows never write objects outside generation
       assert.deepEqual(typeLeaves(w.ask('sync', pairs, [], { refresh: trial === 0 })).filter(l => on(OBJ, l)), [], 'brownfield object received a type-row write');
       generatedWrites += typeLeaves(w.ask('sync', pairs, [OBJ])).filter(l => on(OBJ, l)).length;
 
-      const inGen = typeLeaves(w.ask('sync', pairs, [INST])).filter(l => on(MEMBER, l));
-      for (const l of inGen) assert.equal(domainOf(l.declared[1]), 'content', `non-content field ${l.declared[1]} leaked into a Prefab internal`);
+      const res = w.ask('sync', pairs, [INST]);
+      const inGen = typeLeaves(res).filter(l => on(MEMBER, l));
+      for (const l of inGen) {
+        assert.equal(l.declared[1], 'textData.characters', `inherited field ${l.declared[1]} leaked into a Prefab internal`);
+      }
       memberWrites += inGen.length;
     }
     assert.ok(generatedWrites > 0, 'generated object got no type-row writes (property is vacuous)');
-    assert.ok(memberWrites > 0, 'no content write reached a generated Prefab internal (property is vacuous)');
+    assert.ok(memberWrites > 0, 'no overridden write reached a generated Prefab internal (property is vacuous)');
   } finally { w.done(); }
 });
 

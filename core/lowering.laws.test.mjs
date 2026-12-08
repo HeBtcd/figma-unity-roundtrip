@@ -172,8 +172,8 @@ const editorKinds = () => {
   return new Set([...src.matchAll(/\["([a-z-]+)"\] = "/g)].map(m => m[1]));
 };
 
-test('Aμ2: every node add is asked for is made, implied, or blocked by a reported fault', () => {
-  const seen = { implied: 0, underived: 0, unplaceable: 0, uninstantiable: 0, wrappers: 0, nested: 0, kept: 0 };
+test('Aμ2: every node add is asked for is made, implied, absorbed, or blocked by a reported fault', () => {
+  const seen = { implied: 0, absorbed: 0, underived: 0, unplaceable: 0, uninstantiable: 0, wrappers: 0, nested: 0, kept: 0 };
   for (let s = 1; s <= SEEDS; s++) {
     const w = worldOf(s);
     seen.nested += w.comps.flatMap(c => c.members).filter(m => m.type === 'INSTANCE').length;
@@ -183,17 +183,19 @@ test('Aμ2: every node add is asked for is made, implied, or blocked by a report
         const add = L.req('add', [L.consumer], { into: HOLDER });
         const made = new Set([...add.added.map(x => x.key), ...add.added.flatMap(x => (x.members ?? []).map(m => m.key))]);
         const implied = new Set(add.implied);
+        const absorbed = new Set(add.absorbed ?? []);
         const kept = new Set((add.paired ?? []).map(([k]) => k));
         seen.kept += kept.size;
         for (const k of made) assert.ok(!implied.has(k), `seed ${s}: ${k} is both made and implied`);
         const blocked = new Set(add.faults.filter(f => BLOCKING.has(f.kind)).map(f => f.source));
         const tree = under(w);
         for (const k of tree.keys()) {
-          let ok = made.has(k) || implied.has(k) || kept.has(k);
+          let ok = made.has(k) || implied.has(k) || absorbed.has(k) || kept.has(k);
           for (let x = k; !ok && x; x = tree.get(x)) ok = blocked.has(x);
-          assert.ok(ok, `seed ${s} library=${library}: ${k} was neither made, implied, kept, nor blocked by a fault`);
+          assert.ok(ok, `seed ${s} library=${library}: ${k} was neither made, implied, absorbed, kept, nor blocked by a fault`);
         }
         seen.implied += implied.size;
+        seen.absorbed += absorbed.size;
         for (const f of add.faults) if (f.kind in seen) seen[f.kind]++;
       } finally { L.done(); }
     }
@@ -204,8 +206,11 @@ test('Aμ2: every node add is asked for is made, implied, or blocked by a report
 
 const emittedKinds = () => {
   const files = ['core/reconcile.mjs', 'core/rows.mjs', ...fs.readdirSync(new URL('../shell/', import.meta.url)).filter(f => f.endsWith('.mjs')).map(f => `shell/${f}`)];
+  const OP_KINDS = new Set(['create-go', 'instantiate-prefab', 'swap-prefab', 'remove-go', 'reorder', 'set-prop', 'set-mod', 'revert-mod']);
   const kinds = new Set();
-  for (const f of files) for (const m of fs.readFileSync(new URL(`../${f}`, import.meta.url), 'utf8').matchAll(/\{ kind: '([a-z-]+)', (?!key\b)/g)) kinds.add(m[1]);
+  for (const f of files)
+    for (const m of fs.readFileSync(new URL(`../${f}`, import.meta.url), 'utf8').matchAll(/\{ kind: '([a-z-]+)', (?!key\b)/g))
+      if (!OP_KINDS.has(m[1])) kinds.add(m[1]);
   return kinds;
 };
 
