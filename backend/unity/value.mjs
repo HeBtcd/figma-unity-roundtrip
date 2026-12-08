@@ -28,8 +28,8 @@ const runsOf = ctx => {
 
 const miss = what => ({ missing: what });
 
-const closed = (table, field) => value =>
-  table.has(value) ? { v: value } : miss(`${field} ${value}`);
+const passthroughEnum = field => value =>
+  value === undefined ? miss(`${field} undefined`) : { v: value };
 
 const matrix = cells => Object.fromEntries(['m00', 'm01', 'm10', 'm11']
   .map(k => [k, num(cells?.get(`transform.${k}`), k === 'm00' || k === 'm11' ? 1 : 0)]));
@@ -59,9 +59,9 @@ const SAY = {
   'text.figma': (value, ctx) => ({
     v: { characters: `${value ?? ''}`, runs: runsOf(ctx) ?? [] },
   }),
-  autoresize: closed(AUTORESIZE, 'textAutoResize'),
-  'align.h': closed(H_ALIGN, 'textAlignHorizontal'),
-  'align.v': closed(V_ALIGN, 'textAlignVertical'),
+  autoresize: passthroughEnum('textAutoResize'),
+  'align.h': passthroughEnum('textAlignHorizontal'),
+  'align.v': passthroughEnum('textAlignVertical'),
 };
 
 export const valueOf = (kind, value, ctx) => (SAY[kind] ?? (v => ({ v })))(value, ctx);

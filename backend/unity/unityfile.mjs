@@ -12,15 +12,15 @@ export const parseGid = s => {
 export const gidOf = (type, guid, object, prefab = '0') =>
   `GlobalObjectId_V1-${type}-${guid}-${object}-${prefab}`;
 
-const TYPE_ADDR = /^type:(\d+)(?::([0-9a-f]{32}))?$/;
+const TYPE_ADDR = /^type:(?:(\d+)(?::([0-9a-f]{32}))?|builtin:([A-Za-z_][A-Za-z0-9_.+]*))(?:#(\d+))?$/;
 export const parseType = s => {
   const m = TYPE_ADDR.exec(`${s ?? ''}`);
-  return m ? { cls: Number(m[1]), script: m[2] ?? null } : null;
+  return m ? { cls: m[1] ? Number(m[1]) : 0, script: m[2] ?? null, builtin: m[3] ?? null, ordinal: m[4] ? Number(m[4]) : 0 } : null;
 };
 
 export const FAMILIES = { unity: a => !!parseGid(a), type: a => !!parseType(`type:${a}`) };
 export const DEFAULT_FAMILY = 'unity';
-export const targetText = t => (t.none ? 'none' : t.family === 'type' ? `type:${t.address}` : t.address);
+export const targetText = t => (t.none ? 'none' : t.pass ? 'pass' : t.family === 'type' ? `type:${t.address}` : t.address);
 
 const HEADER = /^--- !u!(\d+) &(-?\d+)( stripped)?\s*$/;
 
@@ -51,23 +51,44 @@ export const membersOf = (model, id) => {
 
 const modsOf = members => members?.m_Modification?.m_Modifications ?? [];
 
-const removedBy = (inst, guid) => new Set([...(inst?.m_Modification?.m_RemovedComponents ?? []), ...(inst?.m_Modification?.m_RemovedGameObjects ?? [])]
-  .filter(r => r?.guid === guid && r.$ref != null).map(r => `${r.$ref}`));
+const resolveModTarget = (ref, guid, src) => {
+  if (!ref || ref.$ref == null) return null;
+  if (ref.guid === guid) return `${ref.$ref}`;
+  return src?.originMap?.get(`${ref.guid}:${ref.$ref}`) ?? null;
+};
+
+const removedBy = (inst, guid, src) => new Set([
+  ...(inst?.m_Modification?.m_RemovedComponents ?? []),
+  ...(inst?.m_Modification?.m_RemovedGameObjects ?? []),
+].map(r => resolveModTarget(r, guid, src)).filter(Boolean));
 
 const instanceMembers = (model, prefab, object, sourceOf) => {
   const inst = membersOf(model, prefab)?.members;
   const guid = inst?.m_SourcePrefab?.guid;
   const src = guid ? sourceOf(guid) : undefined;
   const base = src?.objects?.get(`${object}`);
-  if (!base || removedBy(inst, guid).has(`${object}`)) return undefined;
+  const removed = removedBy(inst, guid, src);
+  if (!base || removed.has(`${object}`)) return undefined;
   let members = base.members;
+  const appliedMods = [];
   for (const m of modsOf(inst)) {
-    if (`${m.target?.$ref}` !== `${object}` || m.target?.guid !== guid) continue;
+    const resolved = resolveModTarget(m.target, guid, src);
+    if (resolved !== `${object}`) continue;
+    appliedMods.push(m);
     const ref = m.objectReference;
     const v = ref && typeof ref === 'object' && ref.$ref != null && `${ref.$ref}` !== '0' ? ref : m.value;
     members = assign(members, m.propertyPath, v);
   }
-  return { typeName: base.typeName, classId: base.classId, members, guid, source: src };
+  return {
+    typeName: base.typeName,
+    classId: base.classId,
+    members,
+    guid,
+    source: src,
+    mods: [...(base.mods ?? []), ...appliedMods],
+    removed: [...removed],
+    addedInPrefab: base.addedInPrefab === true,
+  };
 };
 
 export const objectOf = (model, g, sourceOf) => {
@@ -169,12 +190,18 @@ export const componentOn = (model, g, t, sourceOf) => {
   const go = goOf(model, g, sourceOf);
   if (!go) return null;
   const own = objectOf(model, go, sourceOf);
+  const wantOrd = t.ordinal ?? 0;
+  let seen = 0;
   for (const c of own?.members?.m_Component ?? []) {
     const id = `${c.component?.$ref ?? ''}`;
     const o = objectOf(model, { ...go, object: id }, sourceOf);
-    if (!o || o.classId !== t.cls) continue;
-    if (t.cls !== 114) return { ...go, object: id };
-    if ((o.members?.m_Script?.guid ?? null) === t.script) return { ...go, object: id };
+    if (!o) continue;
+    const match = t.builtin
+      ? o.typeName === t.builtin || `UnityEngine.${o.typeName}` === t.builtin
+      : o.classId === t.cls && (t.cls !== 114 || (o.members?.m_Script?.guid ?? null) === t.script);
+    if (!match) continue;
+    if (seen === wantOrd) return { ...go, object: id };
+    seen++;
   }
   return null;
 };

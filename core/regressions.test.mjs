@@ -95,7 +95,7 @@ test('REGRESSION kernel.member_property_correspond: explicit component member pr
             id: '0:dependencies', type: 'CANVAS', name: 'Dependencies', internalOnly: true,
             children: [{
               id: '20:0', type: 'COMPONENT', name: '按钮', componentKey: 'btn_key',
-              children: [{ id: '3:1', type: 'TEXT', name: '文字说明', textData: { characters: '默认' }, children: [] }],
+              children: [{ id: '3:1', type: 'TEXT', name: '文字说明', textData: { characters: '默认' }, size: { x: 120, y: 40 }, children: [] }],
             }],
           },
         ],
@@ -121,7 +121,7 @@ test('REGRESSION kernel.member_property_correspond: explicit component member pr
     });
 
     assert.equal(unityOf('I10:1;3:1'), null, 'renamed label node has no structural GameObject counterpart');
-    assert.deepEqual(sync.faults.filter(x => x.source === 'DOC1;10:1;3:1').map(x => x.kind).sort(), ['awaits-create', 'underived']);
+    assert.deepEqual(sync.faults.filter(x => x.source === 'DOC1;10:1;3:1'), [], 'unmapped internal node inside sealed prefab is absorbed without underived/awaits-create faults');
     assert.deepEqual(leavesAt('I10:1;3:1'), [], 'a write landed on a guessed counterpart');
     assert.ok(!sync.leaves.some(l => l.declared[0] === 'TEXT' && l.declared[1] === 'size.x'), 'TEXT placement rule does not leak into PrefabInstance child');
 
@@ -313,7 +313,7 @@ test('REGRESSION kernel.prefab_member_content_domain: a wrapper the prefab lacks
 
     assert.equal(unityOf('I10:1;3:0'), null, 'the wrapper the prefab lacks was paired');
     assert.equal(unityOf('I10:1;3:1'), null, 'the label was re-attached past its unpaired wrapper (elided)');
-    assert.ok(sync.faults.some(x => x.kind === 'underived' && x.source === 'DOC1;10:1;3:0'), 'the hierarchy mismatch was not reported');
+    assert.ok(sync.faults.some(x => x.kind === 'underived' && x.source === 'DOC1;10:1;3:1'), 'the exposed slot mismatch was not reported');
     assert.equal(unityOf('I10:2;4:1'), null, 'duplicate child names under wrapper-skipped PrefabInstance return null instead of guessing');
 
     const rootLeaves = leavesAt('10:1');
@@ -370,11 +370,7 @@ test('REGRESSION P0-28 & Unity package: .asmdef F2U_FIGMA_GRAPH constraints, .me
     return (def.defineConstraints ?? []).includes('F2U_FIGMA_GRAPH')
       && (def.versionDefines ?? []).some(v => v.name === 'com.roundtrip.figma-graph' && v.define === 'F2U_FIGMA_GRAPH');
   };
-  assert.ok(hasGraphConstraint('F2U.Paints'));
-  assert.ok(hasGraphConstraint('F2U.Vector'));
-  assert.ok(hasGraphConstraint('F2U.Stroke'));
-  assert.ok(hasGraphConstraint('F2U.Effect'));
-  assert.ok(hasGraphConstraint('F2U.Fill'));
+  assert.ok(hasGraphConstraint('F2U.FigmaGraph'));
 
   const constrained = new Set([...asmdefs.keys()].filter(hasGraphConstraint));
   for (const [name, { rel, data }] of asmdefs) {

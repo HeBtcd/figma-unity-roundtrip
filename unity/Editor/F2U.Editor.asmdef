@@ -8,5 +8,12 @@
     "Editor"
   ],
   "excludePlatforms": [],
-  "autoReferenced": false
+  "autoReferenced": false,
+  "versionDefines": [
+    {
+      "name": "com.roundtrip.figma-graph",
+      "expression": "0.1.0",
+      "define": "F2U_FIGMA_GRAPH"
+    }
+  ]
 }

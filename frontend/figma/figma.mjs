@@ -2,6 +2,11 @@ export const DECLARATIONS = {
   'name': 'string',
   'visible': 'bool',
   'opacity': 'unit01',
+  'blendMode': 'any',
+  'clipsContent': 'bool',
+  'frameMaskDisabled': 'bool',
+  'isMask': 'bool',
+  'rotation': 'unit',
   'transform.m00': 'rotation',
   'transform.m01': 'unit',
   'transform.m02': 'px.left',
@@ -11,11 +16,26 @@ export const DECLARATIONS = {
   'size.x': 'px.width',
   'size.y': 'px.height',
   'fillPaints': 'paints',
+  'strokePaints': 'any',
+  'strokeWeight': 'px.width',
+  'strokeAlign': 'any',
+  'strokeCap': 'any',
+  'strokeJoin': 'any',
+  'dashPattern': 'any',
+  'effects': 'any',
   'fontSize': 'px.font',
   'textAutoResize': 'autoresize',
   'textAlignHorizontal': 'align.h',
   'textAlignVertical': 'align.v',
   'fontName': 'font.name',
+  'lineHeight': 'any',
+  'letterSpacing': 'any',
+  'textCase': 'any',
+  'textDecoration': 'any',
+  'paragraphIndent': 'px.left',
+  'paragraphSpacing': 'px.top',
+  'maxLines': 'unit',
+  'textTruncation': 'any',
   'componentId': 'ref.component',
   'textData.characters': 'text.figma',
   'textData.characterStyleIDs': 'styleids',
@@ -26,47 +46,49 @@ export const DECLARATIONS = {
   'counterAxisSizingMode': 'any',
   'primaryAxisAlignItems': 'any',
   'counterAxisAlignItems': 'any',
+  'layoutWrap': 'any',
   'itemSpacing': 'px.width',
+  'counterAxisSpacing': 'px.top',
   'paddingLeft': 'px.left',
   'paddingRight': 'px.left',
   'paddingTop': 'px.top',
   'paddingBottom': 'px.top',
+  'layoutAlign': 'any',
+  'layoutGrow': 'unit',
+  'layoutPositioning': 'any',
+  'constraints': 'any',
   'cornerRadius': 'px.width',
   'rectangleCornerRadii': 'any',
   'drawn': 'bool',
 };
 
-const LAYER = /^fillPaints\.\d+$/;
-export const kindOf = path => DECLARATIONS[path] ?? (LAYER.test(path) ? 'paints' : 'any');
-
-const FIELD_DOMAIN = {
-  'name': 'placement',
-  'visible': 'placement',
-  'transform.m00': 'placement',
-  'transform.m01': 'placement',
-  'transform.m02': 'placement',
-  'transform.m10': 'placement',
-  'transform.m11': 'placement',
-  'transform.m12': 'placement',
-  'size.x': 'placement',
-  'size.y': 'placement',
-  'textData.characters': 'content',
-};
-export const domainOf = path => FIELD_DOMAIN[path] ?? 'structure';
+const PAINT_LAYER = /^(?:fillPaints|strokePaints)\.\d+$/;
+const EFFECT_LAYER = /^effects\.\d+$/;
+export const kindOf = path => DECLARATIONS[path] ?? (PAINT_LAYER.test(path) ? 'paints' : EFFECT_LAYER.test(path) ? 'effects' : 'any');
 
 export function cellsOf(node) {
   const out = [];
-  const put = (path, v) => {
+  const emitted = new Set();
+  const put = (path, v, extra = null) => {
     if (v === undefined) return;
-    out.push({ path, v, decl: kindOf(path) });
+    emitted.add(path);
+    out.push(extra ? { path, v, decl: kindOf(path), ...extra } : { path, v, decl: kindOf(path) });
   };
   put('name', node.name);
   put('visible', node.visible);
   put('opacity', node.opacity);
   for (const k of ['m00', 'm01', 'm02', 'm10', 'm11', 'm12'])
     put(`transform.${k}`, node.transform?.[k]);
+  if (node.transform && typeof node.transform === 'object') {
+    for (const k of Object.keys(node.transform).sort())
+      if (!emitted.has(`transform.${k}`)) put(`transform.${k}`, node.transform[k]);
+  }
   put('size.x', node.size?.x);
   put('size.y', node.size?.y);
+  if (node.size && typeof node.size === 'object') {
+    for (const k of Object.keys(node.size).sort())
+      if (!emitted.has(`size.${k}`)) put(`size.${k}`, node.size[k]);
+  }
   put('layoutMode', node.layoutMode);
   put('primaryAxisSizingMode', node.primaryAxisSizingMode);
   put('counterAxisSizingMode', node.counterAxisSizingMode);
@@ -85,6 +107,9 @@ export function cellsOf(node) {
   put('fillGeometry', geoms(node.fillGeometry));
   const fp = node.fillPaints ?? node.fills;
   if (Array.isArray(fp)) fp.forEach((p, i) => put(`fillPaints.${i}`, [paint(p)]));
+  const sp = node.strokePaints ?? node.strokes;
+  if (Array.isArray(sp)) sp.forEach((p, i) => put(`strokePaints.${i}`, [paint(p)]));
+  if (Array.isArray(node.effects)) node.effects.forEach((ef, i) => put(`effects.${i}`, effect(ef)));
   put('fontSize', node.fontSize);
   put('textAutoResize', node.textAutoResize);
   put('textAlignHorizontal', node.textAlignHorizontal);
@@ -95,14 +120,19 @@ export function cellsOf(node) {
     put('textData.characters', node.textData?.characters ?? node.characters);
     put('textData.characterStyleIDs', node.textData?.characterStyleIDs);
     put('textData.styleOverrideTable', node.textData?.styleOverrideTable);
+    if (node.textData && typeof node.textData === 'object') {
+      for (const k of Object.keys(node.textData).sort())
+        if (!emitted.has(`textData.${k}`)) put(`textData.${k}`, node.textData[k]);
+    }
     const segs = styledRuns(node.styledTextSegments, node);
     if (segs) put('styledTextSegments', segs);
   }
-  if (Array.isArray(node.fillPaints ?? node.fills) || Array.isArray(node.strokePaints ?? node.strokes)) put('drawn', drawn(node));
-  for (const [k, v, group] of PRINTED_UNLESS) if (node[k] === undefined && node[group] !== undefined) put(k, structuredClone(v));
-  const done = new Set(out.map(c => c.path.split('.')[0]));
+  if (Array.isArray(node.fillPaints ?? node.fills) || Array.isArray(node.strokePaints ?? node.strokes))
+    put('drawn', drawn(node), { derived: true });
+  for (const [k, v, group] of PRINTED_UNLESS)
+    if (node[k] === undefined && node[group] !== undefined) put(k, structuredClone(v), { synthetic: true });
   for (const k of Object.keys(node).sort())
-    if (!STRUCTURE.has(k) && !done.has(k)) put(k, node[k]);
+    if (!STRUCTURE.has(k) && !DECOMPOSED.has(k) && !emitted.has(k)) put(k, node[k]);
   return out;
 }
 
@@ -111,10 +141,12 @@ export const PRINTED_UNLESS = [
   ['borderStrokeWeightsIndependent', false, 'strokeWeight'],
   ['dashPattern', [], 'strokePaints'],
   ['rectangleCornerRadiiIndependent', false, 'cornerRadius'],
+  ['mixedFields', [], 'name'],
   ['symbolData', { symbolOverrides: [] }, 'componentId'],
 ];
 
 const STRUCTURE = new Set(['id', 'type', 'children']);
+const DECOMPOSED = new Set(['transform', 'size', 'textData', 'fills', 'strokes']);
 
 const RGBA0 = { r: 0, g: 0, b: 0, a: 0 };
 const AFFINE0 = { m00: 1, m01: 0, m02: 0, m10: 0, m11: 1, m12: 0 };

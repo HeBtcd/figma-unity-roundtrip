@@ -27,7 +27,12 @@ namespace F2U
         public static bool? Accepts(string kind, Object o, string path)
         {
             if (o == null || string.IsNullOrEmpty(path)) return null;
-            var p = new SerializedObject(o).FindProperty(path);
+            using (var so = new SerializedObject(o))
+                return AcceptsProperty(kind, o, path, so.FindProperty(path));
+        }
+
+        static bool? AcceptsProperty(string kind, Object o, string path, SerializedProperty p)
+        {
             if (p == null) return null;
             if (o is Transform && Placed.TryGetValue(path, out var placed)) return kind == placed && (path.StartsWith("m_Local") || o is RectTransform);
             var companion = RoundtripCompanions.Accepts(kind, o, path, p);
@@ -79,21 +84,26 @@ namespace F2U
                 return new LandedResolution { fault = LeafFault.DeadTarget, detail = "target object does not exist" };
             if (l.clear)
             {
-                var cp = new SerializedObject(o).FindProperty(l.Property);
+                var cp = scratch.ReadProperty(o, l.Property);
                 if (cp == null) return new LandedResolution { target = o, fault = LeafFault.NoPath, detail = $"property '{l.Property}' not found on {o.GetType().Name}" };
                 if (!PrefabUtility.IsPartOfPrefabInstance(o)) return new LandedResolution { target = o, fault = LeafFault.Domain, detail = "the value is cleared, but the object is not part of a prefab instance and has nothing to take" };
                 return new LandedResolution { target = o, value = cp, clear = true, matches = !Apply.IsOverridden(o, l.Property) };
             }
             var r = One(l, kindOf(l.FieldPath), o, scratch);
             r.target = o;
-            r.driven = !r.Broken && RoundtripCompanions.IsLocked(o, l.Property, nodeFacts);
+            if (!r.Broken && RoundtripCompanions.IsLocked(o, l.Property, nodeFacts, out var lockReason))
+            {
+                r.driven = true;
+                r.drivenReason = lockReason;
+            }
             return r;
         }
 
         static LandedResolution One(Leaf l, string kind, Object o, Scratch scratch)
         {
             var type = o.GetType().Name;
-            var ok = Accepts(kind, o, l.Property);
+            var curProp = scratch.ReadProperty(o, l.Property);
+            var ok = AcceptsProperty(kind, o, l.Property, curProp);
             if (ok == null)
                 return new LandedResolution { fault = LeafFault.NoPath, detail = $"property '{l.Property}' not found on {type}" };
             if (ok == false)
@@ -103,12 +113,12 @@ namespace F2U
                 p = scratch.Placed(t).FindProperty(l.Property);
             else
             {
-                p = new SerializedObject(o).FindProperty(l.Property);
+                p = scratch.WorkProperty(o, l.Property);
                 var why = Into(o, l.Property, p, kind, l.value);
                 if (why != null)
                     return new LandedResolution { fault = LeafFault.Value, detail = ValueDetail(why) };
             }
-            return new LandedResolution { value = p, matches = Same(p, o, l.Property) };
+            return new LandedResolution { value = p, matches = curProp != null && p != null && SerializedProperty.DataEquals(curProp, p) };
         }
 
         static string ValueDetail(string why)
@@ -179,13 +189,68 @@ namespace F2U
 
         public class Scratch : IDisposable
         {
-            UnityEngine.SceneManagement.Scene scene;
-            RectTransform parent, rect;
-            Transform plain;
+            static UnityEngine.SceneManagement.Scene sharedScene;
+            static RectTransform sharedParent, sharedRect;
+            static Transform sharedPlain;
+            static bool hooksRegistered;
+
             readonly Dictionary<Transform, Dictionary<string, object>> facts = new Dictionary<Transform, Dictionary<string, object>>();
             readonly Dictionary<Transform, SerializedObject> done = new Dictionary<Transform, SerializedObject>();
+            readonly List<GameObject> tempCopies = new List<GameObject>();
+            readonly Dictionary<Object, SerializedObject> readPool = new Dictionary<Object, SerializedObject>();
+            readonly Dictionary<Object, (SerializedObject so, HashSet<string> usedPaths)> workPool =
+                new Dictionary<Object, (SerializedObject, HashSet<string>)>();
+            readonly List<SerializedObject> extraWork = new List<SerializedObject>();
 
             readonly Dictionary<Transform, Vector2> boxes = new Dictionary<Transform, Vector2>();
+
+            static void RegisterHooks()
+            {
+                if (hooksRegistered) return;
+                hooksRegistered = true;
+                AssemblyReloadEvents.beforeAssemblyReload -= CleanupSharedScene;
+                AssemblyReloadEvents.beforeAssemblyReload += CleanupSharedScene;
+                EditorApplication.quitting -= CleanupSharedScene;
+                EditorApplication.quitting += CleanupSharedScene;
+            }
+
+            static void CleanupSharedScene()
+            {
+                if (sharedRect != null) Object.DestroyImmediate(sharedRect.gameObject);
+                if (sharedPlain != null) Object.DestroyImmediate(sharedPlain.gameObject);
+                if (sharedParent != null) Object.DestroyImmediate(sharedParent.gameObject);
+                sharedRect = null;
+                sharedPlain = null;
+                sharedParent = null;
+                if (sharedScene.IsValid())
+                {
+                    EditorSceneManager.ClosePreviewScene(sharedScene);
+                    sharedScene = default;
+                }
+            }
+
+            public SerializedProperty ReadProperty(Object o, string path)
+            {
+                if (o == null || string.IsNullOrEmpty(path)) return null;
+                if (!readPool.TryGetValue(o, out var so))
+                    readPool[o] = so = new SerializedObject(o);
+                return so.FindProperty(path);
+            }
+
+            public SerializedProperty WorkProperty(Object o, string path)
+            {
+                if (o == null || string.IsNullOrEmpty(path)) return null;
+                if (!workPool.TryGetValue(o, out var entry))
+                {
+                    entry = (new SerializedObject(o), new HashSet<string>(StringComparer.Ordinal));
+                    workPool[o] = entry;
+                }
+                if (entry.usedPaths.Add(path))
+                    return entry.so.FindProperty(path);
+                var extra = new SerializedObject(o);
+                extraWork.Add(extra);
+                return extra.FindProperty(path);
+            }
 
             public void Fact(Transform t, string property, object value, List<object> box)
             {
@@ -197,7 +262,14 @@ namespace F2U
             public IEnumerable<Transform> Objects => facts.Keys.OrderBy(Depth);
             static int Depth(Transform t) { var d = 0; for (var x = t.parent; x != null; x = x.parent) d++; return d; }
 
-            public void Forget() => done.Clear();
+            public void Forget()
+            {
+                foreach (var so in done.Values) so.Dispose();
+                done.Clear();
+                foreach (var go in tempCopies)
+                    if (go != null) Object.DestroyImmediate(go);
+                tempCopies.Clear();
+            }
 
             public SerializedObject Placed(Transform real)
             {
@@ -206,27 +278,27 @@ namespace F2U
                 facts.TryGetValue(real, out var f);
                 f = f ?? new Dictionary<string, object>();
                 var rt = real as RectTransform;
-                var t = rt != null ? (Transform)rect : plain;
+                var t = rt != null ? (Transform)sharedRect : sharedPlain;
                 var pr = real.parent is RectTransform prt ? prt.rect : new Rect(0, 0, 0, 0);
                 if (boxes.TryGetValue(real, out var b))
                 {
                     var pv = real.parent is RectTransform pp ? pp.pivot : new Vector2(0.5f, 0.5f);
                     pr = new Rect(-pv.x * b.x, -pv.y * b.y, b.x, b.y);
                 }
-                parent.sizeDelta = pr.size;
-                parent.pivot = new Vector2(pr.width > 0 ? -pr.x / pr.width : 0.5f, pr.height > 0 ? -pr.y / pr.height : 0.5f);
+                sharedParent.sizeDelta = pr.size;
+                sharedParent.pivot = new Vector2(pr.width > 0 ? -pr.x / pr.width : 0.5f, pr.height > 0 ? -pr.y / pr.height : 0.5f);
                 if (rt != null)
                 {
-                    rect.anchorMin = rt.anchorMin; rect.anchorMax = rt.anchorMax; rect.pivot = rt.pivot;
-                    rect.sizeDelta = rt.sizeDelta; rect.anchoredPosition3D = rt.anchoredPosition3D;
+                    sharedRect.anchorMin = rt.anchorMin; sharedRect.anchorMax = rt.anchorMax; sharedRect.pivot = rt.pivot;
+                    sharedRect.sizeDelta = rt.sizeDelta; sharedRect.anchoredPosition3D = rt.anchoredPosition3D;
                 }
-                else plain.localPosition = real.localPosition;
+                else sharedPlain.localPosition = real.localPosition;
                 t.localRotation = real.localRotation;
                 t.localScale = real.localScale;
                 if (rt != null)
                 {
-                    if (f.TryGetValue("m_SizeDelta.x", out var w) && w is double wd) { rect.SetSizeWithCurrentAnchors(RectTransform.Axis.Horizontal, (float)wd); rect.sizeDelta = new Vector2(R(rect.sizeDelta.x), rect.sizeDelta.y); }
-                    if (f.TryGetValue("m_SizeDelta.y", out var h) && h is double hd) { rect.SetSizeWithCurrentAnchors(RectTransform.Axis.Vertical, (float)hd); rect.sizeDelta = new Vector2(rect.sizeDelta.x, R(rect.sizeDelta.y)); }
+                    if (f.TryGetValue("m_SizeDelta.x", out var w) && w is double wd) { sharedRect.SetSizeWithCurrentAnchors(RectTransform.Axis.Horizontal, (float)wd); sharedRect.sizeDelta = new Vector2(R(sharedRect.sizeDelta.x), sharedRect.sizeDelta.y); }
+                    if (f.TryGetValue("m_SizeDelta.y", out var h) && h is double hd) { sharedRect.SetSizeWithCurrentAnchors(RectTransform.Axis.Vertical, (float)hd); sharedRect.sizeDelta = new Vector2(sharedRect.sizeDelta.x, R(sharedRect.sizeDelta.y)); }
                 }
                 var m = f.TryGetValue("m_LocalRotation", out var mq) ? mq : f.TryGetValue("m_LocalScale.x", out var ms) ? ms : f.TryGetValue("m_LocalEulerAnglesHint.z", out var md) ? md : null;
                 float deg = 0, mirror = 1;
@@ -240,47 +312,63 @@ namespace F2U
                 }
                 if (rt != null)
                 {
-                    var ap = rect.anchoredPosition;
+                    var ap = sharedRect.anchoredPosition;
                     var rootless = real.parent == null && !boxes.ContainsKey(real);
-                    if (f.TryGetValue("m_AnchoredPosition.x", out var x) && x is double xd) { ap.x = 0; rect.anchoredPosition = ap; ap.x = rootless ? R((float)xd) : R(pr.xMin + (float)xd - Corner().x); rect.anchoredPosition = ap; }
-                    if (f.TryGetValue("m_AnchoredPosition.y", out var y) && y is double yd) { ap.y = 0; rect.anchoredPosition = ap; ap.y = rootless ? R(-(float)yd) : R(pr.yMax - (float)yd - Corner().y); rect.anchoredPosition = ap; }
+                    if (f.TryGetValue("m_AnchoredPosition.x", out var x) && x is double xd) { ap.x = 0; sharedRect.anchoredPosition = ap; ap.x = rootless ? R((float)xd) : R(pr.xMin + (float)xd - Corner().x); sharedRect.anchoredPosition = ap; }
+                    if (f.TryGetValue("m_AnchoredPosition.y", out var y) && y is double yd) { ap.y = 0; sharedRect.anchoredPosition = ap; ap.y = rootless ? R(-(float)yd) : R(pr.yMax - (float)yd - Corner().y); sharedRect.anchoredPosition = ap; }
                 }
-                so = new SerializedObject(t);
                 if (m != null && f.ContainsKey("m_LocalEulerAnglesHint.z"))
                 {
-                    so.FindProperty("m_LocalEulerAnglesHint.z").floatValue = deg;
-                    so.ApplyModifiedPropertiesWithoutUndo();
+                    using (var hintSo = new SerializedObject(t))
+                    {
+                        var hintProp = hintSo.FindProperty("m_LocalEulerAnglesHint.z");
+                        if (hintProp != null)
+                        {
+                            hintProp.floatValue = deg;
+                            hintSo.ApplyModifiedPropertiesWithoutUndo();
+                        }
+                    }
                 }
-                var copy = new SerializedObject(Object.Instantiate(t.gameObject, t.parent).transform);
+                var copyGo = Object.Instantiate(t.gameObject, t.parent);
+                copyGo.hideFlags = HideFlags.HideAndDontSave;
+                tempCopies.Add(copyGo);
+                var copy = new SerializedObject(copyGo.transform);
                 copy.Update();
                 return done[real] = copy;
             }
 
-            Vector3 Corner() => parent.InverseTransformPoint(rect.TransformPoint(new Vector3(rect.rect.xMin, rect.rect.yMax)));
+            Vector3 Corner() => sharedParent.InverseTransformPoint(sharedRect.TransformPoint(new Vector3(sharedRect.rect.xMin, sharedRect.rect.yMax)));
 
             static double D(object m, string k, double fallback) => m.At(k) is double d ? d : fallback;
             static float R(float v) => (float)Math.Round(v * 1e4) / 1e4f;
 
             void Open()
             {
-                if (parent != null) return;
-                scene = EditorSceneManager.NewPreviewScene();
-                var pg = new GameObject("f2u-parent", typeof(RectTransform));
-                var rg = new GameObject("f2u-rect", typeof(RectTransform));
-                var tg = new GameObject("f2u-plain");
-                foreach (var g in new[] { pg, rg, tg }) UnityEngine.SceneManagement.SceneManager.MoveGameObjectToScene(g, scene);
-                parent = (RectTransform)pg.transform;
-                parent.anchorMin = parent.anchorMax = new Vector2(0.5f, 0.5f);
-                rect = (RectTransform)rg.transform;
-                rect.SetParent(parent, false);
-                plain = tg.transform;
-                plain.SetParent(parent, false);
+                if (sharedParent != null && sharedRect != null && sharedPlain != null && sharedScene.IsValid()) return;
+                RegisterHooks();
+                CleanupSharedScene();
+                sharedScene = EditorSceneManager.NewPreviewScene();
+                var pg = new GameObject("f2u-parent", typeof(RectTransform)) { hideFlags = HideFlags.HideAndDontSave };
+                var rg = new GameObject("f2u-rect", typeof(RectTransform)) { hideFlags = HideFlags.HideAndDontSave };
+                var tg = new GameObject("f2u-plain") { hideFlags = HideFlags.HideAndDontSave };
+                foreach (var g in new[] { pg, rg, tg }) UnityEngine.SceneManagement.SceneManager.MoveGameObjectToScene(g, sharedScene);
+                sharedParent = (RectTransform)pg.transform;
+                sharedParent.anchorMin = sharedParent.anchorMax = new Vector2(0.5f, 0.5f);
+                sharedRect = (RectTransform)rg.transform;
+                sharedRect.SetParent(sharedParent, false);
+                sharedPlain = tg.transform;
+                sharedPlain.SetParent(sharedParent, false);
             }
 
             public void Dispose()
             {
-                if (parent != null) EditorSceneManager.ClosePreviewScene(scene);
-                parent = null;
+                Forget();
+                foreach (var so in readPool.Values) so.Dispose();
+                readPool.Clear();
+                foreach (var kv in workPool.Values) kv.so.Dispose();
+                workPool.Clear();
+                foreach (var so in extraWork) so.Dispose();
+                extraWork.Clear();
             }
         }
 
@@ -299,8 +387,12 @@ namespace F2U
 
         public static bool Same(SerializedProperty landed, Object o, string path)
         {
-            var cur = new SerializedObject(o).FindProperty(path);
-            return cur != null && SerializedProperty.DataEquals(cur, landed);
+            if (landed == null || o == null || string.IsNullOrEmpty(path)) return false;
+            using (var so = new SerializedObject(o))
+            {
+                var cur = so.FindProperty(path);
+                return cur != null && SerializedProperty.DataEquals(cur, landed);
+            }
         }
     }
 }

@@ -105,16 +105,17 @@ test('folded type-1 nested prefab anchor resolves component targets to canonical
   const anchor = `GlobalObjectId_V1-1-${hostGuid}-${foldedGo}-0`;
   const w = specWorld({
     files: {
-      'Src.prefab': [srcGuid, ['--- !u!1 &777', 'GameObject:', '  m_Name: Btn', '  m_Component:', '  - component: {fileID: 888}',
-        '--- !u!224 &888', 'RectTransform:', '  m_GameObject: {fileID: 777}', '  m_Father: {fileID: 0}', '  m_Children: []']],
+      'Src.prefab': [srcGuid, ['--- !u!1 &777', 'GameObject:', '  m_Name: Btn', '  m_Component:', '  - component: {fileID: 888}', '  - component: {fileID: 889}',
+        '--- !u!224 &888', 'RectTransform:', '  m_GameObject: {fileID: 777}', '  m_Father: {fileID: 0}', '  m_Children: []',
+        '--- !u!114 &889', 'MonoBehaviour:', '  m_GameObject: {fileID: 777}', '  m_Script: {fileID: 11500000, guid: fe87c0e1cc204ed48ad3b37840f39efc, type: 3}']],
       'Host.prefab': [hostGuid, ['--- !u!1 &500', 'GameObject:', '  m_Name: Host', '  m_Component:', '  - component: {fileID: 501}',
         '--- !u!224 &501', 'RectTransform:', '  m_GameObject: {fileID: 500}', '  m_Father: {fileID: 0}', '  m_Children:', '  - {fileID: 556}',
         '--- !u!1001 &555', 'PrefabInstance:', `  m_SourcePrefab: {fileID: 100100000, guid: ${srcGuid}, type: 3}`,
         '  m_Modification:', '    m_TransformParent: {fileID: 501}', '    m_Modifications: []',
         '--- !u!224 &556 stripped', 'RectTransform:', `  m_CorrespondingSourceObject: {fileID: 888, guid: ${srcGuid}, type: 3}`, '  m_PrefabInstance: {fileID: 555}']],
     },
-    page: [nodeOf('1:2', 'INSTANCE', { componentId: '9:0', fillPaints: [{ type: 'SOLID', color: { r: 1, g: 0, b: 0, a: 1 } }] })],
-    deps: [nodeOf('9:0', 'COMPONENT', { componentKey: 'comp-tok' })],
+    page: [nodeOf('1:2', 'INSTANCE', { componentId: '9:0', size: { x: 42, y: 20 }, fillPaints: [{ type: 'SOLID', color: { r: 1, g: 0, b: 0, a: 1 } }] })],
+    deps: [nodeOf('9:0', 'COMPONENT', { componentKey: 'comp-tok', fillPaints: [{ type: 'SOLID', color: { r: 1, g: 0, b: 0, a: 1 } }] })],
     components: { '9:0': { key: 'comp-tok', name: 'C', remote: true } },
     made: [anchor],
   });
@@ -128,8 +129,9 @@ test('folded type-1 nested prefab anchor resolves component targets to canonical
     assert.equal(a.ok, true, a.error);
     const sx = a.leaves.filter(l => l.declared[1] === 'size.x');
     assert.deepEqual(sx.map(l => l.pair[2]), [`GlobalObjectId_V1-1-${hostGuid}-${expectedRt}-0`]);
-    assert.notEqual(sx[0].value, undefined);
-    assert.equal(a.leaves.some(l => l.declared[1] === 'fillPaints'), false, 'structure fillPaints rule is gated off on PrefabInstance root');
+    assert.equal(sx[0].value, 42);
+    assert.equal(a.leaves.some(l => l.declared[1] === 'fillPaints'), false, 'inherited fillPaints matching master is suppressed on PrefabInstance root');
+    assert.ok(a.suppressed.some(s => s.kind === 'inherited' && s.attr === 'fillPaints'), 'inherited fillPaints reported in suppressed');
   } finally { w.done(); }
 });
 

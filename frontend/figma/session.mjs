@@ -71,6 +71,9 @@ export function designJsonOf(sourcePath, documentDirectory, opts = {}) {
       const d = read(ownDesign), exported = read(designPath);
       d.images = { ...d.images, ...exported.images };
       d.rasters = { ...d.rasters, ...exported.rasters };
+      if (exported.components) d.components = { ...d.components, ...exported.components };
+      if (exported.componentSets) d.componentSets = { ...d.componentSets, ...exported.componentSets };
+      if (exported.unsupported) d.unsupported = [...(d.unsupported ?? []), ...exported.unsupported];
       d._origin = exported._origin;
       d.document.name = exported.document?.name ?? d.document.name;
       fs.writeFileSync(ownDesign, JSON.stringify(d));
@@ -86,29 +89,36 @@ export function documentOf(designJsonPath, opts = {}) {
   const resolveDesign = opts?.resolveDesign;
   if (typeof resolveDesign !== "function") return { document: design, meta };
   const restOverrides = new Map();
+  const restOverriddenFields = new Map();
   if (!design._fig && design.document) {
     const ovByNodeId = new Map();
     const collectRestOvs = (node) => {
       if (!node || typeof node !== "object") return;
-      if (node.type === "INSTANCE" && Array.isArray(node.overrides) && node.overrides.length > 0 && Array.isArray(node.children)) {
+      if (node.type === "INSTANCE" && Array.isArray(node.overrides) && node.overrides.length > 0) {
         const wanted = new Map();
         for (const ov of node.overrides) {
-          if (ov?.id && Array.isArray(ov.overriddenFields)) wanted.set(ov.id, ov.overriddenFields);
-        }
-        const scanKids = (c) => {
-          if (!c || typeof c !== "object") return;
-          const fields = c.id ? wanted.get(c.id) : null;
-          if (fields) {
-            const patch = {};
-            for (const f of fields) {
-              if (c[f] !== undefined) patch[f] = c[f];
-              if (f === "characters" && c.textData !== undefined) patch.textData = c.textData;
-            }
-            if (Object.keys(patch).length > 0) ovByNodeId.set(c.id, patch);
+          if (ov?.id && Array.isArray(ov.overriddenFields)) {
+            wanted.set(ov.id, ov.overriddenFields);
+            const prev = restOverriddenFields.get(ov.id) ?? [];
+            restOverriddenFields.set(ov.id, [...new Set([...prev, ...ov.overriddenFields])]);
           }
-          for (const ch of c.children ?? []) scanKids(ch);
-        };
-        scanKids(node);
+        }
+        if (Array.isArray(node.children)) {
+          const scanKids = (c) => {
+            if (!c || typeof c !== "object") return;
+            const fields = c.id ? wanted.get(c.id) : null;
+            if (fields) {
+              const patch = {};
+              for (const f of fields) {
+                if (c[f] !== undefined) patch[f] = c[f];
+                if (f === "characters" && c.textData !== undefined) patch.textData = c.textData;
+              }
+              if (Object.keys(patch).length > 0) ovByNodeId.set(c.id, patch);
+            }
+            for (const ch of c.children ?? []) scanKids(ch);
+          };
+          scanKids(node);
+        }
       }
       for (const c of node.children ?? []) collectRestOvs(c);
     };
@@ -117,6 +127,7 @@ export function documentOf(designJsonPath, opts = {}) {
   }
   const resolvedDoc = resolveDesign(design);
   if (design.rasters && !resolvedDoc.rasters) resolvedDoc.rasters = design.rasters;
+  if (design.unsupported && !resolvedDoc.unsupported) resolvedDoc.unsupported = design.unsupported;
   if (restOverrides.size > 0 && resolvedDoc.document) {
     const applyRest = (node) => {
       if (!node || typeof node !== "object") return;
@@ -125,6 +136,11 @@ export function documentOf(designJsonPath, opts = {}) {
       for (const c of node.children ?? []) applyRest(c);
     };
     applyRest(resolvedDoc.document);
+  }
+  if (restOverriddenFields.size > 0) {
+    resolvedDoc._restOverrides = Object.fromEntries(
+      [...restOverriddenFields.entries()].map(([id, fields]) => [id, { fields, values: restOverrides.get(id) ?? {} }])
+    );
   }
   if (design.components && !resolvedDoc.components) resolvedDoc.components = design.components;
   if (design.componentSets && !resolvedDoc.componentSets) resolvedDoc.componentSets = design.componentSets;

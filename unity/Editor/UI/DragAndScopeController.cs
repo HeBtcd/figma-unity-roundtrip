@@ -20,13 +20,16 @@ namespace F2U
             public string gid;
             public string assetGid;
             public string typeAddr;
+            public Type typeHint;
             public string prop;
 
-            public static DropTarget AtObject(Object o, string hostAssetPath)
+            public static DropTarget AtObject(Object o, string hostAssetPath, UnityTargetPane tp = null)
             {
                 var t = new DropTarget { obj = o };
                 if (o == null) return t;
-                t.gid = !string.IsNullOrEmpty(hostAssetPath) ? (Apply.GidInAsset(o, hostAssetPath) ?? Apply.Gid(o)) : Apply.Gid(o);
+                t.gid = tp != null
+                    ? tp.CachedGidOf(o)
+                    : (!string.IsNullOrEmpty(hostAssetPath) ? (Apply.GidInAsset(o, hostAssetPath) ?? Apply.Gid(o)) : Apply.Gid(o));
                 if (PrefabGuid(t.gid) != null || EditorUtility.IsPersistent(o))
                 {
                     t.assetGid = t.gid;
@@ -43,7 +46,8 @@ namespace F2U
                 return t;
             }
 
-            public static DropTarget AtType(string addr) => new DropTarget { typeAddr = addr };
+            public static DropTarget AtType(string addr, Type typeHint = null) => new DropTarget { typeAddr = addr, typeHint = typeHint };
+
             public static DropTarget AtProp(string gidOrType, string path)
             {
                 if (gidOrType != null && gidOrType.StartsWith("type:", StringComparison.Ordinal))
@@ -60,7 +64,10 @@ namespace F2U
         readonly Func<UnityInspectorPane> inspectorPane;
         readonly Func<Workspace> workspace;
 
-        readonly Dictionary<string, bool?> ephemeralAccepts = new Dictionary<string, bool?>();
+        readonly Dictionary<string, bool?> ephemeralAccepts = new Dictionary<string, bool?>(StringComparer.Ordinal);
+        readonly Dictionary<string, bool> ephemeralRefs = new Dictionary<string, bool>(StringComparer.Ordinal);
+        readonly Dictionary<string, Object> dragResolved = new Dictionary<string, Object>(StringComparer.Ordinal);
+        string activeDragSessionKey;
         VisualElement scopeVeil;
 
         public string ScopePendingNodeId { get; private set; }
@@ -107,13 +114,42 @@ namespace F2U
             LitKeyChanged?.Invoke(null);
         }
 
-        void OnWindowDragUpdated(DragUpdatedEvent e) => LightDrops();
+        void OnWindowDragUpdated(DragUpdatedEvent e)
+        {
+            var node = DragAndDrop.GetGenericData(FigmaDragHelper.NodeDrag) as string[];
+            var leaf = DragAndDrop.GetGenericData(FigmaDragHelper.LeafDrag) as string[];
+            var tp = targetPane();
+            var ip = inspectorPane();
+            var ws = workspace();
+
+            string sessionKey;
+            if (leaf != null && leaf.Length >= 3)
+                sessionKey = $"L:{leaf[1]}:{leaf[2]}:{tp?.TargetVersion ?? 0}:{ip?.InspectorVersion ?? 0}:{ws?.WorkspaceVersion ?? 0}";
+            else if (node != null && node.Length >= 2)
+                sessionKey = $"N:{node[1]}:{tp?.TargetVersion ?? 0}:{ip?.InspectorVersion ?? 0}:{ws?.WorkspaceVersion ?? 0}";
+            else
+                sessionKey = null;
+
+            if (string.Equals(sessionKey, activeDragSessionKey, StringComparison.Ordinal))
+                return;
+
+            activeDragSessionKey = sessionKey;
+            if (sessionKey == null)
+            {
+                ClearDragFeedback();
+                return;
+            }
+            LightDrops(node, leaf, tp, ip, ws);
+        }
 
         void OnWindowDragPerform(DragPerformEvent e) => ClearDragFeedback();
 
         void ClearDragFeedback()
         {
+            activeDragSessionKey = null;
             ephemeralAccepts.Clear();
+            ephemeralRefs.Clear();
+            dragResolved.Clear();
             var tp = targetPane();
             if (tp != null)
             {
@@ -131,29 +167,22 @@ namespace F2U
             }
         }
 
-        void LightDrops()
+        void LightDrops(string[] node, string[] leaf, UnityTargetPane tp, UnityInspectorPane ip, Workspace ws)
         {
-            var node = DragAndDrop.GetGenericData(FigmaDragHelper.NodeDrag) as string[];
-            var leaf = DragAndDrop.GetGenericData(FigmaDragHelper.LeafDrag) as string[];
             var active = node != null || leaf != null;
             var n = active ? nodeLookup((leaf ?? node)[1]) : null;
-            var wt = n != null ? EditorState.CurrentWriteTarget(workspace(), out _) : null;
-            var have = wt != null
-                ? new HashSet<string>(workspace().RowsAt(wt).Select(r =>
-                    (r[0] as string ?? "") + "\v" + (r[1] as string ?? "") + "\v" + (r[2] as string ?? "") + "\v" + (r[3] as string ?? "")))
-                : null;
+            var wt = n != null ? EditorState.CurrentWriteTarget(ws, out _) : null;
 
-            var tp = targetPane();
             if (tp != null)
             {
                 foreach (var row in tp.HierarchyRows())
                 {
                     var ok = false;
-                    if (have != null && node != null && n != null && row.userData is GameObject go && go != null)
+                    if (wt != null && node != null && n != null && row.userData is GameObject go && go != null)
                     {
-                        var t = DropTarget.AtObject(go, tp.HostAssetPath);
+                        var t = DropTarget.AtObject(go, tp.HostAssetPath, tp);
                         ok = Judge(PayloadKind.Node, n, null, t) == Verdict.Pair
-                            && HasFreshScope(n, t, false, "", "", have);
+                            && HasFreshScope(n, t, false, "", "", ws, wt);
                     }
                     row.EnableInClassList("f2u-droplit", ok);
                     row.EnableInClassList("f2u-dropdim", active && !ok);
@@ -161,27 +190,32 @@ namespace F2U
                 foreach (var row in tp.TypeRows())
                 {
                     var ok = false;
-                    if (have != null && node != null && n != null && row.userData is string addr && !string.IsNullOrEmpty(addr))
+                    if (wt != null && node != null && n != null)
                     {
-                        var t = DropTarget.AtType(addr);
-                        ok = Judge(PayloadKind.Node, n, null, t) == Verdict.Pair;
+                        if (row.userData is TypeEntry te)
+                        {
+                            ok = te.type != typeof(GameObject) && !string.Equals(te.addr, "type:1", StringComparison.Ordinal);
+                        }
+                        else if (row.userData is string addr && !string.IsNullOrEmpty(addr))
+                        {
+                            ok = Judge(PayloadKind.Node, n, null, DropTarget.AtType(addr)) == Verdict.Pair;
+                        }
                     }
                     row.EnableInClassList("f2u-droplit", ok);
                     row.EnableInClassList("f2u-dropdim", active && !ok);
                 }
             }
 
-            var ip = inspectorPane();
             if (ip != null)
             {
                 foreach (var pf in ip.PropertyFields())
                 {
                     var ok = false;
-                    if (have != null && n != null && pf.userData is string idOrType)
+                    if (wt != null && n != null && pf.userData is string idOrType)
                     {
                         var t = DropTarget.AtProp(idOrType, pf.bindingPath);
                         ok = Judge(leaf != null ? PayloadKind.Leaf : PayloadKind.Node, n, leaf, t) == Verdict.Pair
-                            && HasFreshScope(n, t, leaf != null, leaf != null ? leaf[2] : "", pf.bindingPath, have);
+                            && HasFreshScope(n, t, leaf != null, leaf != null ? leaf[2] : "", pf.bindingPath, ws, wt);
                     }
                     var row = pf.parent;
                     row.EnableInClassList("f2u-droplit", ok);
@@ -201,16 +235,37 @@ namespace F2U
             var hRow = FindAncestorWithClass(hit, "f2u-urow");
             if (hRow != null && hRow.userData is GameObject go)
             {
-                var t = DropTarget.AtObject(go, tp.HostAssetPath);
+                var t = DropTarget.AtObject(go, tp.HostAssetPath, tp);
                 ApplyDropVerdict(PayloadKind.Node, n, null, t, mousePos, ev, perform);
                 return;
             }
 
             var tRow = FindAncestorWithClass(hit, "f2u-trow");
-            if (tRow != null && tRow.userData is string addr && !string.IsNullOrEmpty(addr))
+            if (tRow != null)
             {
-                var t = DropTarget.AtType(addr);
-                ApplyDropVerdict(PayloadKind.Node, n, null, t, mousePos, ev, perform);
+                if (tRow.userData is TypeEntry te)
+                {
+                    if (te.type == typeof(GameObject) || string.Equals(te.addr, "type:1", StringComparison.Ordinal))
+                    {
+                        DragAndDrop.visualMode = DragAndDropVisualMode.Rejected;
+                        ev.StopPropagation();
+                        return;
+                    }
+                    var addr = perform ? UnityTypeCatalog.ResolveAddr(te) : (te.addr ?? "type:pending");
+                    if (string.IsNullOrEmpty(addr))
+                    {
+                        DragAndDrop.visualMode = DragAndDropVisualMode.Rejected;
+                        ev.StopPropagation();
+                        return;
+                    }
+                    ApplyDropVerdict(PayloadKind.Node, n, null, DropTarget.AtType(addr, te.type), mousePos, ev, perform);
+                    return;
+                }
+                if (tRow.userData is string addrStr && !string.IsNullOrEmpty(addrStr))
+                {
+                    var t = DropTarget.AtType(addrStr);
+                    ApplyDropVerdict(PayloadKind.Node, n, null, t, mousePos, ev, perform);
+                }
             }
         }
 
@@ -228,6 +283,16 @@ namespace F2U
             {
                 DragAndDrop.visualMode = DragAndDropVisualMode.Rejected;
                 ev.StopPropagation();
+                return;
+            }
+
+            var ip = inspectorPane();
+            var lockReason = ip?.GetLockReason(idOrType, propPath);
+            if (!string.IsNullOrEmpty(lockReason))
+            {
+                DragAndDrop.visualMode = DragAndDropVisualMode.Rejected;
+                ev.StopPropagation();
+                if (perform) Debug.LogWarning($"Roundtrip: cannot bind '{propPath}' — locked by {lockReason}");
                 return;
             }
 
@@ -253,7 +318,11 @@ namespace F2U
 
             if (t.typeAddr != null && t.prop == null)
             {
-                ChooseScope(n, at, key => AddComponentTypeRequested?.Invoke(n, key, t.typeAddr));
+                var addr = t.typeAddr == "type:pending" && t.typeHint != null
+                    ? UnityTypeCatalog.ResolveAddr(t.typeHint)
+                    : t.typeAddr;
+                if (string.IsNullOrEmpty(addr)) return;
+                ChooseScope(n, at, key => AddComponentTypeRequested?.Invoke(n, key, addr));
                 return;
             }
 
@@ -280,11 +349,19 @@ namespace F2U
             }
         }
 
+        Object ResolveCached(string gid)
+        {
+            if (string.IsNullOrEmpty(gid)) return null;
+            if (!dragResolved.TryGetValue(gid, out var obj))
+                dragResolved[gid] = obj = Apply.Resolve(gid);
+            return obj;
+        }
+
         string ResolveTargetAddrForWrite(TreeNode n, string key, DropTarget t)
         {
             if (!string.IsNullOrEmpty(t.typeAddr)) return t.typeAddr;
             if (!TreeScope.Defines(n, key))
-                return Apply.TypeAddr(Apply.Resolve(t.gid));
+                return Apply.TypeAddr(ResolveCached(t.gid));
             return t.gid;
         }
 
@@ -292,11 +369,14 @@ namespace F2U
         {
             if (t.prop != null)
             {
+                var ip = inspectorPane();
+                if (!string.IsNullOrEmpty(ip?.GetLockReason(t.gid ?? t.typeAddr, t.prop)))
+                    return Verdict.Reject;
                 if (!AnyLegal(n, t)) return Verdict.Reject;
-                var obj = !string.IsNullOrEmpty(t.typeAddr) ? ResolveEphemeralForAccepts(t.typeAddr) : Apply.Resolve(t.gid);
+                var obj = !string.IsNullOrEmpty(t.typeAddr) ? ResolveEphemeralForAccepts(t.typeAddr) : ResolveCached(t.gid);
                 if (p == PayloadKind.Leaf)
                     return Accepts(leaf[2], t.gid ?? t.typeAddr, obj, t.prop) == true ? Verdict.Pair : Verdict.Reject;
-                return IsReference(obj, t.prop) ? Verdict.Pair : Verdict.Reject;
+                return IsReference(t.gid ?? t.typeAddr, obj, t.prop) ? Verdict.Pair : Verdict.Reject;
             }
             if (t.typeAddr != null)
                 return p == PayloadKind.Node && t.typeAddr != "type:1" ? Verdict.Pair : Verdict.Reject;
@@ -323,8 +403,16 @@ namespace F2U
             return ok;
         }
 
-        static bool IsReference(Object o, string path) =>
-            o != null && path != null && new SerializedObject(o).FindProperty(path)?.propertyType == SerializedPropertyType.ObjectReference;
+        bool IsReference(string targetKey, Object o, string path)
+        {
+            if (o == null || string.IsNullOrEmpty(path)) return false;
+            var key = (targetKey ?? "") + "|" + path;
+            if (ephemeralRefs.TryGetValue(key, out var hit)) return hit;
+            using var so = new SerializedObject(o);
+            var isRef = so.FindProperty(path)?.propertyType == SerializedPropertyType.ObjectReference;
+            ephemeralRefs[key] = isRef;
+            return isRef;
+        }
 
         static (string idOrType, string path) PropertyAt(VisualElement e)
         {
@@ -431,9 +519,11 @@ namespace F2U
 
         bool AnyLegal(TreeNode n, DropTarget t) => Enumerable.Range(0, n.names.Count).Any(LegalScopes(n, t));
 
-        bool HasFreshScope(TreeNode nn, DropTarget t, bool leaf, string field, string prop, HashSet<string> have)
+        bool HasFreshScope(TreeNode nn, DropTarget t, bool leaf, string field, string prop, Workspace ws, string wt)
         {
+            if (ws == null || string.IsNullOrEmpty(wt)) return false;
             var legal = LegalScopes(nn, t);
+            var probe = new List<object>(4) { null, field, null, prop };
             for (var i = 0; i < nn.names.Count; i++)
             {
                 if (!legal(i)) continue;
@@ -448,9 +538,12 @@ namespace F2U
                 }
                 else
                 {
-                    g = leaf && !TreeScope.Defines(nn, nn.names[i]) ? Apply.TypeAddr(Apply.Resolve(t.gid)) : t.gid;
+                    g = leaf && !TreeScope.Defines(nn, nn.names[i]) ? Apply.TypeAddr(ResolveCached(t.gid)) : t.gid;
                 }
-                if (g != null && !have.Contains(nn.names[i] + "\v" + field + "\v" + g + "\v" + prop)) return true;
+                if (g == null) continue;
+                probe[0] = nn.names[i];
+                probe[2] = g;
+                if (!ws.HasRow(wt, probe)) return true;
             }
             return false;
         }

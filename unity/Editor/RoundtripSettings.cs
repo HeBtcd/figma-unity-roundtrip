@@ -14,26 +14,87 @@ namespace F2U
         [SerializeField] string bindings = "Assets/Roundtrip";
         [SerializeField] string generated = "Assets/Roundtrip/Generated";
         [SerializeField] string records = "Assets/Roundtrip/Records";
-        [SerializeField] string defaultPairs = InitialDefaultPairs;
+        [SerializeField] string defaultPairs = "";
         [SerializeField] List<string> rules = new List<string>();
         [SerializeField] List<string> off = new List<string>();
         [SerializeField] string edit;
         [SerializeField] bool seededDefault;
 
-        const string InitialDefaultPairs = "Assets/Roundtrip/default.json";
-        const string DefaultTemplate = "Packages/com.roundtrip/Templates/default.json";
-        public const string MirrorTemplate = "Packages/com.roundtrip/Templates/mirror.json";
+        public const string BuiltinDefaultId = "builtin:default";
+
+        public static bool IsBuiltinDefault(string path) =>
+            !string.IsNullOrEmpty(path)
+            && string.Equals(path.Replace('\\', '/').Trim(), BuiltinDefaultId, StringComparison.OrdinalIgnoreCase);
+
+        public static string BuiltinDefaultLabel
+        {
+            get
+            {
+#if F2U_FIGMA_GRAPH
+                return "Built-in Default (FigmaGraph)";
+#else
+                return "Built-in Default (UGUI)";
+#endif
+            }
+        }
+
+        public static string BuiltinDefaultPath
+        {
+            get
+            {
+                var ugui = Path.GetFullPath(Path.Combine(Kernel.PackageRootPath, "Templates", "default.json")).Replace('\\', '/');
+#if F2U_FIGMA_GRAPH
+                var fg = Path.GetFullPath(Path.Combine(Kernel.PackageRootPath, "Templates", "figma-graph.json")).Replace('\\', '/');
+                return File.Exists(fg) ? fg : ugui;
+#else
+                return ugui;
+#endif
+            }
+        }
+
+        public static bool IsLegacyTemplatePath(string path)
+        {
+            var norm = NormalizePath(path);
+            if (string.IsNullOrEmpty(norm)) return false;
+            return string.Equals(norm, "Packages/com.roundtrip/Templates/default.json", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(norm, "Packages/com.roundtrip/Templates/stroke.json", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(norm, "Packages/com.roundtrip/Templates/fill.json", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(norm, "Packages/com.roundtrip/Templates/vector.json", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(norm, "Packages/com.roundtrip/Templates/effect.json", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(norm, "Packages/com.roundtrip/Templates/mask.json", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(norm, "Packages/com.roundtrip/Templates/mirror.json", StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static bool IsObsoleteRulePath(string path, string configuredDefault)
+        {
+            if (string.IsNullOrEmpty(path) || IsBuiltinDefault(path)) return false;
+            if (File.Exists(path)) return false;
+            if (IsLegacyTemplatePath(path)) return true;
+            if (!string.IsNullOrEmpty(configuredDefault) && SamePath(path, configuredDefault)) return true;
+            return string.Equals(Path.GetFileName(path), "default.json", StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static bool PruneObsoleteRules()
+        {
+            var s = instance;
+            var changed = false;
+            var def = s.defaultPairs;
+            if (s.rules.RemoveAll(r => IsObsoleteRulePath(r, def)) > 0) changed = true;
+            if (s.off.RemoveAll(r => IsObsoleteRulePath(r, def)) > 0) changed = true;
+            if (!string.IsNullOrEmpty(s.defaultPairs) && (!File.Exists(s.defaultPairs) || IsLegacyTemplatePath(s.defaultPairs)))
+            {
+                s.defaultPairs = "";
+                changed = true;
+            }
+            if (changed) s.Save(true);
+            return changed;
+        }
 
         internal static void EnsureSeeded()
         {
             var s = instance;
+            PruneObsoleteRules();
             if (s.seededDefault) return;
-            if (!File.Exists(s.defaultPairs))
-            {
-                EnsureFolder(FolderOf(s.defaultPairs));
-                AssetDatabase.CopyAsset(DefaultTemplate, s.defaultPairs);
-            }
-            if (!s.rules.Contains(s.defaultPairs)) s.rules.Insert(0, s.defaultPairs);
             s.seededDefault = true;
             s.Save(true);
         }
@@ -60,8 +121,6 @@ namespace F2U
         public static string DefaultPairs => instance.defaultPairs;
         public static string DefaultDocPath =>
             Path.GetFullPath(Path.Combine(Kernel.PackageRootPath, "Templates", "default.zip")).Replace('\\', '/');
-        public static string MirrorTemplateDocPath =>
-            Path.GetFullPath(Path.Combine(Kernel.PackageRootPath, "Templates", "mirror.json")).Replace('\\', '/');
         public static List<string> Rules => instance.rules;
         public static List<string> Off => instance.off;
         public static string Edit => instance.edit;
@@ -72,16 +131,11 @@ namespace F2U
             {
                 var normalized = (nextRules ?? Enumerable.Empty<string>())
                     .Select(ToProjectPath)
-                    .Where(p => !string.IsNullOrEmpty(p))
+                    .Where(p => !string.IsNullOrEmpty(p) && !IsBuiltinDefault(p))
                     .Distinct(StringComparer.OrdinalIgnoreCase)
                     .ToList();
-                if (!string.IsNullOrEmpty(t.defaultPairs)
-                    && !normalized.Any(p => SamePath(p, t.defaultPairs)))
-                {
-                    normalized.Insert(0, t.defaultPairs);
-                }
                 t.rules = normalized;
-                t.off.RemoveAll(r => !t.rules.Any(x => SamePath(x, r)));
+                t.off.RemoveAll(r => !IsBuiltinDefault(r) && !t.rules.Any(x => SamePath(x, r)));
             });
         }
 
@@ -129,7 +183,7 @@ namespace F2U
 
         public static void RemoveRule(string path)
         {
-            if (string.IsNullOrEmpty(path) || SamePath(path, instance.defaultPairs)) return;
+            if (string.IsNullOrEmpty(path) || IsBuiltinDefault(path)) return;
             Apply("Remove Rule", t =>
             {
                 t.rules.RemoveAll(r => SamePath(r, path));
@@ -163,6 +217,8 @@ namespace F2U
         {
             if (string.IsNullOrEmpty(path)) return null;
             var p = path.Replace('\\', '/').Trim();
+            if (string.Equals(p, BuiltinDefaultId, StringComparison.OrdinalIgnoreCase))
+                return BuiltinDefaultId;
             if (p.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase) || p.StartsWith("Packages/", StringComparison.OrdinalIgnoreCase))
                 return p;
             if (p.IndexOfAny(Path.GetInvalidPathChars()) >= 0) return p;
@@ -180,6 +236,7 @@ namespace F2U
             var na = NormalizePath(a);
             var nb = NormalizePath(b);
             if (string.Equals(na, nb, StringComparison.OrdinalIgnoreCase)) return true;
+            if (IsBuiltinDefault(na) || IsBuiltinDefault(nb)) return false;
             if (a.IndexOfAny(Path.GetInvalidPathChars()) >= 0 || b.IndexOfAny(Path.GetInvalidPathChars()) >= 0) return false;
             try
             {
@@ -205,14 +262,13 @@ namespace F2U
         public static string WriteTargetOf(string docPath)
         {
             if (string.IsNullOrEmpty(docPath)) return null;
-            if (SamePath(docPath, DefaultDocPath)) return instance.defaultPairs;
+            if (SamePath(docPath, DefaultDocPath) && !string.IsNullOrEmpty(instance.defaultPairs)) return instance.defaultPairs;
             return instance.bindings + "/" + SanitizedBaseName(docPath) + ".json";
         }
 
         public static List<string> InheritedRulesFor(string docPath)
         {
             var list = new List<string>();
-            if (SamePath(docPath, DefaultDocPath)) return list;
             var writeTarget = WriteTargetOf(docPath);
             void AddIf(string p)
             {
@@ -222,13 +278,19 @@ namespace F2U
                 if (list.Any(x => SamePath(x, p))) return;
                 list.Add(p);
             }
-            for (var i = instance.rules.Count - 1; i >= 0; i--)
+            if (!SamePath(docPath, DefaultDocPath))
             {
-                var r = instance.rules[i];
-                if (!SamePath(r, instance.defaultPairs))
+                for (var i = instance.rules.Count - 1; i >= 0; i--)
+                {
+                    var r = instance.rules[i];
+                    if (IsBuiltinDefault(r)) continue;
+                    if (!string.IsNullOrEmpty(instance.defaultPairs) && SamePath(r, instance.defaultPairs)) continue;
                     AddIf(r);
+                }
+                if (!string.IsNullOrEmpty(instance.defaultPairs))
+                    AddIf(instance.defaultPairs);
             }
-            AddIf(instance.defaultPairs);
+            AddIf(BuiltinDefaultId);
             return list;
         }
 
@@ -346,20 +408,17 @@ namespace F2U
                 var bindings = new TextField("Bindings Directory") { value = s.bindings };
                 var generated = new TextField("Generated Assets Directory") { value = s.generated };
                 var records = new TextField("Generated Records Directory") { value = s.records };
-                var defaultPairs = new TextField("Default Rule Table") { value = s.defaultPairs };
                 var rules = new TextField("Rule Tables (ordered, comma-separated)")
                     { value = string.Join(", ", s.rules), multiline = true };
-                void ApplyPaths() => SetPaths(bindings.value, generated.value, records.value, defaultPairs.value);
+                void ApplyPaths() => SetPaths(bindings.value, generated.value, records.value, s.defaultPairs);
                 void ApplyRules() => SetRules(rules.value.Split(',').Select(x => x.Trim()).Where(x => x.Length > 0));
                 bindings.RegisterValueChangedCallback(_ => ApplyPaths());
                 generated.RegisterValueChangedCallback(_ => ApplyPaths());
                 records.RegisterValueChangedCallback(_ => ApplyPaths());
-                defaultPairs.RegisterValueChangedCallback(_ => ApplyPaths());
                 rules.RegisterValueChangedCallback(_ => ApplyRules());
                 root.Add(bindings);
                 root.Add(generated);
                 root.Add(records);
-                root.Add(defaultPairs);
                 root.Add(rules);
             },
         };

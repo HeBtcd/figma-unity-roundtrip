@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using UnityEditor;
 using UnityEditor.UIElements;
@@ -15,11 +16,13 @@ namespace F2U
         readonly VisualElement chainBox;
         readonly Image busySpin;
         readonly Label busyLabel;
-        readonly Image errorIcon;
+        readonly ToolbarButton errorBtn;
         readonly ToolbarButton saveBtn;
+        readonly VisualElement saveDot;
         readonly ToolbarButton discardBtn;
         readonly ToolbarButton generateBtn;
         readonly ToolbarButton syncBtn;
+        readonly ToolbarToggle rightPaneToggle;
         readonly ToolbarButton pathsBtn;
 
         public event Action OpenDocRequested;
@@ -31,67 +34,113 @@ namespace F2U
         public event Action DiscardRequested;
         public event Action GenerateRequested;
         public event Action SyncRequested;
+        public event Action<bool> RightPaneToggled;
         public event Action<Vector2> PathsRequested;
 
         IVisualElementScheduledItem spinSchedule;
         int spinFrame;
+        string lastDocMenuKey;
+        string lastChainKey;
+        string currentError;
 
         public TopBar()
         {
-            Root = new Toolbar();
+            Root = new Toolbar { name = "f2u-topbar" };
             Root.AddToClassList("f2u-topbar");
 
-            docMenu = new ToolbarMenu();
+            docMenu = new ToolbarMenu { name = "f2u-top-doc", tooltip = "Open" };
             docMenu.Add(NativeUi.Icon("FolderOpened Icon"));
             Root.Add(docMenu);
 
-            closeDocBtn = new ToolbarButton(() => CloseDocRequested?.Invoke()) { tooltip = "Close" };
+            closeDocBtn = new ToolbarButton(() => CloseDocRequested?.Invoke()) { name = "f2u-top-close", tooltip = "Close" };
             closeDocBtn.Add(NativeUi.Icon("winbtn_win_close"));
             Root.Add(closeDocBtn);
 
-            chainBox = new VisualElement { tooltip = "Rules" };
+            chainBox = new VisualElement { name = "f2u-top-rules", tooltip = "Rules" };
             chainBox.AddToClassList("f2u-topbar-chain");
             chainBox.RegisterCallback<ClickEvent>(_ =>
                 RulesRequested?.Invoke(new Vector2(chainBox.worldBound.xMin, chainBox.worldBound.yMax)));
             Root.Add(chainBox);
 
             busySpin = NativeUi.Icon("WaitSpin00");
+            busySpin.name = "f2u-top-busy-spin";
             busySpin.style.display = DisplayStyle.None;
             Root.Add(busySpin);
 
-            busyLabel = new Label { pickingMode = PickingMode.Ignore };
+            busyLabel = new Label { name = "f2u-top-busy-label", pickingMode = PickingMode.Ignore };
             busyLabel.AddToClassList("f2u-muted");
             busyLabel.style.display = DisplayStyle.None;
             Root.Add(busyLabel);
 
             Root.RegisterCallback<DetachFromPanelEvent>(_ => spinSchedule?.Pause());
 
-            errorIcon = NativeUi.Icon("console.erroricon.sml");
-            errorIcon.style.display = DisplayStyle.None;
-            Root.Add(errorIcon);
+            errorBtn = new ToolbarButton(() =>
+            {
+                if (!string.IsNullOrEmpty(currentError))
+                    EditorGUIUtility.systemCopyBuffer = currentError;
+            })
+            {
+                name = "f2u-top-error",
+            };
+            errorBtn.Add(NativeUi.Icon("console.erroricon.sml"));
+            errorBtn.style.display = DisplayStyle.None;
+            Root.Add(errorBtn);
 
-            saveBtn = new ToolbarButton(() => SaveRequested?.Invoke()) { tooltip = "Save" };
+            var mod = NativeUi.ModKey;
+
+            saveBtn = new ToolbarButton(() => SaveRequested?.Invoke())
+            {
+                name = "f2u-top-save",
+                tooltip = NativeUi.Tip("Save", $"{mod}+S"),
+            };
             saveBtn.Add(NativeUi.Icon("SaveAs"));
+            saveDot = new VisualElement { pickingMode = PickingMode.Ignore };
+            saveDot.AddToClassList("f2u-dot");
+            saveDot.style.display = DisplayStyle.None;
+            saveBtn.Add(saveDot);
             Root.Add(saveBtn);
 
-            discardBtn = new ToolbarButton(() => DiscardRequested?.Invoke()) { tooltip = "Discard" };
+            discardBtn = new ToolbarButton(() => DiscardRequested?.Invoke()) { name = "f2u-top-discard", tooltip = "Discard" };
             discardBtn.Add(NativeUi.Icon("d_TreeEditor.Trash"));
             Root.Add(discardBtn);
 
-            generateBtn = new ToolbarButton(() => GenerateRequested?.Invoke()) { tooltip = "Generate Prefab" };
+            generateBtn = new ToolbarButton(() => GenerateRequested?.Invoke())
+            {
+                name = "f2u-top-generate",
+                tooltip = NativeUi.Tip("Generate Prefab", $"{mod}+G"),
+            };
             generateBtn.Add(NativeUi.Icon("Prefab Icon"));
             Root.Add(generateBtn);
 
-            syncBtn = new ToolbarButton(() => SyncRequested?.Invoke()) { tooltip = "Sync" };
+            syncBtn = new ToolbarButton(() => SyncRequested?.Invoke())
+            {
+                name = "f2u-top-sync",
+                tooltip = NativeUi.Tip("Sync", $"{mod}+R"),
+            };
             syncBtn.Add(NativeUi.Icon("Refresh"));
             Root.Add(syncBtn);
 
+            rightPaneToggle = new ToolbarToggle
+            {
+                name = "f2u-top-right-toggle",
+                value = true,
+                tooltip = NativeUi.Tip("Target & Preview", $"{mod}+\\"),
+            };
+            rightPaneToggle.Add(NativeUi.Icon("UnityEditor.SceneHierarchyWindow"));
+            rightPaneToggle.RegisterValueChangedCallback(e => RightPaneToggled?.Invoke(e.newValue));
+            Root.Add(rightPaneToggle);
+
             pathsBtn = new ToolbarButton(() =>
                 PathsRequested?.Invoke(new Vector2(pathsBtn.worldBound.xMax, pathsBtn.worldBound.yMax)))
-            { tooltip = "Paths" };
+            {
+                name = "f2u-top-paths",
+                tooltip = "Paths",
+            };
             pathsBtn.Add(NativeUi.Icon("_Popup"));
             Root.Add(pathsBtn);
         }
+
+        public void SetRightPaneVisible(bool visible) => rightPaneToggle.SetValueWithoutNotify(visible);
 
         public void Refresh(Workspace w, Doc activeDoc, bool canGenerate, bool busy, string busyText = null)
         {
@@ -101,86 +150,114 @@ namespace F2U
             docMenu.text = hasDoc ? (activeDoc != null && !string.IsNullOrEmpty(activeDoc.name) ? activeDoc.name : Path.GetFileNameWithoutExtension(curPath)) : "";
             docMenu.tooltip = hasDoc ? curPath : "Open";
 
-            var items = docMenu.menu.MenuItems();
-            items.Clear();
-            items.Insert(0, new DropdownMenuAction("Open...", _ => OpenDocRequested?.Invoke(), _ => DropdownMenuAction.Status.Normal));
             var defPath = RoundtripSettings.DefaultDocPath;
             var hasDefaultFile = !string.IsNullOrEmpty(defPath) && File.Exists(defPath);
             var isDefaultCurrent = hasDoc && RoundtripSettings.SamePath(curPath, defPath);
-            items.Insert(items.Count, new DropdownMenuAction(
-                "Default",
-                _ => OpenDefaultDocRequested?.Invoke(),
-                _ => !hasDefaultFile ? DropdownMenuAction.Status.Disabled
-                    : isDefaultCurrent ? DropdownMenuAction.Status.Checked
-                    : DropdownMenuAction.Status.Normal));
-            if (w != null && w.recentDocs.Count > 0)
+            var recentSig = w != null && w.recentDocs.Count > 0 ? string.Join("|", w.recentDocs) : "";
+            var docMenuKey = (curPath ?? "") + "\v" + (defPath ?? "") + "\v" + hasDefaultFile + "\v" + recentSig;
+            if (!string.Equals(docMenuKey, lastDocMenuKey, StringComparison.Ordinal))
             {
-                var addedRecentSep = false;
-                foreach (var rp in w.recentDocs)
+                lastDocMenuKey = docMenuKey;
+                var items = docMenu.menu.MenuItems();
+                items.Clear();
+                items.Insert(0, new DropdownMenuAction("Open...", _ => OpenDocRequested?.Invoke(), _ => DropdownMenuAction.Status.Normal));
+                items.Insert(items.Count, new DropdownMenuAction(
+                    "Default",
+                    _ => OpenDefaultDocRequested?.Invoke(),
+                    _ => !hasDefaultFile ? DropdownMenuAction.Status.Disabled
+                        : isDefaultCurrent ? DropdownMenuAction.Status.Checked
+                        : DropdownMenuAction.Status.Normal));
+                if (w != null && w.recentDocs.Count > 0)
                 {
-                    if (string.IsNullOrEmpty(rp) || RoundtripSettings.SamePath(rp, defPath)) continue;
-                    if (!addedRecentSep)
+                    var addedRecentSep = false;
+                    foreach (var rp in w.recentDocs)
                     {
-                        items.Insert(items.Count, new DropdownMenuSeparator(""));
-                        addedRecentSep = true;
+                        if (string.IsNullOrEmpty(rp) || RoundtripSettings.SamePath(rp, defPath)) continue;
+                        if (!addedRecentSep)
+                        {
+                            items.Insert(items.Count, new DropdownMenuSeparator(""));
+                            addedRecentSep = true;
+                        }
+                        var captured = rp;
+                        var isCurrent = hasDoc && RoundtripSettings.SamePath(curPath, captured);
+                        items.Insert(items.Count, new DropdownMenuAction(
+                            Path.GetFileNameWithoutExtension(captured),
+                            _ => OpenRecentRequested?.Invoke(captured),
+                            _ => isCurrent ? DropdownMenuAction.Status.Checked : DropdownMenuAction.Status.Normal));
                     }
-                    var captured = rp;
-                    var isCurrent = hasDoc && RoundtripSettings.SamePath(curPath, captured);
-                    items.Insert(items.Count, new DropdownMenuAction(
-                        Path.GetFileNameWithoutExtension(captured),
-                        _ => OpenRecentRequested?.Invoke(captured),
-                        _ => isCurrent ? DropdownMenuAction.Status.Checked : DropdownMenuAction.Status.Normal));
                 }
-            }
-            if (hasDoc)
-            {
-                items.Insert(items.Count, new DropdownMenuSeparator(""));
-                items.Insert(items.Count, new DropdownMenuAction("Close", _ => CloseDocRequested?.Invoke(), _ => DropdownMenuAction.Status.Normal));
+                if (hasDoc)
+                {
+                    items.Insert(items.Count, new DropdownMenuSeparator(""));
+                    items.Insert(items.Count, new DropdownMenuAction("Close", _ => CloseDocRequested?.Invoke(), _ => DropdownMenuAction.Status.Normal));
+                }
             }
 
             closeDocBtn.SetEnabled(hasDoc && !busy);
 
-            chainBox.Clear();
+            var crumbs = new List<(string path, bool isWrite, bool dirty)>();
+            var chainSb = new System.Text.StringBuilder(hasDoc && w != null ? "D|" : "N|");
             if (hasDoc && w != null)
             {
-                var chain = w.RuleChainDisplay();
-                for (var i = 0; i < chain.Count; i++)
+                foreach (var path in w.RuleChainDisplay())
                 {
-                    if (i > 0)
-                    {
-                        var sep = new Label("›");
-                        sep.AddToClassList("f2u-crumb-sep");
-                        chainBox.Add(sep);
-                    }
-                    var path = chain[i];
                     var isWrite = w.IsWriteTarget(path);
                     var dirty = w.ContentOf(path) != null;
-                    var crumb = new Label(Path.GetFileNameWithoutExtension(path) + (dirty ? "*" : ""))
-                    {
-                        tooltip = path,
-                    };
-                    crumb.AddToClassList("f2u-crumb");
-                    crumb.AddToClassList(isWrite ? "f2u-crumb--write" : "f2u-crumb--ro");
-                    chainBox.Add(crumb);
+                    crumbs.Add((path, isWrite, dirty));
+                    chainSb.Append(path).Append(isWrite ? ":W" : ":R").Append(dirty ? "*|" : "|");
                 }
             }
             else
             {
-                var idx = 0;
-                foreach (var path in RoundtripSettings.Rules)
+                if (RoundtripSettings.On(RoundtripSettings.BuiltinDefaultId))
                 {
-                    if (!RoundtripSettings.On(path)) continue;
-                    if (idx++ > 0)
+                    crumbs.Add((RoundtripSettings.BuiltinDefaultId, false, false));
+                    chainSb.Append(RoundtripSettings.BuiltinDefaultId).Append('|');
+                }
+                foreach (var path in RoundtripSettings.Rules)
+                    if (!RoundtripSettings.IsBuiltinDefault(path) && RoundtripSettings.On(path))
                     {
-                        var sep = new Label("›");
+                        crumbs.Add((path, false, false));
+                        chainSb.Append(path).Append('|');
+                    }
+            }
+            var chainKey = chainSb.ToString();
+            if (!string.Equals(chainKey, lastChainKey, StringComparison.Ordinal))
+            {
+                lastChainKey = chainKey;
+                chainBox.Clear();
+                var chainIcon = NativeUi.Icon("FilterByType", 0.85f);
+                chainIcon.style.marginRight = 3f;
+                chainBox.Add(chainIcon);
+
+                var tipLines = new List<string>(crumbs.Count + 1) { "Rules" };
+                for (var i = 0; i < crumbs.Count; i++)
+                {
+                    if (i > 0)
+                    {
+                        var sep = new Label("›") { pickingMode = PickingMode.Ignore };
                         sep.AddToClassList("f2u-crumb-sep");
                         chainBox.Add(sep);
                     }
-                    var crumb = new Label(Path.GetFileNameWithoutExtension(path)) { tooltip = path };
+                    var (path, isWrite, dirty) = crumbs[i];
+                    var isBuiltin = RoundtripSettings.IsBuiltinDefault(path);
+                    var displayName = isBuiltin ? RoundtripSettings.BuiltinDefaultLabel : Path.GetFileNameWithoutExtension(path);
+                    var rawPath = isBuiltin ? RoundtripSettings.BuiltinDefaultPath : path;
+                    var crumb = new Label(displayName + (dirty ? "*" : "")) { tooltip = rawPath, pickingMode = PickingMode.Ignore };
                     crumb.AddToClassList("f2u-crumb");
-                    crumb.AddToClassList("f2u-crumb--ro");
+                    crumb.AddToClassList(isWrite ? "f2u-crumb--write" : "f2u-crumb--ro");
+                    if (isBuiltin || !isWrite) crumb.style.flexShrink = 0f;
                     chainBox.Add(crumb);
+                    if (dirty)
+                    {
+                        var dot = new VisualElement { pickingMode = PickingMode.Ignore };
+                        dot.AddToClassList("f2u-dot");
+                        chainBox.Add(dot);
+                    }
+                    var tag = isWrite ? "write" : "ro";
+                    tipLines.Add($"{i + 1}. {displayName}{(dirty ? " *" : "")} [{tag}]  {rawPath}");
                 }
+                chainBox.tooltip = string.Join("\n", tipLines);
             }
 
             var pendingCount = EditorState.PendingRuleFileCount();
@@ -190,6 +267,10 @@ namespace F2U
             pathsBtn.SetEnabled(!busy);
             saveBtn.SetEnabled(hasPending && !busy);
             saveBtn.EnableInClassList("f2u-tool-btn--dirty", hasPending);
+            saveDot.style.display = hasPending ? DisplayStyle.Flex : DisplayStyle.None;
+            saveBtn.tooltip = hasPending
+                ? NativeUi.Tip($"Save ({pendingCount})", $"{NativeUi.ModKey}+S")
+                : NativeUi.Tip("Save", $"{NativeUi.ModKey}+S");
             discardBtn.SetEnabled(hasPending && !busy);
             generateBtn.SetEnabled(hasDoc && canGenerate && !busy);
             syncBtn.SetEnabled(hasDoc && !busy);
@@ -199,9 +280,10 @@ namespace F2U
 
         public void SetError(string rawError)
         {
+            currentError = rawError;
             var has = !string.IsNullOrEmpty(rawError);
-            errorIcon.style.display = has ? DisplayStyle.Flex : DisplayStyle.None;
-            errorIcon.tooltip = has ? rawError : null;
+            errorBtn.style.display = has ? DisplayStyle.Flex : DisplayStyle.None;
+            errorBtn.tooltip = has ? rawError : null;
         }
 
         void SetBusy(bool busy, string busyText)

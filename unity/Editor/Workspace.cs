@@ -2,16 +2,249 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
 using UnityEditor;
 using UnityEngine;
 using UnityEngine.UIElements;
 
 namespace F2U
 {
+    readonly struct RowKey : IEquatable<RowKey>
+    {
+        public readonly string A;
+        public readonly string B;
+        public readonly string C;
+        public readonly string D;
+
+        public RowKey(string a, string b, string c, string d)
+        {
+            A = a ?? "";
+            B = b ?? "";
+            C = c ?? "";
+            D = d ?? "";
+        }
+
+        public static bool TryFrom(List<object> row, out RowKey key)
+        {
+            if (row == null || row.Count != 4)
+            {
+                key = default;
+                return false;
+            }
+            key = new RowKey(row[0] as string, row[1] as string, row[2] as string, row[3] as string);
+            return true;
+        }
+
+        public bool Equals(RowKey other) =>
+            string.Equals(A, other.A, StringComparison.Ordinal)
+            && string.Equals(B, other.B, StringComparison.Ordinal)
+            && string.Equals(C, other.C, StringComparison.Ordinal)
+            && string.Equals(D, other.D, StringComparison.Ordinal);
+
+        public override bool Equals(object obj) => obj is RowKey other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            unchecked
+            {
+                var h = StringComparer.Ordinal.GetHashCode(A);
+                h = (h * 397) ^ StringComparer.Ordinal.GetHashCode(B);
+                h = (h * 397) ^ StringComparer.Ordinal.GetHashCode(C);
+                h = (h * 397) ^ StringComparer.Ordinal.GetHashCode(D);
+                return h;
+            }
+        }
+    }
+
     [FilePath("UserSettings/Roundtrip.asset", FilePathAttribute.Location.ProjectFolder)]
     class Workspace : ScriptableSingleton<Workspace>
     {
         const string UndoneDir = "Library/RoundtripUndone";
+
+        sealed class CachedTable
+        {
+            public bool fromPending;
+            public int pendingRev;
+            public string pendingKey;
+            public Dictionary<string, object> table;
+            public List<List<object>> rows;
+            public HashSet<RowKey> rowSet;
+            public List<List<string>> writtenOverrides;
+        }
+
+        static readonly List<List<object>> EmptyRows = new List<List<object>>(0);
+        static readonly HashSet<RowKey> EmptyRowSet = new HashSet<RowKey>();
+        static readonly List<List<string>> EmptyWritten = new List<List<string>>(0);
+
+        [NonSerialized] readonly Dictionary<string, CachedTable> tableCache = new Dictionary<string, CachedTable>(StringComparer.OrdinalIgnoreCase);
+        [NonSerialized] readonly Dictionary<string, string> selfWriteHashes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        [NonSerialized] Dictionary<string, HashSet<string>> allWrittenIndex;
+        [NonSerialized] bool writtenIndexDirty = true;
+        [NonSerialized] bool commitDirty;
+        [NonSerialized] int workspaceVersion = 1;
+        [NonSerialized] string lastMissingRulesKey;
+
+        public int WorkspaceVersion => workspaceVersion;
+
+        static string NormPath(string path) => string.IsNullOrEmpty(path) ? "" : path.Replace('\\', '/');
+
+        Pending FindPending(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return null;
+            var norm = NormPath(path);
+            for (var i = 0; i < pending.Count; i++)
+            {
+                var x = pending[i];
+                if (x != null && (x.path == path || string.Equals(NormPath(x.path), norm, StringComparison.OrdinalIgnoreCase)))
+                    return x;
+            }
+            return null;
+        }
+
+        static string HashText(string text)
+        {
+            using var sha = SHA256.Create();
+            var bytes = sha.ComputeHash(Encoding.UTF8.GetBytes(text ?? ""));
+            return Convert.ToBase64String(bytes);
+        }
+
+        internal void MarkSelfWrite(string path, string content)
+        {
+            if (string.IsNullOrEmpty(path)) return;
+            selfWriteHashes[NormPath(path)] = HashText(content ?? "");
+        }
+
+        internal bool ConsumeSelfWrite(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return false;
+            var norm = NormPath(path);
+            if (!selfWriteHashes.TryGetValue(norm, out var expected)) return false;
+            if (!File.Exists(path))
+            {
+                selfWriteHashes.Remove(norm);
+                return false;
+            }
+            try
+            {
+                var actual = HashText(File.ReadAllText(path));
+                selfWriteHashes.Remove(norm);
+                return string.Equals(actual, expected, StringComparison.Ordinal);
+            }
+            catch
+            {
+                selfWriteHashes.Remove(norm);
+                return false;
+            }
+        }
+
+        public void InvalidateCache(string path = null)
+        {
+            if (string.IsNullOrEmpty(path))
+            {
+                tableCache.Clear();
+            }
+            else
+            {
+                tableCache.Remove(NormPath(path));
+            }
+            writtenIndexDirty = true;
+            workspaceVersion++;
+        }
+
+        public void InvalidatePaths(IEnumerable<string> paths)
+        {
+            if (paths == null) return;
+            var any = false;
+            foreach (var p in paths)
+            {
+                if (string.IsNullOrEmpty(p)) continue;
+                tableCache.Remove(NormPath(p));
+                any = true;
+            }
+            if (any)
+            {
+                writtenIndexDirty = true;
+                workspaceVersion++;
+            }
+        }
+
+        static List<List<string>> ParseWrittenOverrides(Dictionary<string, object> table)
+        {
+            var outList = new List<List<string>>();
+            if (table == null) return outList;
+            foreach (var item in table.At("writtenOverrides").Arr())
+            {
+                var a = item.Arr();
+                if (a.Count == 3 && a[0] is string s0 && a[1] is string s1 && a[2] is string s2 && s1.Length > 0 && s2.Length > 0)
+                    outList.Add(new List<string> { s0, s1, s2 });
+            }
+            return outList;
+        }
+
+        CachedTable Materialize(string path)
+        {
+            if (string.IsNullOrEmpty(path))
+                return new CachedTable { table = null, rows = EmptyRows, rowSet = EmptyRowSet, writtenOverrides = EmptyWritten };
+
+            if (RoundtripSettings.IsBuiltinDefault(path))
+            {
+                var phys = RoundtripSettings.BuiltinDefaultPath;
+                var key = "builtin:default:" + NormPath(phys);
+                if (tableCache.TryGetValue(key, out var hit) && !hit.fromPending)
+                    return hit;
+                var text = File.Exists(phys) ? File.ReadAllText(phys) : null;
+                var cachedBuiltin = BuildCachedTable(text, fromPending: false, pendingKey: null);
+                tableCache[key] = cachedBuiltin;
+                return cachedBuiltin;
+            }
+
+            var norm = NormPath(path);
+            var p = FindPending(path);
+            if (p != null)
+            {
+                if (tableCache.TryGetValue(norm, out var hit) && hit.fromPending && hit.pendingRev == p.rev && hit.pendingKey == p.key)
+                    return hit;
+                string text;
+                bool storageError;
+                var hasContent = PendingContent(p, out text, out storageError);
+                if (storageError) throw PendingStorageException(p);
+                var built = BuildCachedTable(hasContent ? text : null, fromPending: true, pendingKey: p.key, pendingRev: p.rev);
+                tableCache[norm] = built;
+                return built;
+            }
+
+            if (tableCache.TryGetValue(norm, out var diskHit) && !diskHit.fromPending)
+                return diskHit;
+
+            var diskText = File.Exists(path) ? File.ReadAllText(path) : null;
+            var cached = BuildCachedTable(diskText, fromPending: false, pendingKey: null);
+            tableCache[norm] = cached;
+            return cached;
+        }
+
+        static CachedTable BuildCachedTable(string text, bool fromPending, string pendingKey, int pendingRev = 0)
+        {
+            var table = TableOf(text);
+            if (table == null)
+                return new CachedTable { fromPending = fromPending, pendingRev = pendingRev, pendingKey = pendingKey, table = null, rows = EmptyRows, rowSet = EmptyRowSet, writtenOverrides = EmptyWritten };
+
+            var rows = RowsOf(table);
+            var rowSet = new HashSet<RowKey>();
+            foreach (var r in rows)
+                if (RowKey.TryFrom(r, out var rk)) rowSet.Add(rk);
+            var written = ParseWrittenOverrides(table);
+            return new CachedTable
+            {
+                fromPending = fromPending,
+                pendingRev = pendingRev,
+                pendingKey = pendingKey,
+                table = table,
+                rows = rows,
+                rowSet = rowSet,
+                writtenOverrides = written,
+            };
+        }
 
         public List<string> docs = new List<string>();
         public List<string> recentDocs = new List<string>();
@@ -25,13 +258,15 @@ namespace F2U
             public string key;
             public bool remove;
             [NonSerialized] public string text;
+            [NonSerialized] public int rev;
         }
         public List<Pending> pending = new List<Pending>();
 
         static void AssignPendingText(Pending p, string content)
         {
             p.text = content ?? "";
-            p.key = TextCache.Store(p.text);
+            p.key = null;
+            p.rev++;
             p.remove = false;
         }
 
@@ -41,15 +276,15 @@ namespace F2U
             storageError = false;
             if (p == null) return false;
             if (p.remove) return false;
-            if (string.IsNullOrEmpty(p.key))
-            {
-                storageError = true;
-                return false;
-            }
             if (p.text != null)
             {
                 text = p.text;
                 return true;
+            }
+            if (string.IsNullOrEmpty(p.key))
+            {
+                storageError = true;
+                return false;
             }
             string cached;
             if (TextCache.TryRead(TextCache.DefaultDirectory, p.key, out cached))
@@ -64,11 +299,39 @@ namespace F2U
         static InvalidOperationException PendingStorageException(Pending p) =>
             new InvalidOperationException("Pending content for " + p.path + " is missing from " + TextCache.PathFor(TextCache.DefaultDirectory, p.key));
 
-        public void Commit() => Save(true);
+        void FlushKeys()
+        {
+            for (var i = 0; i < pending.Count; i++)
+            {
+                var p = pending[i];
+                if (p != null && !p.remove && p.text != null && string.IsNullOrEmpty(p.key))
+                    p.key = TextCache.Store(p.text);
+            }
+            var journalEdits = Journal.instance.edits;
+            for (var i = 0; i < journalEdits.Count; i++)
+                journalEdits[i]?.FlushToCache();
+        }
+
+        public void MarkDirty() => commitDirty = true;
+
+        public void FlushPendingToDisk()
+        {
+            FlushKeys();
+            if (!commitDirty) return;
+            commitDirty = false;
+            Save(true);
+        }
+
+        public void Commit()
+        {
+            FlushKeys();
+            commitDirty = false;
+            Save(true);
+        }
 
         static List<Edit> edits => Journal.instance.edits;
 
-        public void Change(string label, string path, string content, List<GameObject> made = null, List<string> ids = null, List<string> assets = null, string before = null)
+        public void Change(string label, string path, string content, List<GameObject> made = null, List<string> ids = null, List<string> assets = null, string before = null, bool persist = false)
         {
             Undo.RegisterCompleteObjectUndo(this, label);
             var edit = new Edit
@@ -79,7 +342,7 @@ namespace F2U
             edit.SetAfter(content);
             edit.SetBefore(before ?? TextOf(path));
             edits.Add(edit);
-            SetPending(path, content);
+            SetPending(path, content, persist);
         }
 
         public void Follow()
@@ -127,7 +390,11 @@ namespace F2U
                 }
             foreach (var p in w.pending)
                 if (p.path != null && (p.path == from || p.path.StartsWith(from + "/"))) { p.path = to + p.path.Substring(from.Length); dirty = true; }
-            if (dirty) w.Commit();
+            if (dirty)
+            {
+                w.InvalidateCache();
+                w.Commit();
+            }
         }
 
         static void SweepPendingCacheOnce(Workspace w)
@@ -143,11 +410,17 @@ namespace F2U
             }
         }
 
+        static void OnBeforeReloadOrQuit() => instance.FlushPendingToDisk();
+
         [InitializeOnLoadMethod]
         static void Hook()
         {
             Undo.undoRedoEvent -= OnUndoRedo;
             Undo.undoRedoEvent += OnUndoRedo;
+            AssemblyReloadEvents.beforeAssemblyReload -= OnBeforeReloadOrQuit;
+            AssemblyReloadEvents.beforeAssemblyReload += OnBeforeReloadOrQuit;
+            EditorApplication.quitting -= OnBeforeReloadOrQuit;
+            EditorApplication.quitting += OnBeforeReloadOrQuit;
             var w = instance;
             if (!SessionState.GetBool("Roundtrip.undone.cleared", false))
             {
@@ -185,9 +458,10 @@ namespace F2U
             {
                 if (w.WritePending(RoundtripSettings.Records))
                     EditorApplication.delayCall += () => RoundtripWindow.Changed();
-                else w.Commit();
+                else w.MarkDirty();
             }
-            else w.Commit();
+            else w.MarkDirty();
+            w.InvalidateCache();
         }
 
         static void Park(Edit e, bool back)
@@ -226,13 +500,15 @@ namespace F2U
 
         void Put(string path, string content)
         {
-            if (content == null) pending.RemoveAll(p => p.path == path);
+            var norm = NormPath(path);
+            if (content == null) pending.RemoveAll(p => string.Equals(NormPath(p.path), norm, StringComparison.OrdinalIgnoreCase));
             else
             {
-                var p = pending.Find(x => x.path == path);
-                if (p == null) pending.Add(p = new Pending { path = path });
+                var p = FindPending(norm);
+                if (p == null) pending.Add(p = new Pending { path = norm });
                 AssignPendingText(p, content);
             }
+            InvalidateCache(norm);
         }
 
         public string CurrentDoc => docs.Count > 0 ? docs[0] : null;
@@ -240,7 +516,7 @@ namespace F2U
 
         public string ContentOf(string path)
         {
-            var p = pending.Find(x => x.path == path);
+            var p = FindPending(path);
             string text;
             bool storageError;
             var hasContent = PendingContent(p, out text, out storageError);
@@ -248,11 +524,16 @@ namespace F2U
             return hasContent ? text : null;
         }
 
-        public void SetPending(string path, string content) { Put(path, content); Commit(); }
+        public void SetPending(string path, string content, bool persist = false) { Put(path, content); if (persist) Commit(); else MarkDirty(); }
 
         public string TextOf(string path)
         {
-            if (pending.Find(p => p.path == path) != null) return ContentOf(path);
+            if (RoundtripSettings.IsBuiltinDefault(path))
+            {
+                var phys = RoundtripSettings.BuiltinDefaultPath;
+                return File.Exists(phys) ? File.ReadAllText(phys) : null;
+            }
+            if (FindPending(path) != null) return ContentOf(path);
             return File.Exists(path) ? File.ReadAllText(path) : null;
         }
 
@@ -275,7 +556,129 @@ namespace F2U
             return rows;
         }
 
-        public List<List<object>> RowsAt(string path) => RowsOf(TableOf(TextOf(path)));
+        public Dictionary<string, object> TableAt(string path) => Materialize(path).table;
+
+        public IReadOnlyList<List<object>> RowsReadOnlyAt(string path) => Materialize(path).rows;
+
+        public List<List<object>> RowsAt(string path) => new List<List<object>>(Materialize(path).rows);
+
+        public bool HasRow(string path, List<object> row) =>
+            !string.IsNullOrEmpty(path) && RowKey.TryFrom(row, out var rk) && Materialize(path).rowSet.Contains(rk);
+
+        public bool IsWritableRow(List<object> row)
+        {
+            var wt = RoundtripSettings.WriteTargetOf(CurrentDoc);
+            return !string.IsNullOrEmpty(wt) && HasRow(wt, row);
+        }
+
+        public List<List<string>> WrittenOverridesAt(string path) =>
+            Materialize(path).writtenOverrides.Select(w => new List<string>(w)).ToList();
+
+        public List<object> WrittenOverridesRequest()
+        {
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            var outList = new List<object>();
+            foreach (var recPath in RecordTables())
+            {
+                foreach (var w in Materialize(recPath).writtenOverrides)
+                {
+                    if (w == null || w.Count != 3 || Apply.DeadGid(w[1])) continue;
+                    var key = w[0] + "\v" + w[1] + "\v" + w[2];
+                    if (!seen.Add(key)) continue;
+                    outList.Add(new List<object> { w[0], w[1], w[2] });
+                }
+            }
+            return outList;
+        }
+
+        public bool HasWrittenOverride(string targetGid, string propPath)
+        {
+            if (string.IsNullOrEmpty(targetGid) || string.IsNullOrEmpty(propPath)) return false;
+            if (writtenIndexDirty || allWrittenIndex == null)
+            {
+                var idx = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+                foreach (var recPath in RecordTables())
+                {
+                    foreach (var w in Materialize(recPath).writtenOverrides)
+                    {
+                        if (w == null || w.Count != 3 || string.IsNullOrEmpty(w[1]) || string.IsNullOrEmpty(w[2])) continue;
+                        if (!idx.TryGetValue(w[1], out var props))
+                            idx[w[1]] = props = new HashSet<string>(StringComparer.Ordinal);
+                        props.Add(w[2]);
+                    }
+                }
+                allWrittenIndex = idx;
+                writtenIndexDirty = false;
+            }
+            if (!allWrittenIndex.TryGetValue(targetGid, out var targetProps)) return false;
+            if (targetProps.Contains(propPath)) return true;
+            foreach (var p in targetProps)
+            {
+                if (p.StartsWith(propPath + ".", StringComparison.Ordinal))
+                    return true;
+            }
+            return false;
+        }
+
+        static int CompareWritten(List<string> x, List<string> y)
+        {
+            for (var i = 0; i < 3; i++)
+            {
+                var c = string.CompareOrdinal(x[i] ?? "", y[i] ?? "");
+                if (c != 0) return c;
+            }
+            return 0;
+        }
+
+        public static string RecordsText(IEnumerable<List<object>> rows, IEnumerable<List<string>> writtenOverrides, Dictionary<string, object> table = null)
+        {
+            var copy = table != null ? new Dictionary<string, object>(table) : new Dictionary<string, object>();
+            if (writtenOverrides != null)
+            {
+                var sorted = writtenOverrides
+                    .Where(w => w != null && w.Count == 3 && !string.IsNullOrEmpty(w[1]) && !string.IsNullOrEmpty(w[2]))
+                    .Select(w => new List<string> { w[0] ?? "", w[1], w[2] })
+                    .ToList();
+                sorted.Sort(CompareWritten);
+                var deduped = new List<object>();
+                for (var i = 0; i < sorted.Count; i++)
+                {
+                    if (i == 0 || CompareWritten(sorted[i], sorted[i - 1]) != 0)
+                        deduped.Add(new List<object> { sorted[i][0], sorted[i][1], sorted[i][2] });
+                }
+                if (deduped.Count > 0) copy["writtenOverrides"] = deduped;
+                else copy.Remove("writtenOverrides");
+            }
+            return PairsText(rows ?? Enumerable.Empty<List<object>>(), copy);
+        }
+
+        public void WriteRecordsAtomic(string path, string content, bool useUndo = false, string label = "Roundtrip Sync")
+        {
+            if (string.IsNullOrEmpty(path)) return;
+            var norm = NormPath(path);
+            if (useUndo)
+            {
+                Change(label, norm, content);
+                WritePending(norm);
+                return;
+            }
+            pending.RemoveAll(p => string.Equals(NormPath(p.path), norm, StringComparison.OrdinalIgnoreCase));
+            if (norm.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!File.Exists(norm) || File.ReadAllText(norm) != content)
+                {
+                    if (!File.Exists(norm) || (File.GetAttributes(norm) & FileAttributes.ReadOnly) == 0)
+                    {
+                        var dir = Path.GetDirectoryName(norm);
+                        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                        MarkSelfWrite(norm, content);
+                        File.WriteAllText(norm, content);
+                    }
+                }
+            }
+            InvalidateCache(norm);
+            Commit();
+        }
 
         public bool IsWriteTarget(string path)
         {
@@ -343,12 +746,43 @@ namespace F2U
         bool TablePresent(string path)
         {
             if (string.IsNullOrEmpty(path)) return false;
-            if (pending.Find(p => p.path == path) != null) return ContentOf(path) != null;
+            if (RoundtripSettings.IsBuiltinDefault(path)) return File.Exists(RoundtripSettings.BuiltinDefaultPath);
+            if (FindPending(path) != null) return ContentOf(path) != null;
             return File.Exists(path);
+        }
+
+        public List<string> MissingRules()
+        {
+            var missing = new List<string>();
+            foreach (var r in RoundtripSettings.Rules)
+            {
+                if (string.IsNullOrEmpty(r) || RoundtripSettings.IsBuiltinDefault(r)) continue;
+                if (!RoundtripSettings.On(r)) continue;
+                if (!TablePresent(r)) missing.Add(r);
+            }
+            return missing;
         }
 
         public List<string> Tables()
         {
+            var missing = MissingRules();
+            if (missing.Count > 0)
+            {
+                var key = string.Join("|", missing);
+                if (!string.Equals(key, lastMissingRulesKey, StringComparison.Ordinal))
+                {
+                    lastMissingRulesKey = key;
+                    var hints = missing.Select(p => RoundtripSettings.IsLegacyTemplatePath(p)
+                        ? p + " (superseded by Built-in Default; remove from ProjectSettings/Roundtrip.asset)"
+                        : p);
+                    Debug.LogWarning("F2U missing enabled rule file(s): " + string.Join(", ", hints));
+                }
+            }
+            else
+            {
+                lastMissingRulesKey = null;
+            }
+
             var paths = new List<string>();
             var wt = RoundtripSettings.WriteTargetOf(CurrentDoc);
             if (TablePresent(wt)) paths.Add(wt);
@@ -380,20 +814,17 @@ namespace F2U
             .Where(r => r != null && !(r.Count >= 3 && r[2] is string g && Apply.DeadGid(g)))
             .Cast<object>().ToList();
 
-        internal void KernelRequests(out List<object> pairs, out List<object> records, out List<object> made)
+        internal void KernelRequests(out List<object> pairs, out List<object> records, out List<object> made) =>
+            KernelRequests(out pairs, out records, out made, out _);
+
+        internal void KernelRequests(out List<object> pairs, out List<object> records, out List<object> made, out List<object> writtenOverrides)
         {
             var tables = Tables();
             var recordTables = RecordTables();
-            var parsed = new Dictionary<string, List<List<object>>>();
-            List<List<object>> RowsAtOnce(string path)
-            {
-                if (!parsed.TryGetValue(path, out var rows))
-                    parsed[path] = rows = RowsAt(path);
-                return rows;
-            }
-            pairs = PairsRows(tables, RowsAtOnce);
-            records = RecordRows(recordTables, RowsAtOnce);
-            made = MadeRows(recordTables, RowsAtOnce);
+            pairs = PairsRows(tables, p => Materialize(p).rows);
+            records = RecordRows(recordTables, p => Materialize(p).rows);
+            made = MadeRows(recordTables, p => Materialize(p).rows);
+            writtenOverrides = WrittenOverridesRequest();
         }
 
         public int SweepDead(string label = "Sweep Dead Pairings")
@@ -430,6 +861,7 @@ namespace F2U
         public bool WritePending(string under = null)
         {
             var wrote = false;
+            var touched = false;
             foreach (var p in pending)
             {
                 if (!p.path.StartsWith("Assets/")) continue;
@@ -450,21 +882,25 @@ namespace F2U
                 if (storageError) throw PendingStorageException(p);
                 if (!hasContent)
                 {
-                    if (!File.Exists(p.path)) { pending.RemoveAt(i); continue; }
+                    if (!File.Exists(p.path)) { pending.RemoveAt(i); touched = true; continue; }
                     File.Delete(p.path);
                     if (File.Exists(p.path + ".meta")) File.Delete(p.path + ".meta");
                     pending.RemoveAt(i);
                     wrote = true;
+                    touched = true;
                     continue;
                 }
-                if (File.Exists(p.path) && File.ReadAllText(p.path) == content) { pending.RemoveAt(i); continue; }
+                if (File.Exists(p.path) && File.ReadAllText(p.path) == content) { pending.RemoveAt(i); touched = true; continue; }
                 if (File.Exists(p.path) && (File.GetAttributes(p.path) & FileAttributes.ReadOnly) != 0) continue;
                 Directory.CreateDirectory(Path.GetDirectoryName(p.path));
+                if (RoundtripSettings.IsRecords(p.path)) MarkSelfWrite(p.path, content);
                 File.WriteAllText(p.path, content);
                 pending.RemoveAt(i);
+                InvalidateCache(p.path);
                 wrote = true;
+                touched = true;
             }
-            Commit();
+            if (touched) Commit();
             return wrote;
         }
 
@@ -493,6 +929,7 @@ namespace F2U
             recentDocs.RemoveAll(r => RoundtripSettings.SamePath(r, path));
             recentDocs.Insert(0, path);
             if (recentDocs.Count > 8) recentDocs.RemoveRange(8, recentDocs.Count - 8);
+            InvalidateCache();
             Commit();
             return true;
         }
@@ -502,6 +939,7 @@ namespace F2U
             docs.Clear();
             activeDoc = 0;
             selectedNode = null;
+            InvalidateCache();
             Commit();
         }
 

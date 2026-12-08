@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using UnityEditor;
 using UnityEngine;
 using UnityEngine.UIElements;
@@ -47,15 +48,69 @@ namespace F2U
             public string BaseIcon;
         }
 
+        static readonly Dictionary<string, string> TargetLabelCache = new Dictionary<string, string>(StringComparer.Ordinal);
+
+        public static void ClearTargetLabelCache() => TargetLabelCache.Clear();
+
+        public static void WarmTargetLabels(IEnumerable<string> targetKeys)
+        {
+            if (targetKeys == null) return;
+            var missing = new List<string>();
+            foreach (var k in targetKeys)
+            {
+                if (string.IsNullOrEmpty(k) || TargetLabelCache.ContainsKey(k)) continue;
+                if (k.StartsWith("type:", StringComparison.Ordinal))
+                {
+                    TargetLabelCache[k] = Apply.TypeName(k) ?? k;
+                    continue;
+                }
+                missing.Add(k);
+            }
+            if (missing.Count == 0) return;
+            var resolved = Apply.ResolveAll(missing);
+            foreach (var k in missing)
+            {
+                TargetLabelCache[k] = resolved.TryGetValue(k, out var obj) && obj != null ? obj.name : k;
+            }
+        }
+
         public static string UnityTargetLabel(string targetKey)
         {
             if (string.IsNullOrEmpty(targetKey)) return "";
+            if (TargetLabelCache.TryGetValue(targetKey, out var cached)) return cached;
             if (targetKey.StartsWith("type:", StringComparison.Ordinal))
-                return Apply.TypeName(targetKey) ?? targetKey;
-            return Apply.Resolve(targetKey)?.name ?? targetKey;
+                return TargetLabelCache[targetKey] = Apply.TypeName(targetKey) ?? targetKey;
+            var label = Apply.Resolve(targetKey)?.name ?? targetKey;
+            TargetLabelCache[targetKey] = label;
+            return label;
         }
 
+        public static string ModKey => Application.platform == RuntimePlatform.OSXEditor ? "Cmd" : "Ctrl";
+
+        public static string Tip(string title, string shortcut = null) =>
+            string.IsNullOrEmpty(shortcut) ? title : $"{title} ({shortcut})";
+
         public static string SafeMenuText(string s) => (s ?? "").Replace("/", " ∕ ");
+
+        public static void SetBorder(VisualElement el, float width, Color color)
+        {
+            var st = el.style;
+            st.borderTopWidth = st.borderBottomWidth = st.borderLeftWidth = st.borderRightWidth = width;
+            st.borderTopColor = st.borderBottomColor = st.borderLeftColor = st.borderRightColor = color;
+        }
+
+        public static void SetRadius(VisualElement el, float r)
+        {
+            var st = el.style;
+            st.borderTopLeftRadius = st.borderTopRightRadius = st.borderBottomLeftRadius = st.borderBottomRightRadius = r;
+        }
+
+        public static void SetZeroBox(VisualElement el)
+        {
+            var st = el.style;
+            st.marginLeft = st.marginRight = st.marginTop = st.marginBottom = 0;
+            st.paddingLeft = st.paddingRight = st.paddingTop = st.paddingBottom = 0;
+        }
 
         public static VisualElement CreateBindSlot()
         {
@@ -188,6 +243,7 @@ namespace F2U
     class SplitLayout : VisualElement
     {
         readonly VisualElement[] panes;
+        readonly VisualElement[] splitters;
         readonly float[] weights;
         readonly bool horizontal;
 
@@ -195,6 +251,7 @@ namespace F2U
         {
             this.horizontal = horizontal;
             this.panes = panes ?? Array.Empty<VisualElement>();
+            splitters = this.panes.Length > 1 ? new VisualElement[this.panes.Length - 1] : Array.Empty<VisualElement>();
             weights = new float[this.panes.Length];
             style.flexDirection = horizontal ? FlexDirection.Row : FlexDirection.Column;
             style.flexGrow = 1f;
@@ -220,7 +277,24 @@ namespace F2U
                 pane.style.flexShrink = 1f;
                 pane.style.flexGrow = weights[i];
                 Add(pane);
-                if (i < this.panes.Length - 1) Add(BuildSplitter(i));
+                if (i < this.panes.Length - 1)
+                {
+                    var s = BuildSplitter(i);
+                    splitters[i] = s;
+                    Add(s);
+                }
+            }
+        }
+
+        public void SetPaneVisible(int index, bool visible)
+        {
+            if (index < 0 || index >= panes.Length) return;
+            var disp = visible ? DisplayStyle.Flex : DisplayStyle.None;
+            panes[index].style.display = disp;
+            if (splitters.Length > 0)
+            {
+                var sp = index > 0 ? splitters[index - 1] : splitters[0];
+                if (sp != null) sp.style.display = disp;
             }
         }
 

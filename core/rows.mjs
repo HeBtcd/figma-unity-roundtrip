@@ -2,6 +2,7 @@ const isStr = x => typeof x === 'string';
 const FAMILY = /^([a-z][a-z0-9-]*):(.*)$/s;
 
 export const NONE = 'none';
+export const PASS = 'pass';
 
 export const tablesOf = input => {
   const xs = Array.isArray(input) ? input : [];
@@ -11,6 +12,7 @@ export const tablesOf = input => {
 export const targetOf = (text, families, fallback) => {
   if (!isStr(text) || text === '') return { fault: 'empty target' };
   if (text === NONE) return { none: true };
+  if (text === PASS) return { pass: true };
   const m = FAMILY.exec(text);
   const [family, address] = m ? [m[1], m[2]] : [fallback, text];
   if (!Object.hasOwn(families, family)) return { fault: `no backend for family '${family}'` };
@@ -28,7 +30,8 @@ export const parseRows = (input, families, fallback) => {
     if (field !== '' && property === '') return bad('a field row needs a property');
     const target = targetOf(text, families, fallback);
     if (target.fault) return bad(target.fault);
-    if (target.none && (field !== '' || property !== '')) return bad("'none' only applies to a whole row");
+    if ((target.none || target.pass) && (field !== '' || property !== ''))
+      return bad(`'${target.none ? NONE : PASS}' only applies to a whole row`);
     rows.push({ key, field, property, table: t, target, raw });
   }));
   return { rows, faults };

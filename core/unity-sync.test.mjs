@@ -167,18 +167,19 @@ test('κ sync regression (corpus U2): a write held back for a planned create is 
       ['btn_k/3:1', '', gidX(1, SRC, 2710), ''], ['btn_k/3:1', 'textData.characters', gidX(1, SRC, 1818), 'm_text']]];
     const a = w.run('reconcile', pairs, [anchor]);
     assert.deepEqual(a.faults.filter(f => f.source?.startsWith('U2;1:1;')).map(f => [f.kind, f.source]).sort(),
-      [['awaits-create', 'U2;1:1;3:1'], ['underived', 'U2;1:1;3:0']]);
+      [['underived', 'U2;1:1;3:1']]);
+    assert.ok(a.absorbed?.includes('U2;1:1;3:0'), 'unmapped 3:0 wrapper is absorbed by sealed prefab');
   } finally { w.done(); }
 });
 
-const MIRROR = '514c65f340d84c17288acecd63342375';
+const MIRROR = 'f2a050fa4c3e4b199a7d6c8e1f2b3a40';
 const mirrorW = (fileKey, extra) => world({ fileKey,
   store: { [gidX(2, 'c'.repeat(32), 400)]: { comps: [{ cls: 224, object: '401' }, { cls: 114, object: '402', script: MIRROR }] } },
   page: [nodeD('8:1', 'FRAME', 'Card', extra)] });
 const mirrorRows = (key, fields) => [[key, '', gidX(2, 'c'.repeat(32), 400), ''], ...fields.map(x => [key, x, `type:114:${MIRROR}`, x])];
 const byProp = k => Object.fromEntries(k.leaves.map(l => [l.pair[3], l.value]));
 
-test('κ sync (item 5): any Figma field binds to the mirror property of its name, and lands as Figma has it', () => {
+test('κ sync (FigmaSurface): any Figma field binds to FigmaSurface property of its name, and lands as Figma has it', () => {
   const zzFuture = { mode: 'SOMETHING_NEW', stops: [{ at: 0.5, color: { r: 1, g: 0, b: 0, a: 1 } }], nested: { flag: true } };
   const paint = { type: 'GRADIENT_LINEAR', visible: true, opacity: 0.5, blendMode: 'MULTIPLY', color: { r: 0, g: 0, b: 1, a: 1 } };
   const strokePaints = [paint];
@@ -188,11 +189,11 @@ test('κ sync (item 5): any Figma field binds to the mirror property of its name
     const k = w.run('reconcile', [mirrorRows('M1;8:1', ['zzFuture', 'strokePaints', 'strokeWeight', 'strokeAlign'])]);
     assert.deepEqual(k.faults.filter(x => x.kind === 'unencodable'), []);
     assert.deepEqual(byProp(k), { zzFuture, strokePaints: [{ ...paint, gradientStops: [], gradientTransform: AFFINE }], strokeWeight: 3, strokeAlign: 'OFFSET' });
-    assert.ok(k.leaves.every(l => l.pair[2] === gidX(2, 'c'.repeat(32), 402)), 'every write lands on the mirror component');
+    assert.ok(k.leaves.every(l => l.pair[2] === gidX(2, 'c'.repeat(32), 402)), 'every write lands on FigmaSurface');
   } finally { w.done(); }
 });
 
-test('κ sync (item 5): with mirror.json before default.json, a stroke-only rectangle enables its Image', () => {
+test('κ sync (generic built-in): figma-graph.json above default.json cleanly shadows Image without conflict', () => {
   const table = name => JSON.parse(fs.readFileSync(new URL(`../unity/Templates/${name}.json`, import.meta.url), 'utf8')).pairs;
   const IMG = 'fe87c0e1cc204ed48ad3b37840f39efc', KEY = 'M3;8:1', GO = gidX(2, 'c'.repeat(32), 400);
   const at = rows => rows.filter(r => r[0] === 'RECTANGLE').map(r => [KEY, r[1], r[2], r[3]]);
@@ -201,9 +202,66 @@ test('κ sync (item 5): with mirror.json before default.json, a stroke-only rect
     page: [nodeD('8:1', 'RECTANGLE', 'Card', { fillPaints: [], strokeWeight: 2,
       strokePaints: [{ type: 'SOLID', visible: true, opacity: 1, blendMode: 'NORMAL', color: { r: 1, g: 0, b: 0, a: 1 } }] })] });
   try {
-    const enabled = tables => w.run('reconcile', tables).leaves.filter(l => l.pair[3] === 'm_Enabled').map(l => [l.declared[1], l.value]);
-    assert.deepEqual(enabled([[[KEY, '', GO, ''], ...at(table('mirror'))], at(table('default'))]), [['drawn', true]]);
-    assert.deepEqual(enabled([[[KEY, '', GO, '']], at(table('default'))]).map(x => x[0]), ['fillPaints']);
+    const kFg = w.run('reconcile', [[[KEY, '', GO, ''], ...at(table('figma-graph'))], at(table('default'))]);
+    assert.deepEqual(kFg.faults, []);
+    assert.equal(kFg.leaves.some(l => l.pair[2] === gidX(2, 'c'.repeat(32), 403)), false, 'shadowed Image receives zero writes');
+    assert.equal(kFg.leaves.some(l => l.pair[3] === 'strokePaints' && l.pair[2] === gidX(2, 'c'.repeat(32), 402)), true);
+    const kDef = w.run('reconcile', [[[KEY, '', GO, '']], at(table('default'))]);
+    assert.deepEqual(kDef.leaves.filter(l => l.pair[3] === 'm_Enabled').map(l => l.declared[1]), ['fillPaints']);
+  } finally { w.done(); }
+});
+
+test('κ generic × custom archetype replacement: figma-graph.json alone + custom spec component replaces FigmaSurface and inherits skeleton', () => {
+  const table = name => JSON.parse(fs.readFileSync(new URL(`../unity/Templates/${name}.json`, import.meta.url), 'utf8')).pairs;
+  const CUSTOM = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const holder = gidX(2, 'c'.repeat(32), 50);
+  const cardGo = gidX(2, 'c'.repeat(32), 400);
+  const w = world({
+    fileKey: 'GC1',
+    store: { [cardGo]: { comps: [{ cls: 224, object: '401' }, { cls: 114, object: '402', script: CUSTOM }] } },
+    page: [
+      nodeD('8:1', 'RECTANGLE', 'GenericRect'),
+      nodeD('8:2', 'TEXT', 'GenericText', { textData: { characters: 'hello' } }),
+      { id: '8:3', type: 'INSTANCE', name: 'GenericInst', componentId: '20:0', size: { x: 40, y: 20 }, transform: { m00: 1, m01: 0, m02: 0, m10: 0, m11: 1, m12: 0 }, children: [] },
+      nodeD('8:4', 'RECTANGLE', 'CustomRect', { fillPaints: [{ type: 'SOLID', visible: true, opacity: 1, blendMode: 'NORMAL', color: { r: 1, g: 0, b: 0, a: 1 } }] }),
+    ],
+    deps: [nodeD('20:0', 'COMPONENT', 'Comp')],
+    components: { '20:0': { key: 'inst_k', name: 'Comp', remote: true } },
+  });
+  try {
+    const fg = table('figma-graph');
+    const customRules = [
+      ['GC1;8:4', '', `type:114:${CUSTOM}`, ''],
+      ['GC1;8:4', 'fillPaints', `type:114:${CUSTOM}`, 'm_Tint'],
+    ];
+
+    const addRect = dispatch({ command: 'add', project: w.proj, work: w.work, docs: [w.doc], pairs: [fg], node: '8:1', into: holder, refresh: true });
+    assert.equal(addRect.ok, true, addRect.error);
+    assert.deepEqual(addRect.faults, []);
+    assert.deepEqual(addRect.added[0].components, ['type:224', `type:114:${MIRROR}`]);
+
+    const addText = dispatch({ command: 'add', project: w.proj, work: w.work, docs: [w.doc], pairs: [fg], node: '8:2', into: holder, refresh: true });
+    assert.equal(addText.ok, true, addText.error);
+    assert.deepEqual(addText.faults, []);
+    assert.deepEqual(addText.added[0].components, ['type:224', `type:114:${TMPG}`]);
+
+    const addInst = dispatch({ command: 'add', project: w.proj, work: w.work, docs: [w.doc], pairs: [fg], node: '8:3', into: holder, refresh: true });
+    assert.equal(addInst.ok, true, addInst.error);
+    assert.deepEqual(addInst.faults.map(f => f.kind).sort(), ['unplaced']);
+    assert.deepEqual(addInst.added[0].components, ['type:224']);
+
+    const addCustom = dispatch({ command: 'add', project: w.proj, work: w.work, docs: [w.doc], pairs: [customRules, fg], node: '8:4', into: holder, refresh: true });
+    assert.equal(addCustom.ok, true, addCustom.error);
+    assert.deepEqual(addCustom.faults, []);
+    assert.deepEqual(addCustom.added[0].components, ['type:224', `type:114:${CUSTOM}`]);
+    const rectFields = dispatch({ command: 'fields', project: w.proj, work: w.work, docs: [w.doc], pairs: [customRules, fg], node: '8:4', refresh: true });
+    assert.equal(rectFields.ok, true, rectFields.error);
+    assert.deepEqual(rectFields.components.rows.map(r => r[2]), [`type:114:${CUSTOM}`]);
+
+    const syncPairedCustom = w.run('reconcile', [[['GC1;8:4', '', cardGo, ''], ...customRules], fg], [cardGo]);
+    assert.equal(syncPairedCustom.faults.some(f => f.kind === 'missing-part'), false, 'custom paired prefab must not emit missing-part for superseded FigmaSurface');
+    assert.ok(syncPairedCustom.leaves.some(l => l.pair[3] === 'm_SizeDelta.x'), 'skeleton inherited');
+    assert.ok(syncPairedCustom.leaves.some(l => l.pair[3] === 'm_Tint'), 'custom write landed');
   } finally { w.done(); }
 });
 
@@ -308,7 +366,8 @@ test('κ sync regression (corpus n2): a nested instance the target collapses int
     const pairs = [[['N2;1:0', '', gidX(1, HOST, 500), ''], ['N2;1:1', '', anchor, ''], ['outer_k', '', gidX(1, OUTER, outerRoot), ''],
       ['inner_k', '', gidX(1, INNER, 1021), ''], ['inner_k/3:1', '', gidX(1, INNER, 2710), '']]];
     const k = w.run('reconcile', pairs, [anchor]);
-    assert.deepEqual(k.faults.filter(f => f.kind === 'underived').map(f => f.source), ['N2;1:1;4:1']);
+    assert.deepEqual(k.faults.filter(f => f.kind === 'underived').map(f => f.source), ['N2;1:1;4:1;3:1']);
+    assert.ok(k.absorbed?.includes('N2;1:1;4:1'), 'unexposed nested instance 4:1 is absorbed by outer sealed prefab');
   } finally { w.done(); }
 });
 
@@ -691,30 +750,31 @@ test('κ add: an instance of a library component stays a template instance when 
   } finally { w.done(); }
 });
 
-test('κ add: a master member with no counterpart is underived and plain, even when a target child has its name', () => {
+test('κ add: unmapped master members inside a bound prefab are absorbed cleanly instead of duplicated, even when a target child has its name', () => {
   const w = libWorld({ wrapper: false });
   try {
     for (const docs of [[w.consumer], [w.consumer, w.library]]) {
       const a = w.add(docs, [['popk', '', w.root, '']]);
-      assert.deepEqual(shape(a).map(x => x[0]), ['CONS;1:0', 'CONS;1:1', 'CONS;1:1;5:1', 'CONS;1:1;5:2'], 'btn is not paired to the prefab child named btn');
-      assert.deepEqual(kinds(a), ['underived:CONS;1:1;5:1', 'underived:CONS;1:1;5:2']);
+      assert.deepEqual(shape(a).map(x => x[0]), ['CONS;1:0', 'CONS;1:1'], 'btn is not paired by name and is absorbed inside the sealed prefab');
+      assert.deepEqual(kinds(a), []);
+      assert.ok(a.absorbed.includes('CONS;1:1;5:1') && a.absorbed.includes('CONS;1:1;5:2'));
       const p = w.ask('preview', docs, [['popk', '', w.root, '']]);
       assert.deepEqual(kinds(p), kinds(a), 'preview shows the faults add will have');
     }
   } finally { w.done(); }
 });
 
-test('κ add: a master-member row binds through a target wrapper; the member is then part of the template', () => {
+test('κ add: a master-member row binds through a target wrapper; the member is then part of the template while unmapped members are absorbed', () => {
   const w = libWorld({ wrapper: true });
   try {
     for (const docs of [[w.consumer], [w.consumer, w.library]]) {
       const a = w.add(docs, [['popk', '', w.root, ''], ['popk/5:1', '', w.btn, '']]);
-      assert.deepEqual(shape(a), [['CONS;1:0', null], ['CONS;1:1', LIBP], ['CONS;1:1;5:2', null]], 'btn is the template copy of Popup/Button/btn');
-      assert.deepEqual(kinds(a), ['underived:CONS;1:1;5:2']);
+      assert.deepEqual(shape(a), [['CONS;1:0', null], ['CONS;1:1', LIBP]], 'btn is the template copy of Popup/Button/btn and 5:2 is absorbed');
+      assert.deepEqual(kinds(a), []);
+      assert.ok(a.absorbed.includes('CONS;1:1;5:2'));
       const inst = a.added.find(x => x.key === 'CONS;1:1');
       const btn = inst.places.find(p => p.key === 'CONS;1:1;5:1');
       assert.equal(btn?.source, w.btn, 'btn is found in the instance by the object it copies');
-      assert.equal(a.added.find(x => x.key === 'CONS;1:1;5:2').parent, btn.unity);
     }
   } finally { w.done(); }
 });
@@ -759,7 +819,13 @@ test('κ add: a create copying a prefab root is an instance of it; one copying a
 
 test('λ (Aλ2): a field the adapter omits at one value reads back as that value, and only where the node has it', async () => {
   const { cellsOf, PRINTED_UNLESS } = await import('../frontend/figma/figma.mjs');
-  const src = fs.readFileSync(new URL('../node_modules/figma-adapter/plugin/src/export-doc.mjs', import.meta.url), 'utf8');
+  const candidates = [
+    new URL('../node_modules/figma-adapter/plugin/src/export-doc.mjs', import.meta.url),
+    new URL('../../figma-adapter/plugin/src/export-doc.mjs', import.meta.url),
+  ];
+  const srcPath = candidates.find(u => fs.existsSync(u));
+  assert.ok(srcPath, 'export-doc.mjs not found in node_modules/figma-adapter or sibling ../figma-adapter');
+  const src = fs.readFileSync(srcPath, 'utf8');
   const guarded = new Set([...src.matchAll(/d\.(\w+) = true;/g), ...src.matchAll(/\.length\) d\.(\w+) = /g)].map(m => m[1]));
   assert.ok(guarded.size >= 4, `vacuous: ${[...guarded]}`);
   const table = new Map(PRINTED_UNLESS.map(([k, v, g]) => [k, { v, g }]));
@@ -829,4 +895,326 @@ test('Wave 4 regressions: figma.mjs NORMAL blendMode, session missing zip, and f
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('Phase 1+2 lossless frontend/backend/shell: textData subfields, strokePaints.i/effects.i, Transform(4), originMap, unknown enum passthrough, ordinal, claims, writtenOverrides, pass, swap-prefab, preview overrides', async () => {
+  const { parsePrefab, expandNested } = await import('../backend/unity/view.mjs');
+  const { parseType } = await import('../backend/unity/unityfile.mjs');
+  const { valueOf } = await import('../backend/unity/value.mjs');
+  const { identity } = await import('../frontend/figma/identity.mjs');
+
+  // 1. figma.mjs: textData.* extra subfields not swallowed, strokePaints.i & effects.i emitted, synthetic tagged
+  const cAll = cellsOf({
+    id: '1:1', type: 'TEXT', name: 'T',
+    textData: { characters: 'abc', lines: [{ lineType: 'PLAIN' }], baselines: [12] },
+    strokePaints: [{ type: 'SOLID', color: { r: 1, g: 0, b: 0, a: 1 } }],
+    effects: [{ type: 'DROP_SHADOW', radius: 3 }],
+  });
+  assert.ok(cAll.some(c => c.path === 'textData.lines'), 'textData.lines was swallowed by done prefix bug');
+  assert.ok(cAll.some(c => c.path === 'textData.baselines'), 'textData.baselines was swallowed');
+  assert.ok(cAll.some(c => c.path === 'strokePaints.0' && c.decl === 'paints'), 'strokePaints.0 missing');
+  assert.ok(cAll.some(c => c.path === 'effects.0' && c.decl === 'effects'), 'effects.0 missing');
+  assert.equal(cAll.find(c => c.path === 'locked')?.synthetic, true, 'PRINTED_UNLESS default must be tagged synthetic');
+
+  // 2. identity.mjs: bidirectional overrideKey + componentPropertyDefinitions
+  const ident = identity({
+    document: {
+      id: '0:0', type: 'DOCUMENT', children: [{
+        id: '0:1', type: 'CANVAS', children: [{
+          id: '10:0', type: 'COMPONENT', name: 'Btn', componentKey: 'bk',
+          componentPropertyDefinitions: { State: { type: 'VARIANT', variantOptions: ['On', 'Off'] } },
+          children: [{ id: '10:1', type: 'TEXT', overrideKey: { sessionID: 99, localID: 7 } }],
+        }],
+      }],
+    },
+  }, 'FK');
+  assert.equal(ident.overrideKeyOf('10:1'), '99:7');
+  assert.deepEqual(ident.localIdsOf('99:7'), ['10:1']);
+  assert.ok(ident.componentPropertyDefinitions('10:0')?.State);
+  assert.ok(ident.variantAxes('10:0')?.State);
+
+  // 3. backend/unity: Transform(4) rootTransform, originMap nested m.target.guid, parseType ordinal+builtin, value.mjs enum passthrough
+  const p3d = parsePrefab([...YH,
+    '--- !u!1 &10', 'GameObject:', '  m_Name: Cube', '  m_Component:', '  - component: {fileID: 11}',
+    '--- !u!4 &11', 'Transform:', '  m_GameObject: {fileID: 10}', '  m_Father: {fileID: 0}', '  m_Children: []',
+  ].join('\n'), 'Assets/Cube.prefab');
+  assert.equal(p3d.rootTransform, '11');
+  assert.equal(p3d.rootGameObject, '10');
+
+  const G_LEAF = Hx(0xe1), G_MID = Hx(0xe2), G_TOP = Hx(0xe3);
+  const leafP = parsePrefab([...YH, goY({ id: 100, name: 'Leaf', rt: 101 })].join('\n'), 'Leaf.prefab');
+  const midP = expandNested(parsePrefab([...YH, instY({ id: 200, src: G_LEAF, parent: 0, stripped: 201, strippedSrc: 101 })].join('\n'), 'Mid.prefab'), g => (g === G_LEAF ? leafP : undefined));
+  const topRaw = parsePrefab([...YH,
+    '--- !u!1001 &300', 'PrefabInstance:', `  m_SourcePrefab: {fileID: 100100000, guid: ${G_MID}, type: 3}`,
+    '  m_Modification:', '    m_TransformParent: {fileID: 0}',
+    '    m_Modifications:',
+    '    - target: {fileID: 100, guid: ' + G_LEAF + ', type: 3}',
+    '      propertyPath: m_Name', '      value: DeepMod', '      objectReference: {fileID: 0}',
+  ].join('\n'), 'Top.prefab');
+  const topP = expandNested(topRaw, g => (g === G_MID ? midP : g === G_LEAF ? leafP : undefined));
+  assert.equal(topP.objects.get(topP.rootGameObject)?.members?.m_Name, 'DeepMod', 'originMap fallback must apply deeper nested m.target.guid mod');
+  assert.equal(topP.provenance.mods.length, 1);
+
+  assert.deepEqual(parseType('type:114:' + TMPG + '#2'), { cls: 114, script: TMPG, builtin: null, ordinal: 2 });
+  assert.deepEqual(parseType('type:builtin:UnityEngine.Animator#1'), { cls: 0, script: null, builtin: 'UnityEngine.Animator', ordinal: 1 });
+  assert.deepEqual(valueOf('align.h', 'FUTURE_ALIGN', {}), { v: 'FUTURE_ALIGN' });
+
+  // 4. shell: claims + writtenOverrides 1-shot revert-mod + multi-component ordinal + 1e-4 quantization + TargetOp[]
+  const SCN = Hx(0xc1), BTN_A = Hx(0xc2), BTN_B = Hx(0xc3), DLG = Hx(0xc4);
+  const OBJ_GO = gidX(2, SCN, 500), COMP0 = gidX(2, SCN, 501), COMP1 = gidX(2, SCN, 502), RT0 = gidX(2, SCN, 503);
+  const wMulti = world({
+    fileKey: 'P2',
+    store: {
+      [OBJ_GO]: {
+        parent: null,
+        comps: [
+          { cls: 224, object: '503', ordinal: 0 },
+          { cls: 114, object: '501', script: TMPG, ordinal: 0 },
+          { cls: 114, object: '502', script: TMPG, ordinal: 1 },
+        ],
+        claims: [{ target: RT0, prop: 'm_SizeDelta.x', reason: 'HorizontalLayoutGroup' }],
+      },
+    },
+    page: [textD('1:1', 'SECOND', { size: { x: 12.34567, y: 20 } })],
+  });
+  try {
+    const res = wMulti.run('reconcile', [[
+      ['P2;1:1', '', OBJ_GO, ''],
+      ['P2;1:1', 'textData.characters', `type:114:${TMPG}#1`, 'm_text'],
+      ['P2;1:1', 'size.x', 'type:224', 'm_SizeDelta.x'],
+      ['P2;1:1', 'size.y', 'type:224', 'm_SizeDelta.y'],
+    ]], [OBJ_GO]);
+    const textOp = res.ops.find(o => o.kind === 'set-prop' && o.property === 'm_text');
+    assert.equal(textOp?.target, COMP1, 'ordinal #1 must address second same-type component');
+    const claimSupp = res.suppressed.find(s => s.kind === 'claimed' && s.tattr === 'm_SizeDelta.x');
+    assert.equal(claimSupp?.reason, 'HorizontalLayoutGroup', 'Unity claim must suppress write and carry reason');
+    const yOp = res.ops.find(o => o.kind === 'set-prop' && o.property === 'm_SizeDelta.y');
+    assert.equal(yOp?.value, 20);
+  } finally { wMulti.done(); }
+
+  // 5. shell: writtenOverrides 1-shot clear + swap-prefab + pass wrapper + preview PrefabInstance overrides
+  const I_OK = '7000001000', I_CAN = '7000002000';
+  const sOk = '211', sCan = '221';
+  const HOST2 = Hx(0xc5), I_DLG = '8000002001', sDlg = '556';
+  const dlgAnchor = gidX(1, HOST2, fold([I_DLG, '301']));
+  const okAnchor = gidX(1, HOST2, fold([I_DLG, fold([I_OK, '101'])]));
+  const canLblTmp = gidX(1, HOST2, fold([I_DLG, fold([I_CAN, '105'])]));
+  const wSwap = world({
+    fileKey: 'SW',
+    files: {
+      'BtnA.prefab': [BTN_A, [goY({ id: 101, name: 'BtnA', rt: 102, children: [104] }), goY({ id: 103, name: 'Lbl', rt: 104, father: 102, comps: [105] })].join('\n')],
+      'BtnB.prefab': [BTN_B, [goY({ id: 201, name: 'BtnB', rt: 202, children: [204] }), goY({ id: 203, name: 'Lbl', rt: 204, father: 202, comps: [205] })].join('\n')],
+      'Dlg.prefab': [DLG, [
+        goY({ id: 301, name: 'Dlg', rt: 302, children: [sOk, sCan] }),
+        instY({ id: I_OK, src: BTN_A, parent: 302, stripped: sOk, strippedSrc: 102 }),
+        instY({ id: I_CAN, src: BTN_A, parent: 302, stripped: sCan, strippedSrc: 102 }),
+      ].join('\n')],
+      'Host2.prefab': [HOST2, [
+        goY({ id: 500, name: 'Screen', rt: 501, children: [sDlg] }),
+        instY({ id: I_DLG, src: DLG, parent: 501, stripped: sDlg, strippedSrc: 302 }),
+      ].join('\n')],
+    },
+    page: [nodeD('1:0', 'FRAME', 'Screen', {
+      children: [nodeD('1:1', 'INSTANCE', 'Dlg', {
+        componentId: '9:2',
+        children: [
+          nodeD('I1:1;8:1', 'INSTANCE', 'OK', {
+            componentId: '9:1', wasComponentId: '9:0',
+            children: [textD('I1:1;8:1;12:1', 'DANGER')],
+          }),
+          nodeD('I1:1;8:2', 'INSTANCE', 'Cancel', {
+            componentId: '9:0',
+            children: [textD('I1:1;8:2;11:1', 'defA')],
+          }),
+        ],
+      })],
+    })],
+    deps: [
+      nodeD('9:0', 'COMPONENT', 'BtnA', { componentKey: 'btnA', children: [textD('11:1', 'defA')] }),
+      nodeD('9:1', 'COMPONENT', 'BtnB', { componentKey: 'btnB', children: [textD('12:1', 'defB')] }),
+      nodeD('9:2', 'COMPONENT', 'Dlg', {
+        componentKey: 'dlg',
+        children: [
+          nodeD('8:1', 'INSTANCE', 'OK', { componentId: '9:0', children: [textD('I8:1;11:1', 'defA')] }),
+          nodeD('8:2', 'INSTANCE', 'Cancel', { componentId: '9:0', children: [textD('I8:2;11:1', 'defA')] }),
+        ],
+      }),
+    ],
+    components: {
+      '9:0': { key: 'btnA', name: 'BtnA', remote: true },
+      '9:1': { key: 'btnB', name: 'BtnB', remote: true },
+      '9:2': { key: 'dlg', name: 'Dlg', remote: true },
+    },
+  });
+  try {
+    const pairs = [[
+      ['SW;1:0', '', gidX(1, HOST2, 500), ''],
+      ['SW;1:1', '', dlgAnchor, ''],
+      ['dlg', '', gidX(1, DLG, 301), ''],
+      ['dlg/8:1', '', gidX(1, DLG, fold([I_OK, '101'])), ''],
+      ['dlg/8:2', '', gidX(1, DLG, fold([I_CAN, '101'])), ''],
+      ['btnA', '', gidX(1, BTN_A, 101), ''],
+      ['btnA/11:1', '', gidX(1, BTN_A, 103), ''],
+      ['btnB', '', gidX(1, BTN_B, 201), ''],
+      ['btnB/12:1', '', gidX(1, BTN_B, 203), ''],
+    ], [['TEXT', 'textData.characters', `type:114:${TMPG}`, 'm_text']]];
+    const sRes = dispatch({
+      command: 'sync', project: wSwap.proj, work: wSwap.work, docs: [wSwap.doc], pairs,
+      records: { pairs: [['SW;1:1', '', dlgAnchor, '']], writtenOverrides: [['SW;1:1;8:2;11:1', canLblTmp, 'm_text']] },
+      made: [dlgAnchor], refresh: true,
+    });
+    assert.equal(sRes.ok, true, sRes.error);
+    const swapOp = sRes.ops.find(o => o.kind === 'swap-prefab' && o.seed === 'SW;1:1;8:1' && o.target === okAnchor && o.toAssetGuid === BTN_B);
+    assert.ok(swapOp, `nested INSTANCE_SWAP must emit swap-prefab op; got replaces=${JSON.stringify(sRes.replaces)} pairs=${JSON.stringify(sRes.pairs)} faults=${JSON.stringify(sRes.faults)}`);
+    assert.ok(swapOp.keepOverrides.some(k => k.source === 'SW;1:1;8:1;12:1' && k.property === 'm_text' && k.value?.characters === 'DANGER'),
+      `swap-prefab must carry child keepOverrides during sync; got ${JSON.stringify(swapOp.keepOverrides)}`);
+    const tRes = dispatch({
+      command: 'tree', project: wSwap.proj, work: wSwap.work, docs: [wSwap.doc], pairs,
+      records: { pairs: [['SW;1:1', '', dlgAnchor, '']], writtenOverrides: [] },
+      made: [dlgAnchor], doc: 0, refresh: true,
+    });
+    assert.equal(tRes.ok, true, tRes.error);
+    const okTree = tRes.nodes.find(n => n.id === 'I1:1;8:1');
+    assert.ok(okTree?.swap?.owned === true && okTree.swap.keepCount >= 1,
+      `treeReconcile must expose swap keepCount; got ${JSON.stringify(okTree?.swap)}`);
+    assert.ok(sRes.ops.some(o => o.kind === 'revert-mod' && o.target === canLblTmp && o.property === 'm_text'),
+      'inherited fact in writtenOverrides must emit 1-shot revert-mod');
+
+    // Preview on a fresh PrefabInstance must preserve PrefabInstance override leaves (no longer dropped!)
+    const prev = dispatch({
+      command: 'preview', project: wSwap.proj, work: wSwap.work, docs: [wSwap.doc],
+      pairs: [[
+        ['btnA', '', gidX(1, BTN_A, 101), ''],
+        ['btnA/11:1', '', gidX(1, BTN_A, 103), ''],
+        ['btnB', '', gidX(1, BTN_B, 201), ''],
+        ['btnB/12:1', '', gidX(1, BTN_B, 203), ''],
+        ['dlg', '', gidX(1, DLG, 301), ''],
+        ['dlg/8:1', '', gidX(1, DLG, fold([I_OK, '101'])), ''],
+        ['dlg/8:2', '', gidX(1, DLG, fold([I_CAN, '101'])), ''],
+      ], [['TEXT', 'textData.characters', `type:114:${TMPG}`, 'm_text']]],
+      doc: 0, node: '1:1', refresh: true,
+    });
+    assert.equal(prev.ok, true, prev.error);
+    assert.ok(prev.leaves.some(l => l.property === 'm_text' && l.value?.characters === 'DANGER'),
+      'previewReconcile must no longer drop PrefabInstance overrides');
+  } finally { wSwap.done(); }
+});
+
+test('ref.component lowering uses asset: namespace orthogonal to node-level prefab pairing', () => {
+  const EDIT_PREFAB = Hx(51), ICON_PREFAB = Hx(52), SPRITE_GUID = Hx(53), HOST_P = Hx(54);
+  const outerAnchor = gidX(1, HOST_P, fold(['555', '10']));
+  const editAnchor = gidX(1, HOST_P, fold(['666', '101']));
+  const iconChildGo = gidX(1, ICON_PREFAB, 201);
+  const iconImgComp = gidX(1, ICON_PREFAB, 202);
+  const prefabGo = gidX(1, EDIT_PREFAB, 101);
+  const spriteAsset = gidX(1, SPRITE_GUID, 21300000);
+  const hostRoot = gidX(1, HOST_P, 500);
+  const wOrth = world({
+    fileKey: 'ORTH',
+    files: {
+      'BtnEdit.prefab': [EDIT_PREFAB, goY({ id: 101, name: 'BtnEdit', rt: 102 })],
+      'IconBtn.prefab': [ICON_PREFAB, [
+        goY({ id: 10, name: 'IconBtn', rt: 11, children: [203] }),
+        `--- !u!1 &201`,
+        'GameObject:',
+        '  m_Name: Icon',
+        '  m_Component:',
+        '  - component: {fileID: 203}',
+        '  - component: {fileID: 202}',
+        '--- !u!224 &203',
+        'RectTransform:',
+        '  m_GameObject: {fileID: 201}',
+        '  m_Father: {fileID: 11}',
+        '  m_Children: []',
+        `--- !u!114 &${202}`,
+        'MonoBehaviour:',
+        `  m_GameObject: {fileID: 201}`,
+        `  m_Script: {fileID: 11500000, guid: fe87c0e1cc204ed48ad3b37840f39efc, type: 3}`,
+        '  m_Sprite: {fileID: 0}',
+      ].join('\n')],
+      'Host.prefab': [HOST_P, [
+        goY({ id: 500, name: 'Host', rt: 501, children: [556, 667] }),
+        instY({ id: 555, src: ICON_PREFAB, parent: 501, stripped: 556, strippedSrc: 11 }),
+        instY({ id: 666, src: EDIT_PREFAB, parent: 501, stripped: 667, strippedSrc: 102 }),
+      ].join('\n')],
+      'Btn_Icon_Edit.png': [SPRITE_GUID, 'TextureImporter:'],
+    },
+    page: [nodeD('1:0', 'FRAME', 'Host', {
+      children: [
+        nodeD('1:1', 'INSTANCE', 'OuterInst', {
+          componentId: '20:0',
+          children: [nodeD('I1:1;4:1', 'INSTANCE', 'Slot', { componentId: '30:1', wasComponentId: '30:2' })],
+        }),
+        nodeD('1:2', 'INSTANCE', 'StandaloneEdit', { componentId: '30:1' }),
+      ],
+    })],
+    deps: [
+      nodeD('20:0', 'COMPONENT', 'Outer', {
+        componentKey: 'outer_k',
+        children: [nodeD('4:1', 'INSTANCE', 'Slot', { componentId: '30:2' })],
+      }),
+      nodeD('30:0', 'COMPONENT_SET', 'Btn_Icon', {
+        componentKey: 'btn_set_k',
+        children: [
+          nodeD('30:1', 'SYMBOL', 'name=Btn_Icon_Edit', { componentKey: 'comp_edit_k' }),
+          nodeD('30:2', 'SYMBOL', 'name=Btn_Icon_Activity', { componentKey: 'comp_act_k' }),
+        ],
+      }),
+    ],
+    components: {
+      '20:0': { key: 'outer_k', name: 'Outer', remote: true },
+      '30:1': { key: 'comp_edit_k', name: 'name=Btn_Icon_Edit', componentSetId: '30:0', remote: true },
+      '30:2': { key: 'comp_act_k', name: 'name=Btn_Icon_Activity', componentSetId: '30:0', remote: true },
+    },
+  });
+  try {
+    const basePairs = [
+      ['ORTH;1:0', '', hostRoot, ''],
+      ['ORTH;1:1', '', outerAnchor, ''],
+      ['ORTH;1:2', '', editAnchor, ''],
+      ['comp_edit_k', '', prefabGo, ''],
+      ['outer_k', '', gidX(1, ICON_PREFAB, 10), ''],
+      ['outer_k/4:1', '', iconChildGo, ''],
+      ['outer_k/4:1', 'componentId', iconImgComp, 'm_Sprite'],
+    ];
+
+    // 1. Without asset:comp_edit_k, bare comp_edit_k (prefab) MUST NOT satisfy ref.component lowering
+    const unmapped = dispatch({
+      command: 'sync', project: wOrth.proj, work: wOrth.work, docs: [wOrth.doc],
+      pairs: [basePairs], made: [outerAnchor, editAnchor, hostRoot], refresh: true,
+    });
+    assert.equal(unmapped.ok, true, unmapped.error);
+    assert.ok(unmapped.pairs.some(p => p[0] === 'ORTH;1:2' && p[1] === editAnchor),
+      `StandaloneEdit should pair to editAnchor; got ${JSON.stringify(unmapped.pairs)}`);
+    const unmappedFault = unmapped.faults.find(f => f.source === 'ORTH;1:1;4:1' && f.property === 'm_Sprite');
+    assert.ok(unmappedFault && unmappedFault.missing === 'asset:comp_edit_k',
+      `expected missing asset:comp_edit_k fault instead of prefab aliasing; got ${JSON.stringify(unmapped.faults)}`);
+
+    // 2. With BOTH bare comp_edit_k (prefab) AND asset:comp_edit_k (sprite), both Reduction & Lowering succeed independently
+    const mappedPairs = [...basePairs, ['asset:comp_edit_k', '', spriteAsset, '']];
+    const mapped = dispatch({
+      command: 'sync', project: wOrth.proj, work: wOrth.work, docs: [wOrth.doc],
+      pairs: [mappedPairs], made: [outerAnchor, editAnchor, hostRoot], refresh: true,
+    });
+    assert.equal(mapped.ok, true, mapped.error);
+    assert.ok(mapped.pairs.some(p => p[0] === 'ORTH;1:2' && p[1] === editAnchor),
+      'StandaloneEdit must keep its editAnchor pairing');
+    const spriteLeaf = mapped.leaves.find(l => l.at === 'ORTH;1:1;4:1' && l.pair[3] === 'm_Sprite');
+    assert.deepEqual(spriteLeaf?.value, { $ref: '21300000', guid: SPRITE_GUID, type: '3' },
+      `expected Sprite asset write; got ${JSON.stringify(spriteLeaf)}`);
+
+    // 3. fieldsOf exposes orthogonal Node-level components (prefabGo) AND Value-level asset: (spriteAsset) on 1:2, plus displayValue
+    const standaloneFields = dispatch({
+      command: 'fields', project: wOrth.proj, work: wOrth.work, docs: [wOrth.doc],
+      pairs: [mappedPairs], node: '1:2', refresh: true,
+    });
+    assert.equal(standaloneFields.ok, true, standaloneFields.error);
+    assert.equal(standaloneFields.components?.key, 'comp_edit_k');
+    assert.equal(standaloneFields.components?.unity, prefabGo);
+    const compField = standaloneFields.fields.find(f => f.path === 'componentId');
+    assert.equal(compField?.displayValue, 'Btn_Icon (Btn_Icon_Edit)');
+    assert.equal(compField?.refs?.[0]?.key, 'asset:comp_edit_k');
+    assert.equal(compField?.refs?.[0]?.label, 'Btn_Icon (Btn_Icon_Edit)');
+    assert.equal(compField?.refs?.[0]?.rows?.[0]?.[2], spriteAsset);
+  } finally { wOrth.done(); }
 });

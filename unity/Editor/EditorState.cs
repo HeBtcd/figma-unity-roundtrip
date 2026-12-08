@@ -18,8 +18,29 @@ namespace F2U
     sealed class Ticket
     {
         int seq;
-        public int Next() => ++seq;
+        Action onSuperseded;
+
+        public int Next()
+        {
+            var prev = onSuperseded;
+            onSuperseded = null;
+            var next = ++seq;
+            prev?.Invoke();
+            return next;
+        }
+
         public bool Current(int t) => t == seq;
+
+        public void RegisterCancel(int t, Action cancel)
+        {
+            if (cancel == null) return;
+            if (t != seq)
+            {
+                cancel();
+                return;
+            }
+            onSuperseded += cancel;
+        }
     }
 
     sealed class EditorState
@@ -116,7 +137,7 @@ namespace F2U
             if ((System.IO.File.GetAttributes(path) & System.IO.FileAttributes.ReadOnly) != 0) return "File is read-only";
             try
             {
-                if (Workspace.TableOf(System.IO.File.ReadAllText(path)) == null) return "Unable to parse rule table";
+                if (Workspace.instance.TableAt(path) == null) return "Unable to parse rule table";
             }
             catch (Exception ex) when (ex is System.IO.IOException || ex is UnauthorizedAccessException)
             {
@@ -149,9 +170,10 @@ namespace F2U
             var w = Workspace.instance;
             var currentTarget = RoundtripSettings.WriteTargetOf(w.CurrentDoc);
             return w.pending
-                .Where(p => !RoundtripSettings.IsRecords(p.path) && (p.path == currentTarget || RoundtripSettings.Rules.Contains(p.path)))
-                .Select(p => p.path)
-                .Distinct()
+                .Where(p => p != null && !string.IsNullOrEmpty(p.path) && !RoundtripSettings.IsRecords(p.path)
+                    && (RoundtripSettings.SamePath(p.path, currentTarget) || RoundtripSettings.Rules.Any(r => RoundtripSettings.SamePath(p.path, r))))
+                .Select(p => p.path.Replace('\\', '/'))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
                 .Count();
         }
 

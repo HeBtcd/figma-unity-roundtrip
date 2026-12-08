@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.RegularExpressions;
 
 namespace F2U
 {
@@ -13,11 +14,19 @@ namespace F2U
 
         public static string MoveMembers(string text, string guid, ulong fromRoot, ulong toRoot, ulong rootSource, IEnumerable<ulong> sources)
         {
-            if (text == null) return null;
+            if (text == null || string.IsNullOrEmpty(guid)) return text;
             ulong was = Fold(fromRoot, rootSource), now = Fold(toRoot, rootSource);
+            if (was == now) return text;
+            var map = new Dictionary<string, string>(System.StringComparer.Ordinal);
             foreach (var x in sources.Where(x => x != 0).Distinct())
-                text = text.Replace("\"" + Asset(guid, Fold(was, x), 0) + "\"", "\"" + Asset(guid, Fold(now, x), 0) + "\"");
-            return text;
+            {
+                var fromId = "\"" + Asset(guid, Fold(was, x), 0) + "\"";
+                var toId = "\"" + Asset(guid, Fold(now, x), 0) + "\"";
+                if (fromId != toId) map[fromId] = toId;
+            }
+            if (map.Count == 0) return text;
+            return Regex.Replace(text, "\"GlobalObjectId_V1-1-" + Regex.Escape(guid) + "-\\d+-0\"",
+                m => map.TryGetValue(m.Value, out var rep) ? rep : m.Value);
         }
     }
 }

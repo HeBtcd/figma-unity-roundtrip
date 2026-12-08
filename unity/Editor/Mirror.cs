@@ -39,7 +39,7 @@ namespace F2U
                     if (v is double d) slot.SetNumber(d); else Wrong("a number");
                     return;
                 case MirrorShape.Integer:
-                    if (v is double i && i == Math.Floor(i) && !double.IsInfinity(i)) slot.SetNumber(i); else Wrong("a whole number");
+                    if (v is double i && i == Math.Floor(i) && !double.IsInfinity(i) && i >= -9223372036854775808.0 && i < 9223372036854775808.0) slot.SetNumber(i); else Wrong("a whole number");
                     return;
                 case MirrorShape.Bool:
                     if (v is bool b) slot.SetBool(b); else Wrong("a bool");

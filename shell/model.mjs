@@ -62,21 +62,38 @@ const indexDoc = doc => {
     for (const top of page.children ?? [])
       walk(top, null, [], 0, false, frames.has(top.id) ? top.id : null, isInternalPage(page));
   const index = { all, byId, byName };
-  for (const e of all) Object.defineProperty(e, 'scope', { value: index });
+  for (const e of all) {
+    Object.defineProperty(e, 'scope', { value: index });
+    Object.defineProperty(e, 'doc', { value: doc });
+  }
   return index;
 };
 
 const docMemo = new Map();
-const stamp = p => {
+const stampMemo = new Map();
+const statOf = p => {
   try {
     const s = fs.statSync(p);
-    return `${s.size}:${s.mtimeMs}:${crypto.createHash('sha1').update(fs.readFileSync(p)).digest('hex')}`;
+    return `${s.size}:${s.mtimeMs}:${s.ctimeMs}`;
+  } catch { return 'missing'; }
+};
+const stamp = (p, { trustCache = false } = {}) => {
+  const st = statOf(p);
+  if (st === 'missing') return 'missing';
+  if (trustCache) {
+    const hit = stampMemo.get(p);
+    if (hit && hit.st === st) return hit.tag;
+  }
+  try {
+    const tag = `${st}:${crypto.createHash('sha1').update(fs.readFileSync(p)).digest('hex')}`;
+    stampMemo.set(p, { st, tag });
+    return tag;
   } catch { return 'missing'; }
 };
 
-export function workspace({ work, docs = [], fresh = false, adapter = null }) {
+export function workspace({ work, docs = [], fresh = false, adapter = null, trustCache = false }) {
   const adapterKey = adapter?.path ?? (adapter?.resolveDesign || adapter?.fig2design ? 'custom' : 'none');
-  const memoKey = JSON.stringify([work, adapterKey, ...(docs ?? []).map(d => [d, stamp(d)])]);
+  const memoKey = JSON.stringify([work, adapterKey, ...(docs ?? []).map(d => [d, stamp(d, { trustCache: trustCache && !fresh })])]);
   let loaded = fresh ? null : docMemo.get(memoKey);
   if (!loaded) {
     loaded = loadDocs(work, docs, adapter);
@@ -103,6 +120,7 @@ function loadDocs(work, docs, adapter = null) {
       byName.get(k).push(...list);
     }
   const authoritative = new Map();
+  const internalMasters = new Map();
   const owners = new Map();
   const own = (token, x, e) => {
     const prior = owners.get(token);
@@ -112,20 +130,27 @@ function loadDocs(work, docs, adapter = null) {
   };
   for (const e of entries)
     for (const x of e.index.all) {
-      if (x.internal) continue;
+      if (x.internal) {
+        if (isMasterType(x.node) && x.node.component && !internalMasters.has(x.node.component))
+          internalMasters.set(x.node.component, x);
+        if (x.node.type === 'COMPONENT_SET')
+          for (const c of x.node.children ?? [])
+            if (c.componentSet !== undefined && !internalMasters.has(c.componentSet)) { internalMasters.set(c.componentSet, x); break; }
+        continue;
+      }
       if (isMasterType(x.node) && x.node.component) own(x.node.component, x, e);
       if (x.node.type === 'COMPONENT_SET')
         for (const c of x.node.children ?? []) if (c.componentSet !== undefined) { own(c.componentSet, x, e); break; }
     }
-  return { sessions: entries, byName, authoritative };
+  return { sessions: entries, byName, authoritative, internalMasters };
 }
 
 const viewMemo = new Map();
-export const projectView = (project, work, packages = [], fresh = false) => {
+export const projectView = (project, work, packages = [], fresh = false, { trustCache = false } = {}) => {
   const pkgs = [...(packages ?? [])];
   const key = JSON.stringify([project, work, pkgs]);
   const hit = viewMemo.get(key);
-  if (hit && !fresh && hit.sign === signOf(project, pkgs)) return hit.view;
+  if (hit && !fresh && (trustCache || hit.sign === signOf(project, pkgs))) return hit.view;
   const view = viewOf(project, { work, packages: pkgs });
   viewMemo.set(key, { view, sign: view.sign });
   return view;

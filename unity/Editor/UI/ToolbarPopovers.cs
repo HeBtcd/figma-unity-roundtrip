@@ -117,6 +117,7 @@ namespace F2U
 
         void BuildRules()
         {
+            RoundtripSettings.PruneObsoleteRules();
             AddSectionHeader("Rules", () =>
             {
                 var picked = EditorUtility.OpenFilePanel("Rule Table", RoundtripSettings.Bindings, "json");
@@ -130,16 +131,20 @@ namespace F2U
             {
                 var idx = i;
                 var path = rules[i];
-                var isDefault = RoundtripSettings.SamePath(path, RoundtripSettings.DefaultPairs);
+                if (RoundtripSettings.IsBuiltinDefault(path)) continue;
+                var exists = File.Exists(path);
+                var isLegacy = !exists && RoundtripSettings.IsLegacyTemplatePath(path);
                 var enabled = RoundtripSettings.On(path);
 
                 var row = new VisualElement();
                 row.AddToClassList("f2u-row");
                 row.style.minHeight = NativeUi.RowHeight;
-                row.tooltip = path;
+                row.tooltip = !exists
+                    ? path + (isLegacy ? "\nMissing legacy template (superseded by Built-in Default — safe to remove)" : "\nMissing rule file")
+                    : path;
                 if (!enabled) row.AddToClassList("f2u-row--dim");
 
-                var toggle = new Toggle { value = enabled, tooltip = path };
+                var toggle = new Toggle { value = enabled, tooltip = row.tooltip };
                 toggle.RegisterValueChangedCallback(e =>
                 {
                     RoundtripSettings.SetRuleEnabled(path, e.newValue);
@@ -147,9 +152,11 @@ namespace F2U
                 });
                 row.Add(toggle);
 
-                var nameLbl = new Label(Path.GetFileNameWithoutExtension(path)) { pickingMode = PickingMode.Ignore };
+                var labelText = Path.GetFileNameWithoutExtension(path) + (exists ? "" : " [Missing]");
+                var nameLbl = new Label(labelText) { pickingMode = PickingMode.Ignore };
                 nameLbl.AddToClassList("f2u-name");
                 nameLbl.style.flexGrow = 1f;
+                if (!exists) nameLbl.style.color = new Color(0.95f, 0.45f, 0.35f);
                 row.Add(nameLbl);
 
                 var upBtn = MakeIconTextButton("▲", idx > 0, () =>
@@ -166,16 +173,36 @@ namespace F2U
                 });
                 row.Add(downBtn);
 
-                var rmBtn = MakeIconButton("winbtn_win_close", !isDefault, () =>
+                var rmBtn = MakeIconButton("winbtn_win_close", true, () =>
                 {
                     RoundtripSettings.RemoveRule(path);
                     RefreshAll();
                 });
-                if (isDefault) rmBtn.style.visibility = Visibility.Hidden;
                 row.Add(rmBtn);
 
                 body.Add(row);
             }
+
+            var builtinEnabled = RoundtripSettings.On(RoundtripSettings.BuiltinDefaultId);
+            var builtinRow = new VisualElement();
+            builtinRow.AddToClassList("f2u-row");
+            builtinRow.style.minHeight = NativeUi.RowHeight;
+            builtinRow.tooltip = RoundtripSettings.BuiltinDefaultPath;
+            if (!builtinEnabled) builtinRow.AddToClassList("f2u-row--dim");
+
+            var builtinToggle = new Toggle { value = builtinEnabled, tooltip = RoundtripSettings.BuiltinDefaultPath };
+            builtinToggle.RegisterValueChangedCallback(e =>
+            {
+                RoundtripSettings.SetRuleEnabled(RoundtripSettings.BuiltinDefaultId, e.newValue);
+                RefreshAll();
+            });
+            builtinRow.Add(builtinToggle);
+
+            var builtinLbl = new Label(RoundtripSettings.BuiltinDefaultLabel) { pickingMode = PickingMode.Ignore };
+            builtinLbl.AddToClassList("f2u-name");
+            builtinLbl.style.flexGrow = 1f;
+            builtinRow.Add(builtinLbl);
+            body.Add(builtinRow);
         }
 
         void BuildPaths()
@@ -185,25 +212,22 @@ namespace F2U
             var bindingsField = new TextField("Bindings") { value = RoundtripSettings.Bindings };
             var generatedField = new TextField("Generated") { value = RoundtripSettings.Generated };
             var recordsField = new TextField("Records") { value = RoundtripSettings.Records };
-            var defaultField = new TextField("Default") { value = RoundtripSettings.DefaultPairs };
 
             void CommitPaths()
             {
                 var b = (bindingsField.value ?? "").Trim();
                 var g = (generatedField.value ?? "").Trim();
                 var r = (recordsField.value ?? "").Trim();
-                var d = (defaultField.value ?? "").Trim();
                 if (b == (RoundtripSettings.Bindings ?? "")
                     && g == (RoundtripSettings.Generated ?? "")
-                    && r == (RoundtripSettings.Records ?? "")
-                    && d == (RoundtripSettings.DefaultPairs ?? ""))
+                    && r == (RoundtripSettings.Records ?? ""))
                     return;
 
-                RoundtripSettings.SetPaths(b, g, r, d);
+                RoundtripSettings.SetPaths(b, g, r, RoundtripSettings.DefaultPairs);
                 onChanged?.Invoke();
             }
 
-            foreach (var f in new[] { bindingsField, generatedField, recordsField, defaultField })
+            foreach (var f in new[] { bindingsField, generatedField, recordsField })
             {
                 f.RegisterCallback<FocusOutEvent>(_ => CommitPaths());
                 f.RegisterCallback<KeyDownEvent>(e =>

@@ -44,9 +44,25 @@ namespace F2U
                     }
                 };
             }
-            var all = imported.Concat(deleted).Concat(moved).Concat(movedFrom).ToList();
-            if (all.Any(p => RoundtripSettings.Rules.Contains(p) || RoundtripSettings.IsRecords(p))
-                || RoundtripWindow.held == 0 && all.Any(p => p.StartsWith("Assets/") && (p.EndsWith(".unity") || p.EndsWith(".prefab"))))
+            var all = imported.Concat(deleted).Concat(moved).Concat(movedFrom)
+                .Where(p => !string.IsNullOrEmpty(p))
+                .Select(p => p.Replace('\\', '/'))
+                .Distinct(System.StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            if (all.Count == 0) return;
+
+            Workspace.instance.InvalidatePaths(all);
+            Apply.InvalidateMemberCache(all);
+            Kernel.NotifyPathsInvalidated(all);
+
+            var externalRuleChanged = all.Any(p => RoundtripSettings.Rules.Contains(p));
+            var externalRecordChanged = RoundtripWindow.held == 0
+                && all.Any(p => RoundtripSettings.IsRecords(p) && !Workspace.instance.ConsumeSelfWrite(p));
+            var externalUnityChanged = RoundtripWindow.held == 0
+                && all.Any(p => p.StartsWith("Assets/", System.StringComparison.OrdinalIgnoreCase)
+                    && (p.EndsWith(".unity", System.StringComparison.OrdinalIgnoreCase) || p.EndsWith(".prefab", System.StringComparison.OrdinalIgnoreCase)));
+
+            if (externalRuleChanged || externalRecordChanged || externalUnityChanged)
                 RoundtripWindow.Changed();
         }
     }

@@ -1,0 +1,28 @@
+{
+  "name": "F2U.Editor.Simulator",
+  "rootNamespace": "F2U.SimulatorBridge",
+  "references": [
+    "F2U.Runtime",
+    "F2U.Editor",
+    "HeBtcd.EditorSimulator"
+  ],
+  "includePlatforms": [
+    "Editor"
+  ],
+  "excludePlatforms": [],
+  "allowUnsafeCode": false,
+  "overrideReferences": false,
+  "precompiledReferences": [],
+  "autoReferenced": false,
+  "defineConstraints": [
+    "F2U_EDITOR_SIMULATOR"
+  ],
+  "versionDefines": [
+    {
+      "name": "com.hebtcd.editor-simulator",
+      "expression": "0.1.0",
+      "define": "F2U_EDITOR_SIMULATOR"
+    }
+  ],
+  "noEngineReferences": false
+}

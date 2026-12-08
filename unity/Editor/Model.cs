@@ -1,8 +1,242 @@
+using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 
 namespace F2U
 {
+    static class TypeAddrPure
+    {
+        public static bool TryParse(string addr, out int cls, out string script, out string builtin, out int ordinal)
+        {
+            cls = 0;
+            script = null;
+            builtin = null;
+            ordinal = 0;
+            if (string.IsNullOrEmpty(addr) || !addr.StartsWith("type:", StringComparison.Ordinal))
+                return false;
+
+            var body = addr.Substring(5);
+            var hash = body.IndexOf('#');
+            if (hash >= 0)
+            {
+                var ordStr = body.Substring(hash + 1);
+                if (ordStr.Length == 0 || !int.TryParse(ordStr, NumberStyles.None, CultureInfo.InvariantCulture, out ordinal) || ordinal < 0)
+                    return false;
+                body = body.Substring(0, hash);
+            }
+
+            if (body.StartsWith("builtin:", StringComparison.Ordinal))
+            {
+                var name = body.Substring(8);
+                if (!IsValidBuiltinName(name)) return false;
+                builtin = name;
+                return true;
+            }
+
+            var colon = body.IndexOf(':');
+            if (colon < 0)
+            {
+                return body.Length > 0 && int.TryParse(body, NumberStyles.None, CultureInfo.InvariantCulture, out cls);
+            }
+
+            var clsPart = body.Substring(0, colon);
+            var guidPart = body.Substring(colon + 1);
+            if (clsPart.Length == 0 || !int.TryParse(clsPart, NumberStyles.None, CultureInfo.InvariantCulture, out cls))
+                return false;
+            if (!IsHex32(guidPart)) return false;
+            script = guidPart;
+            return true;
+        }
+
+        public static string Format(int cls, string script = null, string builtin = null, int ordinal = 0)
+        {
+            string baseAddr;
+            if (!string.IsNullOrEmpty(builtin))
+                baseAddr = "type:builtin:" + builtin;
+            else if (cls == 114 && !string.IsNullOrEmpty(script))
+                baseAddr = "type:114:" + script;
+            else if (cls > 0)
+                baseAddr = "type:" + cls.ToString(CultureInfo.InvariantCulture);
+            else
+                return null;
+            return ordinal > 0 ? baseAddr + "#" + ordinal.ToString(CultureInfo.InvariantCulture) : baseAddr;
+        }
+
+        static bool IsHex32(string s)
+        {
+            if (s == null || s.Length != 32) return false;
+            for (var i = 0; i < 32; i++)
+            {
+                var c = s[i];
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+            }
+            return true;
+        }
+
+        static bool IsValidBuiltinName(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return false;
+            var c0 = s[0];
+            if (!((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || c0 == '_')) return false;
+            for (var i = 1; i < s.Length; i++)
+            {
+                var c = s[i];
+                if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '+'))
+                    return false;
+            }
+            return true;
+        }
+    }
+
+    class SwapInfo
+    {
+        public string from, to, toAssetGuid;
+        public bool owned;
+        public int keepCount, dropCount;
+
+        public static SwapInfo Read(object v)
+        {
+            if (!(v is Dictionary<string, object>)) return null;
+            return new SwapInfo
+            {
+                from = v.At("from").Str(),
+                to = v.At("to").Str(),
+                toAssetGuid = v.At("toAssetGuid").Str(),
+                owned = v.At("owned").Flag(),
+                keepCount = v.At("keepCount").Int(),
+                dropCount = v.At("dropCount").Int(),
+            };
+        }
+    }
+
+    class SwapPlan
+    {
+        public string seed, target, from, to, toAssetGuid;
+        public bool owned;
+        public List<object> keepOverrides = new List<object>();
+        public List<object> dropOverrides = new List<object>();
+
+        public static SwapPlan Read(object v)
+        {
+            if (!(v is Dictionary<string, object>)) return null;
+            return new SwapPlan
+            {
+                seed = v.At("seed").Str(),
+                target = v.At("target").Str(),
+                from = v.At("from").Str(),
+                to = v.At("to").Str(),
+                toAssetGuid = v.At("toAssetGuid").Str(),
+                owned = v.At("owned") == null || v.At("owned").Flag(),
+                keepOverrides = v.At("keepOverrides").Arr(),
+                dropOverrides = v.At("dropOverrides").Arr(),
+            };
+        }
+    }
+
+    class SuppressedEntry
+    {
+        public string kind, source, attr, target, tattr, by, reason;
+        public int rank, winnerRank;
+
+        public static SuppressedEntry Read(object v)
+        {
+            if (!(v is Dictionary<string, object>)) return null;
+            var byVal = v.At("by");
+            string byStr = byVal as string;
+            if (byStr == null && byVal is List<object> byList)
+                byStr = string.Join(", ", byList.Select(x => x is string s ? s : Json.Write(x)));
+            return new SuppressedEntry
+            {
+                kind = v.At("kind").Str(),
+                source = v.At("source").Str(),
+                attr = v.At("attr").Str(),
+                target = v.At("target").Str(),
+                tattr = v.At("tattr").Str(),
+                by = byStr,
+                reason = v.At("reason").Str(),
+                rank = v.At("rank").Int(),
+                winnerRank = v.At("winnerRank").Int(),
+            };
+        }
+    }
+
+    class WrittenOverride
+    {
+        public string source, target, property;
+
+        public List<string> ToTuple() => new List<string> { source ?? "", target ?? "", property ?? "" };
+
+        public static WrittenOverride Read(object v)
+        {
+            if (v is List<object> arr && arr.Count >= 3)
+            {
+                return new WrittenOverride
+                {
+                    source = arr[0].Str() ?? "",
+                    target = arr[1].Str() ?? "",
+                    property = arr[2].Str() ?? "",
+                };
+            }
+            if (v is Dictionary<string, object>)
+            {
+                return new WrittenOverride
+                {
+                    source = v.At("source").Str() ?? "",
+                    target = v.At("target").Str() ?? "",
+                    property = v.At("property").Str() ?? v.At("prop").Str() ?? "",
+                };
+            }
+            return null;
+        }
+    }
+
+    class TargetOp
+    {
+        public string kind;
+        public string seed, key, name, parent, after, unity, template;
+        public string target, from, to, toAssetGuid;
+        public int siblingIndex;
+        public string property, source, field;
+        public object value;
+        public List<object> box, declared, components, places;
+        public List<object> keepOverrides, dropOverrides;
+        public WrittenOverride recordWritten, consumeWritten;
+
+        public static TargetOp Read(object v)
+        {
+            if (!(v is Dictionary<string, object>)) return null;
+            return new TargetOp
+            {
+                kind = v.At("kind").Str(),
+                seed = v.At("seed").Str(),
+                key = v.At("key").Str(),
+                name = v.At("name").Str(),
+                parent = v.At("parent").Str(),
+                after = v.At("after").Str(),
+                unity = v.At("unity").Str(),
+                template = v.At("template").Str(),
+                target = v.At("target").Str(),
+                from = v.At("from").Str(),
+                to = v.At("to").Str(),
+                toAssetGuid = v.At("toAssetGuid").Str(),
+                siblingIndex = v.At("siblingIndex").Int(),
+                property = v.At("property").Str(),
+                source = v.At("source").Str(),
+                field = v.At("field").Str(),
+                value = v.At("value"),
+                box = v.At("box") as List<object>,
+                declared = v.At("declared") as List<object>,
+                components = v.At("components") as List<object>,
+                places = v.At("places") as List<object>,
+                keepOverrides = v.At("keepOverrides") as List<object>,
+                dropOverrides = v.At("dropOverrides") as List<object>,
+                recordWritten = WrittenOverride.Read(v.At("recordWritten")),
+                consumeWritten = WrittenOverride.Read(v.At("consumeWritten")),
+            };
+        }
+    }
+
     class Sketch
     {
         public float w, h;
@@ -38,6 +272,10 @@ namespace F2U
     class TreeNode
     {
         public string id, key, name, type, parent, state, unity, frame, skip, role;
+        public string pass, corrKind;
+        public SwapInfo swap;
+        public bool isInternal;
+        public int overrideCount, faultCount, suppressedCount;
         public List<object> pair;
         public int depth;
         public bool visible = true;
@@ -66,6 +304,13 @@ namespace F2U
                     unity = v.At("unity").Str(),
                     skip = v.At("skip").Str(),
                     role = v.At("role").Str(),
+                    pass = v.At("pass").Str(),
+                    corrKind = v.At("corrKind").Str(),
+                    swap = SwapInfo.Read(v.At("swap")),
+                    isInternal = v.At("internal").Flag(),
+                    overrideCount = v.At("overrideCount").Int(),
+                    faultCount = v.At("faultCount").Int(),
+                    suppressedCount = v.At("suppressedCount").Int(),
                     pair = v.At("pair") as List<object>,
                     depth = v.At("depth").Int(),
                     visible = v.At("visible").Flag(),
@@ -118,11 +363,12 @@ namespace F2U
 
     class Field
     {
-        public string path, kind, section, label;
+        public string path, kind, section, label, overrideSource, displayValue;
         public int sectionOrder;
         public object value;
         public List<Leaf> pairs = new List<Leaf>();
-        public List<(string key, List<List<object>> rows)> refs = new List<(string, List<List<object>>)>();
+        public List<SuppressedEntry> suppressed = new List<SuppressedEntry>();
+        public List<(string key, string label, List<List<object>> rows)> refs = new List<(string, string, List<List<object>>)>();
 
         public static List<Field> ReadAll(object answer) => answer.At("fields").Arr().ConvertAll(f => new Field
         {
@@ -130,6 +376,8 @@ namespace F2U
             kind = f.At("kind").Str(),
             section = f.At("section").Str() ?? "Other",
             label = f.At("label").Str() ?? f.At("path").Str(),
+            overrideSource = f.At("overrideSource").Str(),
+            displayValue = f.At("displayValue").Str(),
             sectionOrder = f.At("sectionOrder") == null ? 99 : f.At("sectionOrder").Int(),
             value = f.At("value"),
             pairs = f.At("pairs").Arr().ConvertAll(p => new Leaf
@@ -137,8 +385,10 @@ namespace F2U
                 pair = new List<object> { p.At("key"), f.At("path"), p.At("unity"), p.At("property") },
                 declared = p.At("declared") as List<object>,
                 value = p.At("value"),
+                clear = p.At("clear").Flag(),
             }),
-            refs = f.At("refs").Arr().ConvertAll(r => (r.At("key").Str(), r.At("rows").Arr().ConvertAll(x => x.Arr()))),
+            suppressed = f.At("suppressed").Arr().Select(SuppressedEntry.Read).Where(x => x != null).ToList(),
+            refs = f.At("refs").Arr().ConvertAll(r => (r.At("key").Str(), r.At("label").Str(), r.At("rows").Arr().ConvertAll(x => x.Arr()))),
         });
     }
 
@@ -148,6 +398,7 @@ namespace F2U
     {
         public bool typeRule { get; set; }
         public bool driven { get; set; }
+        public string drivenReason { get; set; }
         public bool matches { get; set; }
         public LeafFault fault { get; set; }
         public string detail { get; set; }
@@ -185,6 +436,7 @@ namespace F2U
         public string type, field, property;
         public object value;
         public List<object> box;
+        public bool clear;
 
         public static PreviewLeaf Read(object v) => new PreviewLeaf
         {
@@ -194,6 +446,7 @@ namespace F2U
             property = v.At("property").Str(),
             value = v.At("value"),
             box = v.At("box") as List<object>,
+            clear = v.At("clear").Flag(),
         };
     }
 
@@ -204,6 +457,9 @@ namespace F2U
         public bool skipped;
         public List<object> added = new List<object>();
         public List<PreviewLeaf> leaves = new List<PreviewLeaf>();
+        public List<TargetOp> ops = new List<TargetOp>();
+        public List<SwapPlan> replaces = new List<SwapPlan>();
+        public List<SuppressedEntry> suppressed = new List<SuppressedEntry>();
 
         public static PreviewAnswer Read(Dictionary<string, object> answer) => new PreviewAnswer
         {
@@ -213,6 +469,9 @@ namespace F2U
             skipped = answer.At("skipped").Flag(),
             added = answer.At("added").Arr(),
             leaves = answer.At("leaves").Arr().ConvertAll(PreviewLeaf.Read),
+            ops = answer.At("ops").Arr().Select(TargetOp.Read).Where(x => x != null).ToList(),
+            replaces = answer.At("replaces").Arr().Select(SwapPlan.Read).Where(x => x != null).ToList(),
+            suppressed = answer.At("suppressed").Arr().Select(SuppressedEntry.Read).Where(x => x != null).ToList(),
         };
     }
 
@@ -245,6 +504,16 @@ namespace F2U
             ["duplicate"] = "two objects share one id; neither is used",
             ["malformed"] = "input that is not well-formed was ignored",
             ["unencodable"] = "the Figma value has no Unity encoding (e.g. no font row); not written",
+            ["claimed"] = "the Unity property is locked/driven by a Unity component (e.g. LayoutGroup or TMP AutoSizing); not written",
+            ["unowned"] = "a general rule targets an object not owned by this sync; not written",
+            ["inherited"] = "the Figma value is inherited from the master component and matches the prefab source; left untouched",
+            ["shadowed"] = "a more specific or higher-priority rule took precedence at this property",
+            ["unpaired"] = "a rule matched a Figma node that has no paired Unity object; not written",
+            ["non-owned-swap"] = "instance component changed, but the paired Unity object is not owned by this sync; swap requires explicit action",
+            ["gen-spec-only"] = "a general key rule attempted a spec-only action (pair/none/place/pass); ignored",
+            ["missing-fact"] = "the Figma node does not carry a value for the field named by this rule",
+            ["shadowed-archetype"] = "a higher-rank component type or custom prefab replaced this generic template layer; generic writes were suppressed",
+            ["sealed"] = "inside a bound prefab; absorbed by the prefab's own implementation",
         };
 
         public static string Of(Dictionary<string, object> answer, string command)
@@ -261,6 +530,21 @@ namespace F2U
                 return "  " + g.Key + " x" + g.Count() + meaning + (where.Count > 0 ? " (" + string.Join(", ", where) + more + ")" : "");
             });
             return "Roundtrip " + command + ": " + faults.Count + " fault(s)\n" + string.Join("\n", lines);
+        }
+
+        public static string SuppressedSummary(IReadOnlyList<SuppressedEntry> suppressed, string command)
+        {
+            if (suppressed == null || suppressed.Count == 0) return null;
+            var groups = suppressed.GroupBy(x => x.kind ?? "?").OrderByDescending(g => g.Count()).ThenBy(g => g.Key);
+            var lines = groups.Select(g =>
+            {
+                var where = g.Select(x => string.IsNullOrEmpty(x.tattr) ? (x.source ?? x.target) : ((x.source ?? x.target) + "->" + x.tattr))
+                    .Where(x => !string.IsNullOrEmpty(x)).Distinct().Take(3).ToList();
+                var more = g.Count() > where.Count ? ", ..." : "";
+                var meaning = Meaning.TryGetValue(g.Key, out var m) ? " - " + m : "";
+                return "  " + g.Key + " x" + g.Count() + meaning + (where.Count > 0 ? " (" + string.Join(", ", where) + more + ")" : "");
+            });
+            return "Roundtrip " + command + ": " + suppressed.Count + " suppressed\n" + string.Join("\n", lines);
         }
     }
 }

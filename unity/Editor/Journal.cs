@@ -12,6 +12,8 @@ namespace F2U
         public string path;
         public string beforeKey, afterKey;
         public bool beforeNull, afterNull;
+        [NonSerialized] string beforeText, afterText;
+        [NonSerialized] bool beforeBuffered, afterBuffered;
         public List<GameObject> made;
         public List<string> ids;
         public List<string> assets;
@@ -19,27 +21,45 @@ namespace F2U
         public void SetBefore(string text)
         {
             beforeNull = text == null;
-            beforeKey = text == null ? null : TextCache.Store(text);
+            beforeText = text;
+            beforeBuffered = text != null;
+            beforeKey = null;
         }
 
         public void SetAfter(string text)
         {
             afterNull = text == null;
-            afterKey = text == null ? null : TextCache.Store(text);
+            afterText = text;
+            afterBuffered = text != null;
+            afterKey = null;
         }
 
         public string BeforeText()
         {
             if (beforeNull) return null;
+            if (beforeBuffered) return beforeText;
             if (string.IsNullOrEmpty(beforeKey)) throw new InvalidOperationException("Missing before cache key for " + path);
-            return TextCache.Read(beforeKey, "before state for " + path);
+            beforeText = TextCache.Read(beforeKey, "before state for " + path);
+            beforeBuffered = true;
+            return beforeText;
         }
 
         public string AfterText()
         {
             if (afterNull) return null;
+            if (afterBuffered) return afterText;
             if (string.IsNullOrEmpty(afterKey)) throw new InvalidOperationException("Missing after cache key for " + path);
-            return TextCache.Read(afterKey, "after state for " + path);
+            afterText = TextCache.Read(afterKey, "after state for " + path);
+            afterBuffered = true;
+            return afterText;
+        }
+
+        public void FlushToCache()
+        {
+            if (!beforeNull && beforeBuffered && string.IsNullOrEmpty(beforeKey))
+                beforeKey = TextCache.Store(beforeText);
+            if (!afterNull && afterBuffered && string.IsNullOrEmpty(afterKey))
+                afterKey = TextCache.Store(afterText);
         }
 
         public void AddCacheKeys(HashSet<string> keys)

@@ -7,11 +7,13 @@ namespace F2U
 {
     static class Json
     {
+        const int MaxDepth = 128;
+
         public static object Parse(string text)
         {
             if (text == null) throw new FormatException("json: null input");
             var i = 0;
-            var value = Value(text, ref i);
+            var value = Value(text, ref i, 0);
             Space(text, ref i);
             if (i != text.Length) throw new FormatException("json: trailing characters at " + i);
             return value;
@@ -38,13 +40,14 @@ namespace F2U
             while (i < s.Length && char.IsWhiteSpace(s[i])) i++;
         }
 
-        static object Value(string s, ref int i)
+        static object Value(string s, ref int i, int depth)
         {
+            if (depth > MaxDepth) throw new FormatException("json: nesting too deep");
             Space(s, ref i);
             if (i >= s.Length) throw new FormatException("json: unexpected end");
             var c = s[i];
-            if (c == '{') return Object(s, ref i);
-            if (c == '[') return Array(s, ref i);
+            if (c == '{') return Object(s, ref i, depth + 1);
+            if (c == '[') return Array(s, ref i, depth + 1);
             if (c == '"') return String(s, ref i);
             if (Word(s, ref i, "true")) return true;
             if (Word(s, ref i, "false")) return false;
@@ -89,13 +92,33 @@ namespace F2U
 
         static string String(string s, ref int i)
         {
-            var sb = new StringBuilder();
             if (i >= s.Length || s[i] != '"') throw new FormatException("json: expected string at " + i);
             i++;
+            var start = i;
+            while (i < s.Length)
+            {
+                var c = s[i];
+                if (c == '"')
+                {
+                    var plain = s.Substring(start, i - start);
+                    i++;
+                    return plain;
+                }
+                if (c == '\\') break;
+                if (c < ' ') throw new FormatException("json: unescaped control character at " + i);
+                i++;
+            }
+            var sb = new StringBuilder();
+            if (i > start) sb.Append(s, start, i - start);
             while (i < s.Length && s[i] != '"')
             {
                 var c = s[i++];
-                if (c != '\\') { sb.Append(c); continue; }
+                if (c != '\\')
+                {
+                    if (c < ' ') throw new FormatException("json: unescaped control character at " + (i - 1));
+                    sb.Append(c);
+                    continue;
+                }
                 if (i >= s.Length) throw new FormatException("json: unterminated escape");
                 c = s[i++];
                 switch (c)
@@ -123,7 +146,7 @@ namespace F2U
             return sb.ToString();
         }
 
-        static List<object> Array(string s, ref int i)
+        static List<object> Array(string s, ref int i, int depth)
         {
             var list = new List<object>();
             i++;
@@ -132,7 +155,7 @@ namespace F2U
             if (s[i] == ']') { i++; return list; }
             while (true)
             {
-                list.Add(Value(s, ref i));
+                list.Add(Value(s, ref i, depth));
                 Space(s, ref i);
                 if (i >= s.Length) throw new FormatException("json: unterminated array");
                 if (s[i] == ']') { i++; return list; }
@@ -141,7 +164,7 @@ namespace F2U
             }
         }
 
-        static Dictionary<string, object> Object(string s, ref int i)
+        static Dictionary<string, object> Object(string s, ref int i, int depth)
         {
             var map = new Dictionary<string, object>();
             i++;
@@ -156,7 +179,7 @@ namespace F2U
                 Space(s, ref i);
                 if (i >= s.Length || s[i] != ':') throw new FormatException("json: expected ':' at " + i);
                 i++;
-                map[key] = Value(s, ref i);
+                map[key] = Value(s, ref i, depth);
                 Space(s, ref i);
                 if (i >= s.Length) throw new FormatException("json: unterminated object");
                 if (s[i] == '}') { i++; return map; }
@@ -180,14 +203,27 @@ namespace F2U
                     break;
                 case IDictionary<string, object> map:
                     sb.Append('{');
-                    var first = true;
-                    foreach (var kv in map)
+                    if (map.Count <= 1)
                     {
-                        if (!first) sb.Append(',');
-                        first = false;
-                        Quote(sb, kv.Key);
-                        sb.Append(':');
-                        Write(sb, kv.Value);
+                        foreach (var kv in map)
+                        {
+                            Quote(sb, kv.Key);
+                            sb.Append(':');
+                            Write(sb, kv.Value);
+                        }
+                    }
+                    else
+                    {
+                        var keys = new string[map.Count];
+                        map.Keys.CopyTo(keys, 0);
+                        System.Array.Sort(keys, StringComparer.Ordinal);
+                        for (var k = 0; k < keys.Length; k++)
+                        {
+                            if (k > 0) sb.Append(',');
+                            Quote(sb, keys[k]);
+                            sb.Append(':');
+                            Write(sb, map[keys[k]]);
+                        }
                     }
                     sb.Append('}');
                     break;

@@ -138,19 +138,61 @@ namespace F2U
         public static bool DeadGid(string gid) =>
             gid != null && gid.StartsWith("GlobalObjectId_V1-") && gid.Contains("-00000000000000000000000000000000-");
 
+        static readonly Dictionary<string, (long stamp, Dictionary<string, Object> map)> MemberMapsByGuid =
+            new Dictionary<string, (long, Dictionary<string, Object>)>(System.StringComparer.Ordinal);
+        static bool memberMapHooksRegistered;
+
+        static void ClearMemberMapCache() => MemberMapsByGuid.Clear();
+
+        public static void InvalidateMemberCache(IEnumerable<string> paths)
+        {
+            if (paths == null || MemberMapsByGuid.Count == 0) return;
+            foreach (var p in paths)
+            {
+                if (string.IsNullOrEmpty(p) || !p.EndsWith(".prefab", System.StringComparison.OrdinalIgnoreCase)) continue;
+                var guid = AssetDatabase.AssetPathToGUID(p);
+                if (!string.IsNullOrEmpty(guid)) MemberMapsByGuid.Remove(guid);
+            }
+        }
+
         static Dictionary<string, Object> MemberMap(string guid)
         {
-            var map = new Dictionary<string, Object>();
             var path = AssetDatabase.GUIDToAssetPath(guid);
-            var root = path != null && path.EndsWith(".prefab") ? AssetDatabase.LoadAssetAtPath<GameObject>(path) : null;
+            if (string.IsNullOrEmpty(path) || !path.EndsWith(".prefab", System.StringComparison.OrdinalIgnoreCase))
+                return new Dictionary<string, Object>();
+
+            long stamp = 0;
+            try { if (System.IO.File.Exists(path)) stamp = System.IO.File.GetLastWriteTimeUtc(path).Ticks; }
+            catch { }
+
+            if (stamp != 0 && MemberMapsByGuid.TryGetValue(guid, out var cached) && cached.stamp == stamp)
+                return cached.map;
+
+            var map = new Dictionary<string, Object>();
+            var root = AssetDatabase.LoadAssetAtPath<GameObject>(path);
             if (root == null) return map;
-            foreach (var o in Parts(root))
+
+            var parts = Parts(root).ToArray();
+            if (parts.Length > 0)
             {
-                var id = GlobalObjectId.GetGlobalObjectIdSlow(o);
-                if (id.identifierType != 1 || id.targetPrefabId == 0) continue;
-                map[$"{id.targetObjectId}/{id.targetPrefabId}"] = o;
-                map[$"f{Fold(id.targetPrefabId, id.targetObjectId)}"] = o;
+                var ids = new GlobalObjectId[parts.Length];
+                GlobalObjectId.GetGlobalObjectIdsSlow(parts, ids);
+                for (var i = 0; i < parts.Length; i++)
+                {
+                    var id = ids[i];
+                    if (id.identifierType != 1 || id.targetPrefabId == 0) continue;
+                    var o = parts[i];
+                    map[$"{id.targetObjectId}/{id.targetPrefabId}"] = o;
+                    map[$"f{Fold(id.targetPrefabId, id.targetObjectId)}"] = o;
+                }
             }
+
+            if (!memberMapHooksRegistered)
+            {
+                memberMapHooksRegistered = true;
+                AssemblyReloadEvents.beforeAssemblyReload += ClearMemberMapCache;
+            }
+            if (stamp != 0) MemberMapsByGuid[guid] = (stamp, map);
             return map;
         }
 
@@ -200,6 +242,11 @@ namespace F2U
             var out_ = new Dictionary<string, object>();
             foreach (var kv in resolved)
             {
+                if (kv.Value == null)
+                {
+                    out_[kv.Key] = null;
+                    continue;
+                }
                 var go = kv.Value as GameObject ?? (kv.Value as Component)?.gameObject;
                 var parent = go != null && go.transform.parent != null ? go.transform.parent.gameObject : null;
                 var fact = new Dictionary<string, object> { ["parent"] = Gid(parent) };
@@ -207,24 +254,165 @@ namespace F2U
                 var asset = outer != null ? PrefabUtility.GetPrefabAssetPathOfNearestInstanceRoot(outer) : null;
                 if (!string.IsNullOrEmpty(asset)) fact["source"] = AssetDatabase.AssetPathToGUID(asset);
                 if (go != null)
-                    fact["comps"] = go.GetComponents<Component>()
-                        .Where(c => c != null)
-                        .Select(c =>
+                {
+                    fact["name"] = go.name;
+                    fact["active"] = go.activeSelf;
+                    fact["siblingIndex"] = (double)go.transform.GetSiblingIndex();
+
+                    var isPartOfPrefab = PrefabUtility.IsPartOfPrefabInstance(go);
+                    string prefabKind;
+                    if (!isPartOfPrefab) prefabKind = "plain";
+                    else if (PrefabUtility.IsAddedGameObjectOverride(go)) prefabKind = "added-in-prefab";
+                    else if (PrefabUtility.IsAnyPrefabInstanceRoot(go)) prefabKind = "prefab-root";
+                    else prefabKind = "prefab-member";
+
+                    var nearestRoot = isPartOfPrefab ? PrefabUtility.GetNearestPrefabInstanceRoot(go) : null;
+                    var nearestPath = nearestRoot != null ? PrefabUtility.GetPrefabAssetPathOfNearestInstanceRoot(nearestRoot) : null;
+                    var nearestGuid = !string.IsNullOrEmpty(nearestPath) ? AssetDatabase.AssetPathToGUID(nearestPath) : null;
+
+                    var goSrcChain = SourceChain(go);
+                    fact["prefab"] = new Dictionary<string, object>
+                    {
+                        ["kind"] = prefabKind,
+                        ["instRoot"] = nearestRoot != null ? Gid(nearestRoot) : null,
+                        ["assetGuid"] = nearestGuid,
+                        ["srcChain"] = goSrcChain.Select(Gid).Where(g => !string.IsNullOrEmpty(g)).Cast<object>().ToList(),
+                    };
+
+                    var sourceTargets = new HashSet<Object>(goSrcChain);
+                    var rawComps = go.GetComponents<Component>();
+                    var typeOrdinals = new Dictionary<string, int>(System.StringComparer.Ordinal);
+                    var compsList = new List<object>();
+                    var claimsList = new List<object>();
+
+                    AppendClaims(go, claimsList);
+                    foreach (var c in rawComps)
+                    {
+                        if (c == null) continue;
+                        var cid = GlobalObjectId.GetGlobalObjectIdSlow(c);
+                        var objId = cid.identifierType == 1 && cid.targetPrefabId != 0
+                            ? Fold(cid.targetPrefabId, cid.targetObjectId)
+                            : cid.targetObjectId;
+                        var scriptGuid = c is MonoBehaviour mb
+                            ? (AssetDatabase.TryGetGUIDAndLocalFileIdentifier(MonoScript.FromMonoBehaviour(mb), out var sg, out long _) ? sg : null)
+                            : null;
+                        var baseType = TypeAddr(c.GetType(), scriptGuid);
+                        var ordKey = baseType ?? c.GetType().FullName ?? c.GetType().Name;
+                        typeOrdinals.TryGetValue(ordKey, out var ordinal);
+                        typeOrdinals[ordKey] = ordinal + 1;
+
+                        var cSrcChain = SourceChain(c);
+                        foreach (var cs in cSrcChain) sourceTargets.Add(cs);
+                        var cSrc = cSrcChain.Count > 0 ? cSrcChain[0] : null;
+
+                        compsList.Add(new Dictionary<string, object>
                         {
-                            var cid = GlobalObjectId.GetGlobalObjectIdSlow(c);
-                            var objId = cid.identifierType == 1 && cid.targetPrefabId != 0
-                                ? Fold(cid.targetPrefabId, cid.targetObjectId)
-                                : cid.targetObjectId;
-                            return new Dictionary<string, object>
+                            ["cls"] = (double)ClassIdOf(c.GetType()),
+                            ["type"] = baseType,
+                            ["object"] = objId.ToString(CultureInfo.InvariantCulture),
+                            ["gid"] = Gid(c),
+                            ["script"] = scriptGuid,
+                            ["ordinal"] = (double)ordinal,
+                            ["added"] = isPartOfPrefab && PrefabUtility.IsAddedComponentOverride(c),
+                            ["srcId"] = cSrc != null ? Gid(cSrc) : null,
+                        });
+                        AppendClaims(c, claimsList);
+                    }
+                    fact["comps"] = compsList;
+                    if (claimsList.Count > 0) fact["claims"] = claimsList;
+
+                    if (isPartOfPrefab && PrefabUtility.IsAnyPrefabInstanceRoot(go))
+                    {
+                        var removedGos = PrefabUtility.GetRemovedGameObjects(go);
+                        if (removedGos != null && removedGos.Count > 0)
+                        {
+                            var list = removedGos
+                                .Where(r => r != null && r.assetGameObject != null)
+                                .Select(r => (object)Gid(r.assetGameObject))
+                                .Where(g => g != null)
+                                .ToList();
+                            if (list.Count > 0) fact["removedGOs"] = list;
+                        }
+                        var removedComps = PrefabUtility.GetRemovedComponents(go);
+                        if (removedComps != null && removedComps.Count > 0)
+                        {
+                            var list = removedComps
+                                .Where(r => r != null && r.assetComponent != null)
+                                .Select(r => (object)Gid(r.assetComponent))
+                                .Where(g => g != null)
+                                .ToList();
+                            if (list.Count > 0) fact["removedComps"] = list;
+                        }
+                    }
+
+                    if (isPartOfPrefab && sourceTargets.Count > 0)
+                    {
+                        var mods = PrefabUtility.GetPropertyModifications(go);
+                        if (mods != null && mods.Length > 0)
+                        {
+                            var modKeys = new List<object>();
+                            foreach (var m in mods)
                             {
-                                ["cls"] = (double)ClassIdOf(c.GetType()),
-                                ["object"] = objId.ToString(CultureInfo.InvariantCulture),
-                                ["script"] = c is MonoBehaviour mb ? AssetDatabase.TryGetGUIDAndLocalFileIdentifier(MonoScript.FromMonoBehaviour(mb), out var sg, out long _) ? sg : null : null,
-                            };
-                        }).Cast<object>().ToList();
+                                if (m == null || m.target == null || !sourceTargets.Contains(m.target)) continue;
+                                var tgtGid = Gid(m.target);
+                                if (string.IsNullOrEmpty(tgtGid)) continue;
+                                modKeys.Add(new Dictionary<string, object>
+                                {
+                                    ["target"] = tgtGid,
+                                    ["prop"] = m.propertyPath ?? "",
+                                });
+                            }
+                            if (modKeys.Count > 0) fact["modKeys"] = modKeys;
+                        }
+                    }
+
+                    if (go.transform is RectTransform rt)
+                    {
+                        var r = rt.rect;
+                        fact["rect"] = new Dictionary<string, object>
+                        {
+                            ["anchorMin"] = new List<object> { (double)rt.anchorMin.x, (double)rt.anchorMin.y },
+                            ["anchorMax"] = new List<object> { (double)rt.anchorMax.x, (double)rt.anchorMax.y },
+                            ["pivot"] = new List<object> { (double)rt.pivot.x, (double)rt.pivot.y },
+                            ["rect"] = new List<object> { (double)r.x, (double)r.y, (double)r.width, (double)r.height },
+                        };
+                    }
+                }
                 out_[kv.Key] = fact;
             }
             return out_;
+        }
+
+        static List<Object> SourceChain(Object o)
+        {
+            var chain = new List<Object>();
+            var seen = new HashSet<Object>();
+            var cur = o;
+            for (var depth = 0; depth < 16 && cur != null; depth++)
+            {
+                var next = PrefabUtility.GetCorrespondingObjectFromSource(cur);
+                if (next == null || !seen.Add(next)) break;
+                chain.Add(next);
+                cur = next;
+            }
+            return chain;
+        }
+
+        static void AppendClaims(Object part, List<object> claimsList)
+        {
+            var locks = RoundtripCompanions.CollectLocksWithReason(part, null);
+            if (locks.Count == 0) return;
+            var gid = Gid(part);
+            if (string.IsNullOrEmpty(gid)) return;
+            foreach (var (prop, reason) in locks)
+            {
+                claimsList.Add(new Dictionary<string, object>
+                {
+                    ["target"] = gid,
+                    ["prop"] = prop,
+                    ["reason"] = reason,
+                });
+            }
         }
 
         public static bool Named(string gid) => gid != null && !gid.Contains("-00000000000000000000000000000000-");
@@ -234,13 +422,53 @@ namespace F2U
             switch (p.propertyType)
             {
                 case SerializedPropertyType.Float: return (double)p.floatValue;
-                case SerializedPropertyType.Integer: case SerializedPropertyType.LayerMask: return (double)p.longValue;
-                case SerializedPropertyType.Enum: return (double)p.intValue;
+                case SerializedPropertyType.Integer:
+                case SerializedPropertyType.LayerMask: return (double)p.longValue;
+                case SerializedPropertyType.Enum:
+                case SerializedPropertyType.Character: return (double)p.intValue;
                 case SerializedPropertyType.Boolean: return p.boolValue ? 1.0 : 0.0;
                 case SerializedPropertyType.String: return p.stringValue;
                 case SerializedPropertyType.Color:
                     var c = p.colorValue;
                     return new Dictionary<string, object> { ["r"] = (double)c.r, ["g"] = (double)c.g, ["b"] = (double)c.b, ["a"] = (double)c.a };
+                case SerializedPropertyType.Vector2:
+                    var v2 = p.vector2Value;
+                    return new Dictionary<string, object> { ["x"] = (double)v2.x, ["y"] = (double)v2.y };
+                case SerializedPropertyType.Vector3:
+                    var v3 = p.vector3Value;
+                    return new Dictionary<string, object> { ["x"] = (double)v3.x, ["y"] = (double)v3.y, ["z"] = (double)v3.z };
+                case SerializedPropertyType.Vector4:
+                    var v4 = p.vector4Value;
+                    return new Dictionary<string, object> { ["x"] = (double)v4.x, ["y"] = (double)v4.y, ["z"] = (double)v4.z, ["w"] = (double)v4.w };
+                case SerializedPropertyType.Quaternion:
+                    var q = p.quaternionValue;
+                    return new Dictionary<string, object> { ["x"] = (double)q.x, ["y"] = (double)q.y, ["z"] = (double)q.z, ["w"] = (double)q.w };
+                case SerializedPropertyType.Rect:
+                    var r = p.rectValue;
+                    return new Dictionary<string, object> { ["x"] = (double)r.x, ["y"] = (double)r.y, ["width"] = (double)r.width, ["height"] = (double)r.height };
+                case SerializedPropertyType.Bounds:
+                    var b = p.boundsValue;
+                    return new Dictionary<string, object>
+                    {
+                        ["center"] = new Dictionary<string, object> { ["x"] = (double)b.center.x, ["y"] = (double)b.center.y, ["z"] = (double)b.center.z },
+                        ["size"] = new Dictionary<string, object> { ["x"] = (double)b.size.x, ["y"] = (double)b.size.y, ["z"] = (double)b.size.z },
+                    };
+                case SerializedPropertyType.Vector2Int:
+                    var v2i = p.vector2IntValue;
+                    return new Dictionary<string, object> { ["x"] = (double)v2i.x, ["y"] = (double)v2i.y };
+                case SerializedPropertyType.Vector3Int:
+                    var v3i = p.vector3IntValue;
+                    return new Dictionary<string, object> { ["x"] = (double)v3i.x, ["y"] = (double)v3i.y, ["z"] = (double)v3i.z };
+                case SerializedPropertyType.RectInt:
+                    var ri = p.rectIntValue;
+                    return new Dictionary<string, object> { ["x"] = (double)ri.x, ["y"] = (double)ri.y, ["width"] = (double)ri.width, ["height"] = (double)ri.height };
+                case SerializedPropertyType.BoundsInt:
+                    var bi = p.boundsIntValue;
+                    return new Dictionary<string, object>
+                    {
+                        ["position"] = new Dictionary<string, object> { ["x"] = (double)bi.position.x, ["y"] = (double)bi.position.y, ["z"] = (double)bi.position.z },
+                        ["size"] = new Dictionary<string, object> { ["x"] = (double)bi.size.x, ["y"] = (double)bi.size.y, ["z"] = (double)bi.size.z },
+                    };
                 case SerializedPropertyType.ObjectReference:
                     var o = p.objectReferenceValue;
                     if (o == null) return new Dictionary<string, object> { ["$ref"] = "0" };
@@ -257,13 +485,15 @@ namespace F2U
             }
             if (!p.hasChildren) return null;
             var d = new Dictionary<string, object>();
+            var depth = p.depth;
             var it = p.Copy();
             var end = p.GetEndProperty();
-            if (it.NextVisible(true))
+            if (it.Next(true))
                 while (!SerializedProperty.EqualContents(it, end))
                 {
-                    d[it.name] = Read(it);
-                    if (!it.NextVisible(false)) break;
+                    if (it.depth == depth + 1)
+                        d[it.name] = Read(it);
+                    if (!it.Next(false)) break;
                 }
             return d;
         }
@@ -343,13 +573,74 @@ namespace F2U
             switch (p.propertyType)
             {
                 case SerializedPropertyType.Float: p.floatValue = (float)Num(v); return true;
-                case SerializedPropertyType.Integer: case SerializedPropertyType.LayerMask: p.longValue = (long)System.Math.Round(Num(v)); return true;
-                case SerializedPropertyType.Enum: p.intValue = (int)System.Math.Round(Num(v)); return true;
+                case SerializedPropertyType.Integer:
+                case SerializedPropertyType.LayerMask: p.longValue = (long)System.Math.Round(Num(v)); return true;
+                case SerializedPropertyType.Enum:
+                case SerializedPropertyType.Character: p.intValue = (int)System.Math.Round(Num(v)); return true;
                 case SerializedPropertyType.Boolean: p.boolValue = v is bool b ? b : Num(v) != 0; return true;
                 case SerializedPropertyType.String: p.stringValue = v as string ?? ""; return true;
                 case SerializedPropertyType.Color:
                     var c = p.colorValue;
                     p.colorValue = new Color(Part(v, "r", c.r), Part(v, "g", c.g), Part(v, "b", c.b), Part(v, "a", c.a));
+                    return true;
+                case SerializedPropertyType.Vector2:
+                    var v2 = p.vector2Value;
+                    p.vector2Value = new Vector2(Part(v, "x", v2.x), Part(v, "y", v2.y));
+                    return true;
+                case SerializedPropertyType.Vector3:
+                    var v3 = p.vector3Value;
+                    p.vector3Value = new Vector3(Part(v, "x", v3.x), Part(v, "y", v3.y), Part(v, "z", v3.z));
+                    return true;
+                case SerializedPropertyType.Vector4:
+                    var v4 = p.vector4Value;
+                    p.vector4Value = new Vector4(Part(v, "x", v4.x), Part(v, "y", v4.y), Part(v, "z", v4.z), Part(v, "w", v4.w));
+                    return true;
+                case SerializedPropertyType.Quaternion:
+                    var q = p.quaternionValue;
+                    p.quaternionValue = new Quaternion(Part(v, "x", q.x), Part(v, "y", q.y), Part(v, "z", q.z), Part(v, "w", q.w));
+                    return true;
+                case SerializedPropertyType.Rect:
+                    var r = p.rectValue;
+                    p.rectValue = new Rect(Part(v, "x", r.x), Part(v, "y", r.y), Part(v, "width", r.width), Part(v, "height", r.height));
+                    return true;
+                case SerializedPropertyType.Bounds:
+                    var bnd = p.boundsValue;
+                    var ctr = v.At("center") ?? v.At("m_Center");
+                    var sz = v.At("size");
+                    var ext = v.At("m_Extent");
+                    var nextCenter = ctr != null
+                        ? new Vector3(Part(ctr, "x", bnd.center.x), Part(ctr, "y", bnd.center.y), Part(ctr, "z", bnd.center.z))
+                        : bnd.center;
+                    var nextSize = sz != null
+                        ? new Vector3(Part(sz, "x", bnd.size.x), Part(sz, "y", bnd.size.y), Part(sz, "z", bnd.size.z))
+                        : ext != null
+                            ? new Vector3(Part(ext, "x", bnd.extents.x) * 2f, Part(ext, "y", bnd.extents.y) * 2f, Part(ext, "z", bnd.extents.z) * 2f)
+                            : bnd.size;
+                    p.boundsValue = new Bounds(nextCenter, nextSize);
+                    return true;
+                case SerializedPropertyType.Vector2Int:
+                    var v2i = p.vector2IntValue;
+                    p.vector2IntValue = new Vector2Int(PartInt(v, "x", v2i.x), PartInt(v, "y", v2i.y));
+                    return true;
+                case SerializedPropertyType.Vector3Int:
+                    var v3i = p.vector3IntValue;
+                    p.vector3IntValue = new Vector3Int(PartInt(v, "x", v3i.x), PartInt(v, "y", v3i.y), PartInt(v, "z", v3i.z));
+                    return true;
+                case SerializedPropertyType.RectInt:
+                    var ri = p.rectIntValue;
+                    p.rectIntValue = new RectInt(PartInt(v, "x", ri.x), PartInt(v, "y", ri.y), PartInt(v, "width", ri.width), PartInt(v, "height", ri.height));
+                    return true;
+                case SerializedPropertyType.BoundsInt:
+                    var bi = p.boundsIntValue;
+                    var pos = v.At("position") ?? v.At("m_Position");
+                    var bsz = v.At("size") ?? v.At("m_Size");
+                    var nextPos = pos != null
+                        ? new Vector3Int(PartInt(pos, "x", bi.position.x), PartInt(pos, "y", bi.position.y), PartInt(pos, "z", bi.position.z))
+                        : bi.position;
+                    var nextBsz = bsz != null
+                        ? new Vector3Int(PartInt(bsz, "x", bi.size.x), PartInt(bsz, "y", bi.size.y), PartInt(bsz, "z", bi.size.z))
+                        : bi.size;
+                    p.boundsIntValue = new BoundsInt(nextPos, nextBsz);
                     return true;
                 case SerializedPropertyType.ObjectReference:
                     if (v.At("$ref").Str() is string gid && gid.StartsWith("GlobalObjectId"))
@@ -367,6 +658,14 @@ namespace F2U
                     p.objectReferenceValue = Asset(v);
                     return true;
             }
+            if (p.isArray && v is List<object> arr)
+            {
+                p.arraySize = arr.Count;
+                var allOk = true;
+                for (var i = 0; i < arr.Count; i++)
+                    allOk &= Write(p.GetArrayElementAtIndex(i), arr[i]);
+                return allOk;
+            }
             if (!(v is Dictionary<string, object> parts)) return false;
             var ok = true;
             foreach (var kv in parts)
@@ -381,6 +680,7 @@ namespace F2U
             : double.TryParse(v as string, NumberStyles.Float, CultureInfo.InvariantCulture, out var x) ? x : 0;
 
         static float Part(object v, string key, float fallback) => v.At(key) is double d ? (float)d : fallback;
+        static int PartInt(object v, string key, int fallback) => v.At(key) is double d ? (int)System.Math.Round(d) : fallback;
 
         static Object Asset(object v)
         {
@@ -392,11 +692,12 @@ namespace F2U
             return null;
         }
 
-        public class Batch
+        public class Batch : System.IDisposable
         {
             readonly Dictionary<Object, SerializedObject> objects = new Dictionary<Object, SerializedObject>();
             readonly Dictionary<string, Object> resolved;
             readonly bool useUndo;
+            bool disposed;
 
             public Batch(Dictionary<string, Object> resolved = null, bool useUndo = true)
             {
@@ -404,59 +705,83 @@ namespace F2U
                 this.useUndo = useUndo;
             }
 
-            void Apply(SerializedObject so)
+            void ApplyModified(SerializedObject so)
             {
                 if (useUndo) so.ApplyModifiedProperties();
                 else so.ApplyModifiedPropertiesWithoutUndo();
             }
 
-            readonly List<(Object o, string path)> touched = new List<(Object, string)>();
-
             public SerializedProperty Find(string gid, string path)
             {
                 var o = resolved != null ? (resolved.TryGetValue(gid, out var r) ? r : null) : Resolve(gid);
                 if (o == null) return null;
-                if (EditorUtility.IsPersistent(o) && AssetDatabase.GetAssetPath(o).StartsWith("Packages/")) return null;
+                if (EditorUtility.IsPersistent(o) && AssetDatabase.GetAssetPath(o).StartsWith("Packages/", System.StringComparison.Ordinal)) return null;
                 if (!objects.TryGetValue(o, out var so)) objects[o] = so = new SerializedObject(o);
-                touched.Add((o, path));
                 return so.FindProperty(path);
             }
 
             public void Flush(Object o)
             {
-                if (o != null && objects.TryGetValue(o, out var so)) Apply(so);
+                if (o != null && objects.TryGetValue(o, out var so)) ApplyModified(so);
             }
 
             public void Done()
             {
-                foreach (var so in objects.Values) Apply(so);
-                objects.Clear();
-                foreach (var (o, path) in touched)
+                foreach (var so in objects.Values)
                 {
-                    if (o == null || !PrefabUtility.IsPartOfPrefabInstance(o)) continue;
-                    var src = PrefabUtility.GetCorrespondingObjectFromSource(o);
-                    if (src == null) continue;
-                    var p = new SerializedObject(o).FindProperty(path);
-                    var sp = new SerializedObject(src).FindProperty(path);
-                    if (p != null && sp != null && p.prefabOverride && SerializedProperty.DataEquals(p, sp))
-                        PrefabUtility.RevertPropertyOverride(p, useUndo ? InteractionMode.UserAction : InteractionMode.AutomatedAction);
+                    ApplyModified(so);
+                    so.Dispose();
                 }
-                touched.Clear();
+                objects.Clear();
+            }
+
+            public void Dispose()
+            {
+                if (disposed) return;
+                disposed = true;
+                foreach (var so in objects.Values) so.Dispose();
+                objects.Clear();
             }
         }
 
-        public static bool Revert(string gid, string path, Dictionary<string, Object> resolved = null)
+        public static bool Revert(string gid, string path, Dictionary<string, Object> resolved = null, bool useUndo = true)
         {
             var o = resolved != null && resolved.TryGetValue(gid, out var r) ? r : Resolve(gid);
             if (o == null) return false;
             if (!PrefabUtility.IsPartOfPrefabInstance(o)) return true;
-            var p = new SerializedObject(o).FindProperty(path);
-            if (p == null) return false;
-            if (p.prefabOverride) PrefabUtility.RevertPropertyOverride(p, InteractionMode.UserAction);
-            return true;
+            using (var so = new SerializedObject(o))
+            {
+                var p = so.FindProperty(path);
+                if (p == null) return false;
+                if (p.prefabOverride)
+                    PrefabUtility.RevertPropertyOverride(p, useUndo ? InteractionMode.UserAction : InteractionMode.AutomatedAction);
+                return true;
+            }
         }
 
         public static bool Driven(Object o, string property) => RoundtripCompanions.IsLocked(o, property);
+
+        static System.Type uiGraphicType;
+        static bool uiGraphicLookedUp;
+
+        internal static bool IsUiGraphic(System.Type t)
+        {
+            if (t == null) return false;
+            if (!uiGraphicLookedUp)
+            {
+                uiGraphicLookedUp = true;
+                uiGraphicType = System.Type.GetType("UnityEngine.UI.Graphic, UnityEngine.UI");
+            }
+            return uiGraphicType != null && uiGraphicType.IsAssignableFrom(t);
+        }
+
+        internal static Component AddComponentSafe(GameObject go, System.Type t)
+        {
+            if (go == null || t == null) return null;
+            if (IsUiGraphic(t) && go.GetComponent<CanvasRenderer>() == null)
+                go.AddComponent<CanvasRenderer>();
+            return go.AddComponent(t);
+        }
 
         static int ClassIdOf(System.Type t)
         {
@@ -469,22 +794,58 @@ namespace F2U
             return typeof(MonoBehaviour).IsAssignableFrom(t) ? 114 : 0;
         }
 
-        static readonly Dictionary<int, System.Type> Builtin = new Dictionary<int, System.Type>
+        static readonly Dictionary<int, System.Type> KnownNumericBuiltin = new Dictionary<int, System.Type>
         {
+            [1] = typeof(GameObject),
+            [4] = typeof(Transform),
             [222] = typeof(CanvasRenderer),
             [223] = typeof(Canvas),
             [224] = typeof(RectTransform),
             [225] = typeof(CanvasGroup),
         };
 
-        public static IEnumerable<System.Type> BuiltinTypes => Builtin.Values.Where(t => t != typeof(RectTransform));
+        static Dictionary<string, System.Type> builtinByName;
+        static List<System.Type> builtinTypeList;
 
-        public static string TypeAddr(System.Type t, string script = null)
+        static void EnsureBuiltinCache()
+        {
+            if (builtinByName != null) return;
+            builtinByName = new Dictionary<string, System.Type>(System.StringComparer.Ordinal);
+            builtinTypeList = new List<System.Type>();
+            foreach (var t in TypeCache.GetTypesDerivedFrom<Component>())
+            {
+                if (t == null || t.IsAbstract || t.IsGenericTypeDefinition || !t.IsPublic) continue;
+                if (typeof(MonoBehaviour).IsAssignableFrom(t)) continue;
+                if (string.IsNullOrEmpty(t.FullName)) continue;
+                if ((t.Namespace ?? "").StartsWith("UnityEditor", System.StringComparison.Ordinal)) continue;
+                if (!builtinByName.ContainsKey(t.FullName))
+                    builtinByName[t.FullName] = t;
+                if (t != typeof(RectTransform) && t != typeof(Transform))
+                    builtinTypeList.Add(t);
+            }
+            builtinTypeList.Sort((a, b) => string.Compare(a.Name, b.Name, System.StringComparison.OrdinalIgnoreCase));
+        }
+
+        public static IEnumerable<System.Type> BuiltinTypes
+        {
+            get
+            {
+                EnsureBuiltinCache();
+                return builtinTypeList;
+            }
+        }
+
+        public static string TypeAddr(System.Type t, string script = null, int ordinal = 0)
         {
             if (t == null) return null;
-            if (typeof(MonoBehaviour).IsAssignableFrom(t)) return script != null ? "type:114:" + script : null;
+            if (typeof(MonoBehaviour).IsAssignableFrom(t))
+                return script != null ? TypeAddrPure.Format(114, script: script, ordinal: ordinal) : null;
             var cls = ClassIdOf(t);
-            return cls != 0 ? "type:" + cls : null;
+            if (cls != 0)
+                return TypeAddrPure.Format(cls, ordinal: ordinal);
+            if (typeof(Component).IsAssignableFrom(t) && !string.IsNullOrEmpty(t.FullName))
+                return TypeAddrPure.Format(0, builtin: t.FullName, ordinal: ordinal);
+            return null;
         }
 
         public static string TypeAddr(Object o)
@@ -503,18 +864,45 @@ namespace F2U
 
         public static string TypeName(string addr) => TypeOf(addr)?.Name ?? addr;
 
+        public static int TypeOrdinalOf(string addr) =>
+            TypeAddrPure.TryParse(addr, out _, out _, out _, out var ord) ? ord : 0;
+
         public static System.Type TypeOf(string addr)
         {
-            var a = addr?.Split(':');
-            if (a == null || a.Length < 2 || a[0] != "type" || !int.TryParse(a[1], out var cls)) return null;
-            if (cls == 1) return typeof(GameObject);
-            if (cls == 4) return typeof(Transform);
-            if (cls == 114 && a.Length == 3)
+            if (!TypeAddrPure.TryParse(addr, out var cls, out var script, out var builtin, out _)) return null;
+            if (!string.IsNullOrEmpty(builtin))
             {
-                var script = AssetDatabase.LoadAssetAtPath<MonoScript>(AssetDatabase.GUIDToAssetPath(a[2]));
-                return script != null ? script.GetClass() : null;
+                EnsureBuiltinCache();
+                if (builtinByName.TryGetValue(builtin, out var found)) return found;
+                foreach (var asm in System.AppDomain.CurrentDomain.GetAssemblies())
+                {
+                    var t = asm.GetType(builtin, false);
+                    if (t != null && typeof(Component).IsAssignableFrom(t))
+                    {
+                        builtinByName[builtin] = t;
+                        return t;
+                    }
+                }
+                return null;
             }
-            return Builtin.TryGetValue(cls, out var t) ? t : null;
+            if (cls == 114 && !string.IsNullOrEmpty(script))
+            {
+                var mono = AssetDatabase.LoadAssetAtPath<MonoScript>(AssetDatabase.GUIDToAssetPath(script));
+                return mono != null ? mono.GetClass() : null;
+            }
+            return KnownNumericBuiltin.TryGetValue(cls, out var known) ? known : null;
+        }
+
+        public static Object GetPartByAddr(GameObject go, string addr)
+        {
+            if (go == null || string.IsNullOrEmpty(addr)) return null;
+            var t = TypeOf(addr);
+            if (t == null) return null;
+            if (t == typeof(GameObject)) return go;
+            if (t == typeof(Transform)) return go.transform;
+            var ordinal = TypeOrdinalOf(addr);
+            var comps = go.GetComponents(t);
+            return ordinal >= 0 && ordinal < comps.Length ? comps[ordinal] : null;
         }
 
         public static Transform Counterpart(Transform srcRoot, Transform srcPart, Transform copyRoot)
@@ -596,7 +984,7 @@ namespace F2U
                     {
                         var t = TypeOf(addr);
                         if (t == null || t == typeof(RectTransform) || t == typeof(Transform) || t == typeof(GameObject)) continue;
-                        try { go.AddComponent(t); } catch (System.Exception e) { problems.Add($"{entry.At("key").Str()}: component {addr} not added: {e.Message}"); }
+                        try { AddComponentSafe(go, t); } catch (System.Exception e) { problems.Add($"{entry.At("key").Str()}: component {addr} not added: {e.Message}"); }
                     }
                 }
                 var kernelId = entry.At("unity").Str();
@@ -612,23 +1000,178 @@ namespace F2U
         {
             var mods = PrefabUtility.GetPropertyModifications(at);
             if (mods == null || mods.Length == 0) return null;
-            var templatePath = AssetDatabase.GetAssetPath(template);
+            var validTargets = new HashSet<Object>();
+            foreach (var part in Parts(go))
+            {
+                foreach (var src in SourceChain(part))
+                    validTargets.Add(src);
+            }
+            var atAssetPath = AssetDatabase.GetAssetPath(at);
             var kept = new List<PropertyModification>();
             var lost = new List<string>();
             foreach (var m in mods)
             {
-                if (m.target == null || AssetDatabase.GetAssetPath(m.target) != templatePath) { lost.Add(m.propertyPath); continue; }
-                if (m.objectReference != null && IsUnder(m.objectReference, at))
+                if (m == null || m.target == null || !validTargets.Contains(m.target))
                 {
-                    var mapped = Mapped(m.objectReference, at, go);
-                    if (mapped == null) { lost.Add(m.propertyPath); continue; }
-                    m.objectReference = mapped;
+                    if (m != null) lost.Add(m.propertyPath);
+                    continue;
                 }
-                else if (m.objectReference != null && AssetDatabase.GetAssetPath(m.objectReference) == AssetDatabase.GetAssetPath(at)) { lost.Add(m.propertyPath); continue; }
-                kept.Add(m);
+                var copy = new PropertyModification
+                {
+                    target = m.target,
+                    propertyPath = m.propertyPath,
+                    value = m.value,
+                    objectReference = m.objectReference,
+                };
+                if (copy.objectReference != null && IsUnder(copy.objectReference, at))
+                {
+                    var mapped = Mapped(copy.objectReference, at, go);
+                    if (mapped == null) { lost.Add(copy.propertyPath); continue; }
+                    copy.objectReference = mapped;
+                }
+                else if (copy.objectReference != null
+                    && !string.IsNullOrEmpty(atAssetPath)
+                    && AssetDatabase.GetAssetPath(copy.objectReference) == atAssetPath)
+                {
+                    var refInTemplate = PrefabUtility.GetCorrespondingObjectFromSource(copy.objectReference);
+                    if (refInTemplate != null && validTargets.Contains(refInTemplate))
+                        copy.objectReference = refInTemplate;
+                    else
+                    {
+                        lost.Add(copy.propertyPath);
+                        continue;
+                    }
+                }
+                kept.Add(copy);
             }
             PrefabUtility.SetPropertyModifications(go, kept.ToArray());
-            return lost.Count == 0 ? null : $"overrides of its nested instance not carried over: {string.Join(", ", lost.Distinct())}";
+            return lost.Count == 0 ? null : $"overrides not carried over: {string.Join(", ", lost.Distinct())}";
+        }
+
+        public static string RemapSwapOverrides(GameObject oldInst, GameObject newInst, List<object> keepOverrides, out List<string> dropped)
+        {
+            dropped = new List<string>();
+            if (oldInst == null || newInst == null) return null;
+            var oldMods = PrefabUtility.GetPropertyModifications(oldInst);
+            if (oldMods == null || oldMods.Length == 0) return null;
+
+            var keepMap = new Dictionary<(string targetGid, string prop), (string toTargetGid, string toProp)>();
+            var keepProps = new HashSet<string>(System.StringComparer.Ordinal);
+            if (keepOverrides != null)
+            {
+                foreach (var entry in keepOverrides)
+                {
+                    if (entry is string propName)
+                    {
+                        keepProps.Add(propName);
+                        continue;
+                    }
+                    if (entry is Dictionary<string, object>)
+                    {
+                        var fromT = entry.At("fromTarget").Str() ?? entry.At("target").Str();
+                        var toT = entry.At("toTarget").Str() ?? fromT;
+                        var fromP = entry.At("fromProp").Str() ?? entry.At("propertyPath").Str() ?? entry.At("prop").Str() ?? entry.At("property").Str();
+                        var toP = entry.At("toProp").Str() ?? fromP;
+                        if (!string.IsNullOrEmpty(fromT) && !string.IsNullOrEmpty(fromP))
+                            keepMap[(fromT, fromP)] = (toT, toP);
+                        else if (!string.IsNullOrEmpty(fromP))
+                            keepProps.Add(fromP);
+                    }
+                }
+            }
+
+            static (string relPath, System.Type type, int ordinal) PartKey(Transform root, Object part)
+            {
+                var partGo = part as GameObject ?? (part as Component)?.gameObject;
+                var relPath = partGo != null ? RelativeNamePath(root, partGo.transform) : "";
+                var ord = 0;
+                if (part is Component comp && partGo != null)
+                {
+                    ord = System.Array.IndexOf(partGo.GetComponents(comp.GetType()), comp);
+                    if (ord < 0) ord = 0;
+                }
+                return (relPath, part.GetType(), ord);
+            }
+
+            var newSourcesByGid = new Dictionary<string, Object>(System.StringComparer.Ordinal);
+            var newSourceByPathAndType = new Dictionary<(string relPath, System.Type type, int ordinal), Object>();
+            foreach (var part in Parts(newInst))
+            {
+                var nearestSrc = PrefabUtility.GetCorrespondingObjectFromSource(part);
+                if (nearestSrc == null) continue;
+                newSourceByPathAndType[PartKey(newInst.transform, part)] = nearestSrc;
+                foreach (var s in SourceChain(part))
+                {
+                    var sg = Gid(s);
+                    if (!string.IsNullOrEmpty(sg) && !newSourcesByGid.ContainsKey(sg))
+                        newSourcesByGid[sg] = s;
+                }
+            }
+
+            var oldPartBySource = new Dictionary<Object, (string relPath, System.Type type, int ordinal)>();
+            foreach (var part in Parts(oldInst))
+            {
+                var info = PartKey(oldInst.transform, part);
+                foreach (var s in SourceChain(part))
+                    if (!oldPartBySource.ContainsKey(s))
+                        oldPartBySource[s] = info;
+            }
+
+            var kept = new List<PropertyModification>();
+            foreach (var m in oldMods)
+            {
+                if (m == null || m.target == null) continue;
+                var srcGid = Gid(m.target) ?? "";
+                Object dstTarget = null;
+                var dstProp = m.propertyPath;
+
+                if (keepMap.TryGetValue((srcGid, m.propertyPath), out var explicitMap))
+                {
+                    dstProp = explicitMap.toProp;
+                    if (!string.IsNullOrEmpty(explicitMap.toTargetGid))
+                        newSourcesByGid.TryGetValue(explicitMap.toTargetGid, out dstTarget);
+                }
+                else if ((keepMap.Count == 0 && keepProps.Count == 0) || keepProps.Any(p => Under(m.propertyPath, p)))
+                {
+                    if (oldPartBySource.TryGetValue(m.target, out var info)
+                        && newSourceByPathAndType.TryGetValue(info, out var matched))
+                        dstTarget = matched;
+                }
+
+                if (dstTarget == null)
+                {
+                    dropped.Add(m.propertyPath);
+                    continue;
+                }
+
+                var remappedRef = m.objectReference;
+                if (remappedRef != null && IsUnder(remappedRef, oldInst))
+                {
+                    remappedRef = Mapped(remappedRef, oldInst, newInst);
+                    if (remappedRef == null) { dropped.Add(m.propertyPath); continue; }
+                }
+                kept.Add(new PropertyModification
+                {
+                    target = dstTarget,
+                    propertyPath = dstProp,
+                    value = m.value,
+                    objectReference = remappedRef,
+                });
+            }
+
+            if (kept.Count > 0)
+                PrefabUtility.SetPropertyModifications(newInst, kept.ToArray());
+            return dropped.Count == 0 ? null : $"swap dropped {dropped.Count} override(s): {string.Join(", ", dropped.Distinct().Take(6))}";
+        }
+
+        static string RelativeNamePath(Transform root, Transform part)
+        {
+            if (part == null || part == root) return "";
+            var segs = new List<string>();
+            for (var t = part; t != null && t != root; t = t.parent)
+                segs.Add(t.name);
+            segs.Reverse();
+            return string.Join("/", segs);
         }
 
         static bool IsUnder(Object o, GameObject root)

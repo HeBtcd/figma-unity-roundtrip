@@ -47,6 +47,11 @@ namespace F2U
         void CollectWrites(RoundtripNodeContext ctx, List<RoundtripWrite> writes);
     }
 
+    public interface IRoundtripLockReasonProvider
+    {
+        void CollectLocksWithReason(Object target, IReadOnlyDictionary<string, object> nodeFacts, Dictionary<string, string> lockedWithReason);
+    }
+
     public abstract class RoundtripCompanion<T> : IRoundtripCompanion where T : Object
     {
         public bool AppliesTo(Object target) => target is T;
@@ -148,21 +153,58 @@ namespace F2U
             return false;
         }
 
-        public static bool IsLocked(Object target, string propertyPath, IReadOnlyDictionary<string, object> nodeFacts = null)
+        public static List<(string prop, string reason)> CollectLocksWithReason(Object target, IReadOnlyDictionary<string, object> nodeFacts = null)
         {
-            if (target == null || string.IsNullOrEmpty(propertyPath)) return false;
-            HashSet<string> locked = null;
+            var result = new List<(string prop, string reason)>();
+            if (target == null) return result;
+            Dictionary<string, string> map = null;
+            HashSet<string> scratch = null;
             foreach (var c in For(target))
             {
-                locked ??= new HashSet<string>(StringComparer.Ordinal);
-                c.CollectLocks(target, nodeFacts, locked);
+                if (c is IRoundtripLockReasonProvider provider)
+                {
+                    map ??= new Dictionary<string, string>(StringComparer.Ordinal);
+                    provider.CollectLocksWithReason(target, nodeFacts, map);
+                }
+                else
+                {
+                    scratch ??= new HashSet<string>(StringComparer.Ordinal);
+                    scratch.Clear();
+                    c.CollectLocks(target, nodeFacts, scratch);
+                    if (scratch.Count > 0)
+                    {
+                        map ??= new Dictionary<string, string>(StringComparer.Ordinal);
+                        var defaultReason = c.GetType().Name;
+                        foreach (var prop in scratch)
+                            if (!map.ContainsKey(prop)) map[prop] = defaultReason;
+                    }
+                }
             }
-            if (locked == null || locked.Count == 0) return false;
-            if (locked.Contains(propertyPath)) return true;
-            foreach (var p in locked)
-                if (propertyPath.StartsWith(p + ".", StringComparison.Ordinal)) return true;
+            if (map == null || map.Count == 0) return result;
+            foreach (var kv in map.OrderBy(k => k.Key, StringComparer.Ordinal))
+                result.Add((kv.Key, kv.Value));
+            return result;
+        }
+
+        public static bool IsLocked(Object target, string propertyPath, IReadOnlyDictionary<string, object> nodeFacts, out string reason)
+        {
+            reason = null;
+            if (target == null || string.IsNullOrEmpty(propertyPath)) return false;
+            var locks = CollectLocksWithReason(target, nodeFacts);
+            if (locks.Count == 0) return false;
+            foreach (var (prop, why) in locks)
+            {
+                if (prop == propertyPath || propertyPath.StartsWith(prop + ".", StringComparison.Ordinal))
+                {
+                    reason = why;
+                    return true;
+                }
+            }
             return false;
         }
+
+        public static bool IsLocked(Object target, string propertyPath, IReadOnlyDictionary<string, object> nodeFacts = null) =>
+            IsLocked(target, propertyPath, nodeFacts, out _);
 
         public static List<RoundtripWrite> CollectDynamicWrites(Object target, IReadOnlyDictionary<string, object> nodeFacts = null)
         {

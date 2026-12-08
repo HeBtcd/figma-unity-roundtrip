@@ -34,7 +34,7 @@ export const parsePrefab = (text, p) => {
   const alive = docs.filter(d => !d.stripped && d.classId !== 1001);
   const fatherless = d => objects.get(`${d.fileID}`)?.members?.m_Father?.$ref == null;
   const rootTransform = `${alive.find(d => d.classId === 224 && fatherless(d))?.fileID
-    ?? alive.find(d => [224, 223].includes(d.classId) && fatherless(d))?.fileID ?? ''}`;
+    ?? alive.find(d => [224, 223, 4].includes(d.classId) && fatherless(d))?.fileID ?? ''}`;
   const rootGameObject = objects.get(rootTransform)?.members?.m_GameObject?.$ref
     ?? `${alive.find(d => d.classId === 1 && fatherless(d))?.fileID ?? ''}`;
   return { path: p, rootGameObject, rootTransform, objects };
@@ -47,7 +47,7 @@ const packPrefab = entry => ({
 
 const unpackPrefab = e => ({ ...e, objects: new Map(Object.entries(e.objects)) });
 
-const PREFAB_CACHE_V = 2;
+const PREFAB_CACHE_V = 4;
 
 const isLocalRef = v => v != null && typeof v === 'object' && !Array.isArray(v)
   && typeof v.$ref === 'string' && v.guid === undefined;
@@ -75,23 +75,54 @@ export const expandNested = (entry, sourceOf) => {
   const insts = instancesOf(entry);
   if (insts.length === 0) return entry;
   const objects = new Map();
+  const originMap = new Map();
+  const viaOriginsByPi = new Map();
+  const rawMods = [];
+  const rawRemoved = [];
+  const rawAdded = [];
   let { rootGameObject, rootTransform } = entry;
   let variantOf;
   for (const via of insts) {
     const source = via.guid === undefined ? undefined : sourceOf(via.guid);
     if (!source) continue;
     const at = id => fold([via.fid, `${id}`]);
-    for (const [fid, o] of source.objects) objects.set(at(fid), { ...o, stripped: false, members: relink(o.members, at) });
+    const viaOrigins = new Map();
+    viaOriginsByPi.set(via.fid, viaOrigins);
+    for (const [fid, o] of source.objects) {
+      const targetId = at(fid);
+      objects.set(targetId, { ...o, stripped: false, members: relink(o.members, at) });
+      viaOrigins.set(`${via.guid}:${fid}`, targetId);
+      originMap.set(`${via.guid}:${fid}`, targetId);
+      const cso = o.members?.m_CorrespondingSourceObject;
+      if (cso?.guid && cso.$ref != null) {
+        viaOrigins.set(`${cso.guid}:${cso.$ref}`, targetId);
+        originMap.set(`${cso.guid}:${cso.$ref}`, targetId);
+      }
+    }
+    if (source.originMap) {
+      for (const [origKey, srcFid] of source.originMap) {
+        const targetId = at(srcFid);
+        viaOrigins.set(origKey, targetId);
+        originMap.set(origKey, targetId);
+      }
+    }
     const rt = objects.get(at(source.rootTransform));
     if (rt && via.parent !== null) rt.members = { ...rt.members, m_Father: { $ref: via.parent } };
+    const resolveTargetFid = ref => {
+      if (!ref || ref.$ref == null) return null;
+      if (ref.guid === via.guid) return at(ref.$ref);
+      return viaOrigins.get(`${ref.guid}:${ref.$ref}`) ?? null;
+    };
     for (const m of via.mods) {
-      const t = m.target;
-      if (t?.guid !== via.guid) continue;
-      const o = objects.get(at(t.$ref));
+      const targetFid = resolveTargetFid(m.target);
+      rawMods.push({ instance: via.fid, sourceGuid: via.guid, target: m.target, targetFid, propertyPath: m.propertyPath, value: m.value, objectReference: m.objectReference });
+      if (!targetFid) continue;
+      const o = objects.get(targetFid);
       if (!o) continue;
       const ref = m.objectReference;
       const v = ref != null && typeof ref === 'object' && ref.$ref != null && `${ref.$ref}` !== '0' ? ref : m.value;
       o.members = assign(o.members, m.propertyPath, v);
+      o.mods = [...(o.mods ?? []), m];
     }
     if (entry.rootTransform === '' && via.parent === null) {
       rootGameObject = at(source.rootGameObject);
@@ -99,12 +130,29 @@ export const expandNested = (entry, sourceOf) => {
       variantOf = via.guid;
     }
   }
-  for (const [fid, o] of entry.objects) if (!o.stripped || !objects.has(fid)) objects.set(fid, o);
   const standIn = ref => {
     const s = ref != null ? entry.objects.get(`${ref}`) : undefined;
-    const src = s?.members?.m_CorrespondingSourceObject?.$ref, pi = s?.members?.m_PrefabInstance?.$ref;
-    return s?.stripped && src != null && pi != null ? fold([pi, src]) : null;
+    const cso = s?.members?.m_CorrespondingSourceObject;
+    const src = cso?.$ref, pi = s?.members?.m_PrefabInstance?.$ref;
+    if (!s?.stripped || src == null || pi == null) return null;
+    const direct = fold([pi, src]);
+    if (objects.has(direct)) return direct;
+    if (cso?.guid) {
+      const deeper = viaOriginsByPi.get(`${pi}`)?.get(`${cso.guid}:${src}`);
+      if (deeper && objects.has(deeper)) return deeper;
+    }
+    return direct;
   };
+  const standInMap = new Map();
+  for (const [fid, o] of entry.objects) {
+    if (!o.stripped) continue;
+    const target = standIn(fid);
+    if (target && objects.has(target)) standInMap.set(fid, target);
+  }
+  for (const [fid, o] of entry.objects) {
+    if (o.stripped && standInMap.has(fid)) continue;
+    if (!o.stripped || !objects.has(fid)) objects.set(fid, o);
+  }
   const hang = (fid, ref, up, list, item) => {
     const at = standIn(ref);
     const p = at && objects.get(at);
@@ -112,16 +160,46 @@ export const expandNested = (entry, sourceOf) => {
     const items = p.members?.[list] ?? [];
     if (!items.some(x => `${x?.$ref ?? x?.component?.$ref}` === fid)) objects.set(at, { ...p, members: { ...p.members, [list]: [...items, item] } });
     const o = objects.get(fid);
-    objects.set(fid, { ...o, members: { ...o.members, [up]: { $ref: at } } });
+    objects.set(fid, { ...o, addedInPrefab: true, members: { ...o.members, [up]: { $ref: at } } });
+    rawAdded.push({ fid, parent: at, list });
   };
   for (const [fid, o] of [...objects]) {
     if (o.stripped) continue;
     if (o.classId === 224 || o.classId === 4) hang(fid, o.members?.m_Father?.$ref, 'm_Father', 'm_Children', { $ref: fid });
     if (o.classId !== 1) hang(fid, o.members?.m_GameObject?.$ref, 'm_GameObject', 'm_Component', { component: { $ref: fid } });
   }
-  for (const via of insts)
-    for (const r of via.removed) if (r?.guid === via.guid && r.$ref != null) objects.delete(fold([via.fid, `${r.$ref}`]));
-  return { ...entry, rootGameObject, rootTransform, objects, ...(variantOf ? { variantOf } : {}) };
+  if (standInMap.size > 0) {
+    const remap = id => standInMap.get(id) ?? id;
+    for (const [fid, o] of [...objects]) {
+      if (o.stripped) continue;
+      objects.set(fid, { ...o, members: relink(o.members, remap) });
+    }
+  }
+  for (const via of insts) {
+    const source = via.guid === undefined ? undefined : sourceOf(via.guid);
+    if (source && via.parent !== null) {
+      const childRt = fold([via.fid, `${source.rootTransform}`]);
+      const pFid = standInMap.get(via.parent) ?? via.parent;
+      const p = objects.get(pFid);
+      if (p && !p.stripped && objects.has(childRt)) {
+        const kids = p.members?.m_Children ?? [];
+        if (!kids.some(x => `${x?.$ref ?? x}` === childRt)) {
+          objects.set(pFid, { ...p, members: { ...p.members, m_Children: [...kids, { $ref: childRt }] } });
+        }
+      }
+    }
+    for (const r of via.removed) {
+      if (!r || r.$ref == null) continue;
+      const fid = r.guid === via.guid ? fold([via.fid, `${r.$ref}`]) : (originMap.get(`${r.guid}:${r.$ref}`) ?? null);
+      rawRemoved.push({ instance: via.fid, sourceGuid: via.guid, target: r, targetFid: fid });
+      if (fid) objects.delete(fid);
+    }
+  }
+  return {
+    ...entry, rootGameObject, rootTransform, objects, originMap,
+    provenance: { mods: rawMods, removed: rawRemoved, added: rawAdded },
+    ...(variantOf ? { variantOf } : {}),
+  };
 };
 
 class PrefabMap extends Map {

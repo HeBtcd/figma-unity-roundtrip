@@ -389,3 +389,124 @@
     flex-shrink: 1;
     min-width: 0;
 }
+
+.f2u-dot {
+    width: 5px;
+    height: 5px;
+    border-radius: 3px;
+    background-color: var(--unity-colors-link-text);
+    margin-left: 3px;
+    flex-shrink: 0;
+}
+
+.f2u-topbar-spacer {
+    flex-grow: 1;
+    flex-shrink: 1;
+    min-width: 4px;
+}
+
+.f2u-topbar-chain--pill {
+    flex-grow: 0;
+    padding-left: 4px;
+    padding-right: 6px;
+    border-radius: 2px;
+}
+
+.f2u-hover-actions {
+    flex-direction: row;
+    align-items: center;
+    flex-shrink: 0;
+    margin-left: 4px;
+}
+
+.f2u-icon-btn {
+    width: 16px;
+    height: 16px;
+    min-width: 16px;
+    min-height: 16px;
+    border-width: 0;
+    border-radius: 2px;
+    background-color: transparent;
+    padding: 1px;
+    margin: 0 1px;
+    flex-shrink: 0;
+    align-items: center;
+    justify-content: center;
+}
+
+.f2u-icon-btn:hover {
+    background-color: var(--unity-colors-highlight-background-hover);
+}
+
+.f2u-icon-btn--active {
+    background-color: var(--unity-colors-highlight-background);
+}
+
+.f2u-filter-menu {
+    padding-left: 4px;
+    padding-right: 4px;
+    min-width: 24px;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+}
+
+.f2u-filter-menu--active {
+    background-color: var(--unity-colors-highlight-background);
+}
+
+.f2u-row--focused {
+    border-left-width: 2px;
+    border-left-color: var(--unity-colors-link-text);
+}
+
+.f2u-master-check {
+    width: 18px;
+    height: 18px;
+    min-width: 18px;
+    min-height: 18px;
+    border-width: 0;
+    border-radius: 2px;
+    background-color: transparent;
+    padding: 0;
+    margin: 0 2px 0 1px;
+    flex-shrink: 0;
+    -unity-text-align: middle-center;
+    font-size: 11px;
+}
+
+.f2u-master-check:hover {
+    background-color: var(--unity-colors-highlight-background-hover);
+}
+
+.f2u-batch-bar {
+    flex-direction: row;
+    align-items: center;
+    padding: 2px 4px;
+    border-bottom-width: 1px;
+    border-bottom-color: var(--unity-colors-default-border);
+    background-color: var(--unity-colors-highlight-background-hover);
+    flex-shrink: 0;
+}
+
+.f2u-batch-count {
+    -unity-font-style: bold;
+    margin-right: 4px;
+    flex-shrink: 0;
+}
+
+.f2u-icon-btn--mixed {
+    border-bottom-width: 2px;
+    border-bottom-color: var(--unity-colors-link-text);
+}
+
+.f2u-multi-banner {
+    padding: 2px 6px;
+    border-bottom-width: 1px;
+    border-bottom-color: var(--unity-colors-default-border);
+    opacity: 0.72;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    flex-shrink: 0;
+}

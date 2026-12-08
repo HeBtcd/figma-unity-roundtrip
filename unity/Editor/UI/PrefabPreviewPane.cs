@@ -20,9 +20,20 @@ namespace F2U
         readonly Image image;
         readonly Image warnIcon;
         readonly Ticket ticket = new Ticket();
-        Texture2D previewTex;
 
-        protected override Vector2 ContentSize => previewTex != null ? new Vector2(previewTex.width, previewTex.height) : Vector2.zero;
+        Scene persistentScene;
+        GameObject persistentCanvasGo;
+        Canvas persistentCanvas;
+        RectTransform persistentCanvasRt;
+        GameObject persistentCamGo;
+        Camera persistentCam;
+        GameObject activePreviewTarget;
+        RenderTexture previewRt;
+        bool hasRendered;
+        bool lifecycleHooked;
+
+        protected override Vector2 ContentSize =>
+            hasRendered && previewRt != null ? new Vector2(previewRt.width, previewRt.height) : Vector2.zero;
 
         public PrefabPreviewPane()
         {
@@ -42,45 +53,157 @@ namespace F2U
             RegisterCallback<DetachFromPanelEvent>(_ => Dispose());
         }
 
+        void EnsureLifecycleHooks()
+        {
+            if (lifecycleHooked) return;
+            lifecycleHooked = true;
+            AssemblyReloadEvents.beforeAssemblyReload += Dispose;
+            EditorApplication.quitting += Dispose;
+        }
+
         public void Dispose()
         {
-            if (previewTex != null)
+            if (lifecycleHooked)
             {
-                Object.DestroyImmediate(previewTex);
-                previewTex = null;
+                AssemblyReloadEvents.beforeAssemblyReload -= Dispose;
+                EditorApplication.quitting -= Dispose;
+                lifecycleHooked = false;
             }
+            ClearActiveTarget();
+            if (persistentCam != null) persistentCam.targetTexture = null;
+            if (previewRt != null)
+            {
+                previewRt.Release();
+                Object.DestroyImmediate(previewRt);
+                previewRt = null;
+            }
+            if (persistentCamGo != null)
+            {
+                Object.DestroyImmediate(persistentCamGo);
+                persistentCamGo = null;
+                persistentCam = null;
+            }
+            if (persistentCanvasGo != null)
+            {
+                Object.DestroyImmediate(persistentCanvasGo);
+                persistentCanvasGo = null;
+                persistentCanvas = null;
+                persistentCanvasRt = null;
+            }
+            if (persistentScene.IsValid())
+            {
+                EditorSceneManager.ClosePreviewScene(persistentScene);
+                persistentScene = default;
+            }
+            hasRendered = false;
             image.image = null;
             image.style.display = DisplayStyle.None;
+        }
+
+        void ClearActiveTarget()
+        {
+            if (activePreviewTarget != null)
+            {
+                Object.DestroyImmediate(activePreviewTarget);
+                activePreviewTarget = null;
+            }
+        }
+
+        void EnsurePersistentStage()
+        {
+            EnsureLifecycleHooks();
+            if (!persistentScene.IsValid())
+                persistentScene = EditorSceneManager.NewPreviewScene();
+
+            if (persistentCanvasGo == null)
+            {
+                persistentCanvasGo = new GameObject("_canvas", typeof(RectTransform), typeof(Canvas))
+                {
+                    hideFlags = HideFlags.HideAndDontSave,
+                };
+                SceneManager.MoveGameObjectToScene(persistentCanvasGo, persistentScene);
+                persistentCanvasRt = (RectTransform)persistentCanvasGo.transform;
+                persistentCanvasRt.pivot = new Vector2(0.5f, 0.5f);
+                persistentCanvas = persistentCanvasGo.GetComponent<Canvas>();
+                persistentCanvas.renderMode = RenderMode.WorldSpace;
+                persistentCanvasGo.layer = PreviewLayer;
+            }
+
+            if (persistentCamGo == null)
+            {
+                persistentCamGo = new GameObject("_cam", typeof(Camera))
+                {
+                    hideFlags = HideFlags.HideAndDontSave,
+                };
+                SceneManager.MoveGameObjectToScene(persistentCamGo, persistentScene);
+                persistentCam = persistentCamGo.GetComponent<Camera>();
+                persistentCam.scene = persistentScene;
+                persistentCam.cameraType = CameraType.Game;
+                persistentCam.orthographic = true;
+                persistentCam.clearFlags = CameraClearFlags.SolidColor;
+                persistentCam.cullingMask = 1 << PreviewLayer;
+                persistentCam.nearClipPlane = -1000f;
+                persistentCam.farClipPlane = 2000f;
+                persistentCam.enabled = false;
+            }
+
+            persistentCanvas.worldCamera = persistentCam;
+            persistentCam.backgroundColor = EditorGUIUtility.isProSkin
+                ? new Color(0.19f, 0.19f, 0.19f, 1f)
+                : new Color(0.76f, 0.76f, 0.76f, 1f);
+        }
+
+        RenderTexture EnsureRenderTexture(int vw, int vh)
+        {
+            if (previewRt != null && previewRt.width == vw && previewRt.height == vh && previewRt.IsCreated())
+                return previewRt;
+
+            if (persistentCam != null) persistentCam.targetTexture = null;
+            if (previewRt != null)
+            {
+                previewRt.Release();
+                Object.DestroyImmediate(previewRt);
+            }
+            previewRt = new RenderTexture(vw, vh, 24, RenderTextureFormat.ARGB32)
+            {
+                hideFlags = HideFlags.HideAndDontSave,
+                antiAliasing = 1,
+            };
+            previewRt.Create();
+            return previewRt;
         }
 
         public void ClearPreview()
         {
             ticket.Next();
-            SetResult(null, null);
+            ClearActiveTarget();
+            SetResult(false, null);
         }
 
         protected override void PlaceContent()
         {
-            if (previewTex == null) return;
+            if (!hasRendered || previewRt == null) return;
             image.style.left = pan.x;
             image.style.top = pan.y;
-            image.style.width = previewTex.width * zoom;
-            image.style.height = previewTex.height * zoom;
+            image.style.width = previewRt.width * zoom;
+            image.style.height = previewRt.height * zoom;
         }
 
-        void SetResult(Texture2D tex, string rawError)
+        void SetResult(bool ok, string rawError)
         {
-            if (previewTex != null && previewTex != tex)
-                Object.DestroyImmediate(previewTex);
-            previewTex = tex;
-            image.image = tex;
-            image.style.display = tex != null ? DisplayStyle.Flex : DisplayStyle.None;
+            hasRendered = ok && previewRt != null;
+            image.image = hasRendered ? (Texture)previewRt : null;
+            image.style.display = hasRendered ? DisplayStyle.Flex : DisplayStyle.None;
 
-            var hasErr = tex == null && !string.IsNullOrEmpty(rawError);
+            var hasErr = !hasRendered && !string.IsNullOrEmpty(rawError);
             warnIcon.style.display = hasErr ? DisplayStyle.Flex : DisplayStyle.None;
             warnIcon.tooltip = hasErr ? rawError : null;
 
-            if (tex != null) Frame();
+            if (hasRendered)
+            {
+                Frame();
+                image.MarkDirtyRepaint();
+            }
         }
 
         public async Task RenderAsync(TreeNode selectedNode, GameObject unityObj,
@@ -93,7 +216,8 @@ namespace F2U
 
             if (selectedNode == null && unityObj == null)
             {
-                SetResult(null, null);
+                ClearActiveTarget();
+                SetResult(false, null);
                 return;
             }
 
@@ -110,43 +234,43 @@ namespace F2U
                     }
                     if (sourceGo == null)
                     {
-                        SetResult(null, selectedNode?.unity);
+                        SetResult(false, selectedNode?.unity);
                         return;
                     }
                     var refW = selectedNode != null && selectedNode.w > 1f ? selectedNode.w : 200f;
                     var refH = selectedNode != null && selectedNode.h > 1f ? selectedNode.h : 200f;
-                    var tex = CaptureExistingGameObject(sourceGo, refW, refH, out var err);
-                    if (!wanted()) { if (tex != null) Object.DestroyImmediate(tex); return; }
-                    SetResult(tex, err);
+                    var rendered = CaptureExistingGameObject(sourceGo, refW, refH, out var err);
+                    if (!wanted()) return;
+                    SetResult(rendered, err);
                     return;
                 }
 
                 if (selectedNode != null && selectedNode.skip == null)
                 {
                     var req = reqFactory(new Dictionary<string, object> { ["node"] = selectedNode.id });
-                    var answer = await Kernel.Run("preview", req, wanted);
+                    var answer = await Kernel.Run("preview", req, ticket, t);
                     if (!wanted()) return;
                     if (!answer.At("ok").Flag())
                     {
                         if (!answer.At("superseded").Flag())
-                            SetResult(null, answer.At("error").Str() ?? "preview failed");
+                            SetResult(false, answer.At("error").Str() ?? "preview failed");
                         return;
                     }
 
                     var data = PreviewAnswer.Read(answer);
                     if (data.skipped || data.added.Count == 0)
                     {
-                        SetResult(null, null);
+                        SetResult(false, null);
                         return;
                     }
 
-                    var tex = CaptureDryRunPreview(answer, data, figmaKindOf, out var err);
-                    if (!wanted()) { if (tex != null) Object.DestroyImmediate(tex); return; }
-                    SetResult(tex, err);
+                    var rendered = CaptureDryRunPreview(answer, data, figmaKindOf, out var err);
+                    if (!wanted()) return;
+                    SetResult(rendered, err);
                     return;
                 }
 
-                SetResult(null, null);
+                SetResult(false, null);
             }
             finally
             {
@@ -154,42 +278,44 @@ namespace F2U
             }
         }
 
-        Texture2D CaptureExistingGameObject(GameObject sourceGo, float refW, float refH, out string error)
+        bool CaptureExistingGameObject(GameObject sourceGo, float refW, float refH, out string error)
         {
             error = null;
-            var scene = EditorSceneManager.NewPreviewScene();
             try
             {
+                EnsurePersistentStage();
+                ClearActiveTarget();
                 var inst = Object.Instantiate(sourceGo);
                 inst.name = sourceGo.name;
-                SceneManager.MoveGameObjectToScene(inst, scene);
-                return RenderInPreviewScene(scene, inst, refW, refH, out error);
+                inst.hideFlags = HideFlags.HideAndDontSave;
+                SceneManager.MoveGameObjectToScene(inst, persistentScene);
+                activePreviewTarget = inst;
+                return RenderInPersistentStage(inst, refW, refH, out error);
             }
             catch (Exception e)
             {
                 error = e.Message;
-                return null;
-            }
-            finally
-            {
-                EditorSceneManager.ClosePreviewScene(scene);
+                return false;
             }
         }
 
-        Texture2D CaptureDryRunPreview(Dictionary<string, object> rawAnswer, PreviewAnswer data, Func<string, string> figmaKindOf, out string error)
+        bool CaptureDryRunPreview(Dictionary<string, object> rawAnswer, PreviewAnswer data, Func<string, string> figmaKindOf, out string error)
         {
             error = null;
-            var scene = EditorSceneManager.NewPreviewScene();
             try
             {
-                var holder = new GameObject("_preview_holder");
-                SceneManager.MoveGameObjectToScene(holder, scene);
+                EnsurePersistentStage();
+                ClearActiveTarget();
+
+                var holder = new GameObject("_preview_holder") { hideFlags = HideFlags.HideAndDontSave };
+                SceneManager.MoveGameObjectToScene(holder, persistentScene);
 
                 Apply.Add(rawAnswer, "", holder.transform, out var made, out _, out var problem);
                 if (made == null || made.Count == 0)
                 {
+                    Object.DestroyImmediate(holder);
                     error = problem ?? "empty";
-                    return null;
+                    return false;
                 }
 
                 var roots = new List<GameObject>();
@@ -197,11 +323,11 @@ namespace F2U
                 {
                     var child = holder.transform.GetChild(i).gameObject;
                     child.transform.SetParent(null, false);
-                    SceneManager.MoveGameObjectToScene(child, scene);
+                    SceneManager.MoveGameObjectToScene(child, persistentScene);
                     roots.Insert(0, child);
                 }
                 Object.DestroyImmediate(holder);
-                if (roots.Count == 0) return null;
+                if (roots.Count == 0) return false;
 
                 ApplyPreviewLeaves(made, data.leaves, figmaKindOf);
 
@@ -212,23 +338,21 @@ namespace F2U
                 }
                 else
                 {
-                    renderRoot = new GameObject("_preview_group", typeof(RectTransform));
-                    SceneManager.MoveGameObjectToScene(renderRoot, scene);
+                    renderRoot = new GameObject("_preview_group", typeof(RectTransform)) { hideFlags = HideFlags.HideAndDontSave };
+                    SceneManager.MoveGameObjectToScene(renderRoot, persistentScene);
                     foreach (var r in roots) r.transform.SetParent(renderRoot.transform, false);
                 }
+                renderRoot.hideFlags = HideFlags.HideAndDontSave;
+                activePreviewTarget = renderRoot;
 
                 var refW = data.w > 1f ? data.w : 200f;
                 var refH = data.h > 1f ? data.h : 200f;
-                return RenderInPreviewScene(scene, renderRoot, refW, refH, out error);
+                return RenderInPersistentStage(renderRoot, refW, refH, out error);
             }
             catch (Exception e)
             {
                 error = e.Message;
-                return null;
-            }
-            finally
-            {
-                EditorSceneManager.ClosePreviewScene(scene);
+                return false;
             }
         }
 
@@ -263,7 +387,7 @@ namespace F2U
             }
 
             if (leaves.Count == 0) return;
-            var batch = new Apply.Batch(resolved);
+            using var batch = new Apply.Batch(resolved);
             using (var scratch = new Land.Scratch())
             {
                 var placed = Land.Materialize(leaves, figmaKindOf, resolved, scratch);
@@ -288,84 +412,63 @@ namespace F2U
             batch.Done();
         }
 
-        Texture2D RenderInPreviewScene(Scene scene, GameObject target, float refW, float refH, out string error)
+        static void EnsureCanvasRenderers(GameObject target)
+        {
+            foreach (var c in target.GetComponentsInChildren<Component>(true))
+            {
+                if (c != null && Apply.IsUiGraphic(c.GetType()) && c.gameObject.GetComponent<CanvasRenderer>() == null)
+                    c.gameObject.AddComponent<CanvasRenderer>();
+            }
+        }
+
+        bool RenderInPersistentStage(GameObject target, float refW, float refH, out string error)
         {
             error = null;
-            var wrapper = new GameObject("_canvas", typeof(RectTransform), typeof(Canvas));
-            SceneManager.MoveGameObjectToScene(wrapper, scene);
-            var canvasRt = (RectTransform)wrapper.transform;
-            canvasRt.sizeDelta = new Vector2(Mathf.Max(16f, refW), Mathf.Max(16f, refH));
-            canvasRt.pivot = new Vector2(0.5f, 0.5f);
-
-            var canvas = wrapper.GetComponent<Canvas>();
-            canvas.renderMode = RenderMode.WorldSpace;
-
-            var camGo = new GameObject("_cam", typeof(Camera));
-            SceneManager.MoveGameObjectToScene(camGo, scene);
-            var cam = camGo.GetComponent<Camera>();
-            cam.scene = scene;
-            cam.cameraType = CameraType.Game;
-            cam.orthographic = true;
-            cam.clearFlags = CameraClearFlags.SolidColor;
-            cam.backgroundColor = EditorGUIUtility.isProSkin
-                ? new Color(0.19f, 0.19f, 0.19f, 1f)
-                : new Color(0.76f, 0.76f, 0.76f, 1f);
-            cam.cullingMask = 1 << PreviewLayer;
-            cam.nearClipPlane = -1000f;
-            cam.farClipPlane = 2000f;
-            canvas.worldCamera = cam;
-
-            target.transform.SetParent(wrapper.transform, false);
-            SetLayerRecursively(wrapper, PreviewLayer);
-
-            Canvas.ForceUpdateCanvases();
-            ForceLayoutAndText(target);
-            Canvas.ForceUpdateCanvases();
-
-            var bounds = ComputeBounds(target, refW, refH);
-            var ppp = EditorGUIUtility.pixelsPerPoint;
-            var vw = !float.IsNaN(layout.width) && layout.width > 16f ? Mathf.Clamp(Mathf.RoundToInt(layout.width * ppp), 128, 2048) : 512;
-            var vh = !float.IsNaN(layout.height) && layout.height > 16f ? Mathf.Clamp(Mathf.RoundToInt(layout.height * ppp), 128, 2048) : 512;
-            var aspect = (float)vw / vh;
-
-            var bw = Mathf.Max(8f, bounds.size.x);
-            var bh = Mathf.Max(8f, bounds.size.y);
-            cam.orthographicSize = Mathf.Max(bh * 0.5f, bw * 0.5f / aspect) * 1.08f;
-            cam.transform.position = new Vector3(bounds.center.x, bounds.center.y, bounds.center.z - 500f);
-            cam.transform.rotation = Quaternion.identity;
-
-            var rt = new RenderTexture(vw, vh, 24, RenderTextureFormat.ARGB32);
-            var prevActive = RenderTexture.active;
             try
             {
+                EnsureCanvasRenderers(target);
+                persistentCanvasRt.sizeDelta = new Vector2(Mathf.Max(16f, refW), Mathf.Max(16f, refH));
+                target.transform.SetParent(persistentCanvasGo.transform, false);
+                SetLayerRecursively(target, PreviewLayer);
+
+                Canvas.ForceUpdateCanvases();
+                ForceLayoutAndText(target);
+                Canvas.ForceUpdateCanvases();
+
+                var bounds = ComputeBounds(target, refW, refH);
+                var ppp = EditorGUIUtility.pixelsPerPoint;
+                var vw = !float.IsNaN(layout.width) && layout.width > 16f ? Mathf.Clamp(Mathf.RoundToInt(layout.width * ppp), 128, 2048) : 512;
+                var vh = !float.IsNaN(layout.height) && layout.height > 16f ? Mathf.Clamp(Mathf.RoundToInt(layout.height * ppp), 128, 2048) : 512;
+                var aspect = (float)vw / vh;
+
+                var bw = Mathf.Max(8f, bounds.size.x);
+                var bh = Mathf.Max(8f, bounds.size.y);
+                persistentCam.orthographicSize = Mathf.Max(bh * 0.5f, bw * 0.5f / aspect) * 1.08f;
+                persistentCam.transform.position = new Vector3(bounds.center.x, bounds.center.y, bounds.center.z - 500f);
+                persistentCam.transform.rotation = Quaternion.identity;
+
+                var rt = EnsureRenderTexture(vw, vh);
                 if (GraphicsSettings.currentRenderPipeline != null)
                 {
                     var req = new RenderPipeline.StandardRequest { destination = rt };
-                    RenderPipeline.SubmitRenderRequest(cam, req);
+                    RenderPipeline.SubmitRenderRequest(persistentCam, req);
                 }
                 else
                 {
-                    cam.targetTexture = rt;
-                    cam.Render();
-                    cam.targetTexture = null;
+                    persistentCam.targetTexture = rt;
+                    persistentCam.Render();
+                    persistentCam.targetTexture = null;
                 }
-
-                RenderTexture.active = rt;
-                var tex = new Texture2D(vw, vh, TextureFormat.RGBA32, false) { hideFlags = HideFlags.HideAndDontSave };
-                tex.ReadPixels(new Rect(0, 0, vw, vh), 0, 0);
-                tex.Apply();
-                return tex;
+                return true;
             }
             catch (Exception e)
             {
                 error = e.Message;
-                return null;
+                return false;
             }
             finally
             {
-                RenderTexture.active = prevActive;
-                rt.Release();
-                Object.DestroyImmediate(rt);
+                ClearActiveTarget();
             }
         }
 

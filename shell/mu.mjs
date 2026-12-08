@@ -20,14 +20,33 @@ const PATH_SECTION = {
   'transform.m11': 'Position',
   'size.x': 'Layout',
   'size.y': 'Layout',
+  'layoutMode': 'Layout',
+  'itemSpacing': 'Layout',
+  'paddingLeft': 'Layout',
+  'paddingRight': 'Layout',
+  'paddingTop': 'Layout',
+  'paddingBottom': 'Layout',
+  'primaryAxisAlignItems': 'Layout',
+  'counterAxisAlignItems': 'Layout',
+  'primaryAxisSizingMode': 'Layout',
+  'counterAxisSizingMode': 'Layout',
   'textAutoResize': 'Layout',
   'visible': 'Appearance',
   'opacity': 'Appearance',
+  'blendMode': 'Appearance',
+  'cornerRadius': 'Appearance',
+  'rectangleCornerRadii': 'Appearance',
   'fontName': 'Typography',
   'fontSize': 'Typography',
   'textAlignHorizontal': 'Typography',
   'textAlignVertical': 'Typography',
+  'lineHeight': 'Typography',
+  'letterSpacing': 'Typography',
   'fillPaints': 'Fill',
+  'strokePaints': 'Stroke',
+  'strokeWeight': 'Stroke',
+  'strokeAlign': 'Stroke',
+  'effects': 'Effect',
 };
 
 const PATH_LABEL = {
@@ -53,6 +72,8 @@ const PATH_LABEL = {
   'textAlignHorizontal': 'Align H',
   'textAlignVertical': 'Align V',
   'fillPaints': 'Fill',
+  'strokePaints': 'Stroke',
+  'effects': 'Effects',
 };
 
 const SECTION_ORDER = {
@@ -63,16 +84,42 @@ const SECTION_ORDER = {
   'Appearance': 4,
   'Typography': 5,
   'Fill': 6,
+  'Stroke': 7,
+  'Effect': 8,
 };
 
 export const displayOf = path => {
-  const fill = path.startsWith('fillPaints.');
-  const section = fill ? 'Fill' : PATH_SECTION[path] ?? 'Other';
+  if (path.startsWith('fillPaints.')) return { section: 'Fill', label: `Fill #${path.slice('fillPaints.'.length)}`, sectionOrder: SECTION_ORDER.Fill };
+  if (path.startsWith('strokePaints.')) return { section: 'Stroke', label: `Stroke #${path.slice('strokePaints.'.length)}`, sectionOrder: SECTION_ORDER.Stroke };
+  if (path.startsWith('effects.')) return { section: 'Effect', label: `Effect #${path.slice('effects.'.length)}`, sectionOrder: SECTION_ORDER.Effect };
+  const section = PATH_SECTION[path] ?? 'Other';
   return {
     section,
-    label: fill ? `Fill #${path.slice('fillPaints.'.length)}` : PATH_LABEL[path] ?? path,
+    label: PATH_LABEL[path] ?? path,
     sectionOrder: SECTION_ORDER[section] ?? 99,
   };
+};
+
+export const ASSET_PREFIX = 'asset:';
+export const assetRefKey = token => (token ? `${ASSET_PREFIX}${token}` : null);
+
+const componentLabelOf = e => {
+  const cid = e?.node?.componentId;
+  const ident = e?.doc?.ident;
+  if (!cid || !ident) return null;
+  const set = ident.componentSet(cid);
+  const rawName = ident.componentName(cid);
+  const clean = rawName ? rawName.replace(/^name=/, '') : null;
+  if (set && clean && clean !== set) return `${set} (${clean})`;
+  return clean || set || null;
+};
+
+const refLabelOf = (e, key) => {
+  if (!key) return null;
+  if (key.startsWith(ASSET_PREFIX)) return componentLabelOf(e) ?? 'Component Asset';
+  if (key.startsWith('font:')) return key.slice(5).replace('/', ' ');
+  if (key.startsWith('image:')) return 'Image Asset';
+  return key;
 };
 
 export const refOf = (ctx, key) => {
@@ -118,7 +165,7 @@ const composed = (ctx, e, target, cells) => {
 };
 
 const assets = (ctx, e, cells) => ({
-  cells, asset: refOf(ctx, e.node.component), component: e.node.component,
+  cells, asset: refOf(ctx, assetRefKey(e.node.component)), component: assetRefKey(e.node.component),
   font: k => refOf(ctx, k), image: hash => refOf(ctx, `image:${hash}`),
 });
 
@@ -136,18 +183,35 @@ export const valueAt = (ctx, e, field, target, cells = new Map(cellsOf(e.node).m
 
 const refsOf = (ctx, e, c, cells) => {
   const keys = [];
-  if (c.path === 'componentId' && e.node.component) keys.push(e.node.component);
+  if (c.path === 'componentId' && e.node.component) keys.push(assetRefKey(e.node.component));
   const ask = k => { keys.push(k); return undefined; };
-  valueOf(kindOf(c.path), c.v, { cells, component: e.node.component, font: ask, image: hash => ask(`image:${hash}`) });
-  return [...new Set(keys)].map(key => ({ key, rows: rowsAt(ctx, key).filter(whole) }));
+  valueOf(kindOf(c.path), c.v, { cells, component: assetRefKey(e.node.component), font: ask, image: hash => ask(`image:${hash}`) });
+  return [...new Set(keys)].map(key => ({ key, label: refLabelOf(e, key), rows: rowsAt(ctx, key).filter(whole) }));
 };
 
-export const fieldsOf = (ctx, e, ls) => {
+export const fieldsOf = (ctx, e, ls, extra = {}) => {
+  const leaves = Array.isArray(ls) ? ls : (ls?.leaves ?? []);
+  const info = Array.isArray(ls) ? extra : { ...ls, ...extra };
   const all = cellsOf(e.node);
   const cells = new Map(all.map(x => [x.path, x.v]));
+  const srcMap = info.overrideSourceByPath instanceof Map ? info.overrideSourceByPath : null;
+  const suppByPath = info.suppressedByPath instanceof Map ? info.suppressedByPath : null;
   return all.map(c => ({
-    path: c.path, value: c.v, kind: kindOf(c.path), ...displayOf(c.path),
-    pairs: ls.filter(l => l.declared[1] === c.path).map(l => ({ key: l.declared[0], unity: l.pair[2], property: l.declared[3], value: l.value, declared: l.declared })),
+    path: c.path,
+    value: c.v,
+    ...(c.path === 'componentId' && componentLabelOf(e) ? { displayValue: componentLabelOf(e) } : {}),
+    kind: kindOf(c.path),
+    ...displayOf(c.path),
+    overrideSource: srcMap?.get(c.path) ?? (c.synthetic ? 'synthetic' : 'own'),
+    pairs: leaves.filter(l => l.declared[1] === c.path).map(l => ({
+      key: l.declared[0],
+      unity: l.pair[2],
+      property: l.declared[3],
+      value: l.value,
+      declared: l.declared,
+      ...(l.clear ? { clear: true } : {}),
+    })),
+    suppressed: suppByPath?.get(c.path) ?? [],
     refs: refsOf(ctx, e, c, cells),
   }));
 };

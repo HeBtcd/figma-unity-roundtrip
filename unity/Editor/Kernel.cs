@@ -1,7 +1,9 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -13,10 +15,38 @@ namespace F2U
     {
         const string NodeKey = "Roundtrip.Node";
         const int ProcessTimeoutSeconds = 120;
-        const int PipeDrainTimeoutMilliseconds = 5000;
+        const int ShutdownWaitMs = 250;
+        const int MaxIrCacheEntries = 32;
+        const string WorkspaceSyncMarker = "$wsSync";
+
         static string CliKey => "Roundtrip.Cli:" + ProjectRoot;
         static string AdapterKey => "Roundtrip.Adapter:" + ProjectRoot;
-        static readonly SemaphoreSlim Turn = new SemaphoreSlim(1, 1);
+
+        static readonly object SessionLock = new object();
+        static readonly object InvalidationLock = new object();
+        static readonly HashSet<string> PendingInvalidatedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(false);
+
+        static SidecarSession activeSession;
+        static int nextReqId;
+        static long monotonicEpoch;
+
+        public static long Epoch => Interlocked.Read(ref monotonicEpoch);
+
+        [InitializeOnLoadMethod]
+        static void HookLifecycle()
+        {
+            AssemblyReloadEvents.beforeAssemblyReload -= OnShutdownEvent;
+            AssemblyReloadEvents.beforeAssemblyReload += OnShutdownEvent;
+            EditorApplication.quitting -= OnShutdownEvent;
+            EditorApplication.quitting += OnShutdownEvent;
+        }
+
+        static void OnShutdownEvent()
+        {
+            ShutdownSidecar();
+            ClearIrCache();
+        }
 
         public static string Node
         {
@@ -48,69 +78,6 @@ namespace F2U
         public static string RenderScript =>
             Path.GetFullPath(Path.Combine(PackageRoot(), "..", "render", "figma-render.mjs")).Replace('\\', '/');
 
-        static readonly Dictionary<string, (long stamp, Dictionary<string, object> ir)> IrCache = new Dictionary<string, (long, Dictionary<string, object>)>();
-
-        public static async Task<Dictionary<string, object>> RenderIr(string docPath, string frameId)
-        {
-            if (string.IsNullOrEmpty(docPath) || string.IsNullOrEmpty(frameId)) return null;
-            var abs = Path.IsPathRooted(docPath) ? docPath : Path.GetFullPath(Path.Combine(ProjectRoot, docPath));
-            if (!File.Exists(abs)) return null;
-            var stamp = File.GetLastWriteTimeUtc(abs).Ticks;
-            var cacheKey = abs + "#" + frameId;
-            if (IrCache.TryGetValue(cacheKey, out var hit) && hit.stamp == stamp) return hit.ir;
-            var script = RenderScript;
-            if (!File.Exists(script))
-            {
-                UnityEngine.Debug.LogWarning($"F2U RenderIr skipped: render script not found at '{script}'");
-                return null;
-            }
-            var node = Node;
-            var (json, renderError) = await Task.Run(() =>
-            {
-                try
-                {
-                    var info = new ProcessStartInfo
-                    {
-                        FileName = node,
-                        Arguments = KernelArgs.Join(script, abs, frameId),
-                        UseShellExecute = false,
-                        CreateNoWindow = true,
-                        RedirectStandardOutput = true,
-                        RedirectStandardError = true,
-                        StandardOutputEncoding = Encoding.UTF8,
-                        StandardErrorEncoding = Encoding.UTF8,
-                    };
-                    using (var process = Process.Start(info))
-                    {
-                        var output = process.StandardOutput.ReadToEndAsync();
-                        var stderr = process.StandardError.ReadToEndAsync();
-                        if (!process.WaitForExit(30000))
-                        {
-                            try { process.Kill(); }
-                            catch (InvalidOperationException) { }
-                            return ((Dictionary<string, object>)null, $"RenderIr timed out after 30s for '{abs}#{frameId}'");
-                        }
-                        if (process.ExitCode != 0)
-                        {
-                            var errText = stderr.Result?.Trim();
-                            return ((Dictionary<string, object>)null, $"RenderIr exited with code {process.ExitCode}: {errText}");
-                        }
-                        var parsed = Json.Parse(output.Result).Obj();
-                        return parsed != null
-                            ? (parsed, (string)null)
-                            : ((Dictionary<string, object>)null, $"RenderIr returned non-object JSON for '{abs}#{frameId}'");
-                    }
-                }
-                catch (Exception ex)
-                {
-                    return ((Dictionary<string, object>)null, $"RenderIr failed ({ex.GetType().Name}): {ex.Message}");
-                }
-            });
-            if (renderError != null) UnityEngine.Debug.LogWarning("F2U " + renderError);
-            if (json != null) IrCache[cacheKey] = (stamp, json);
-            return json;
-        }
-
         public static string Cli
         {
             get
@@ -133,11 +100,60 @@ namespace F2U
 
         internal static string PackageRootPath => PackageRoot().Replace('\\', '/');
 
+        public static readonly Queue<string> Recent = new Queue<string>();
+
+        static readonly Dictionary<string, (long stamp, Dictionary<string, object> ir, LinkedListNode<string> lru)> IrCache =
+            new Dictionary<string, (long, Dictionary<string, object>, LinkedListNode<string>)>(StringComparer.OrdinalIgnoreCase);
+        static readonly LinkedList<string> IrLru = new LinkedList<string>();
+
+        internal static void ClearIrCache()
+        {
+            IrCache.Clear();
+            IrLru.Clear();
+        }
+
+        internal static void NotifyPathsInvalidated(IEnumerable<string> paths)
+        {
+            if (paths == null) return;
+            lock (InvalidationLock)
+            {
+                foreach (var p in paths)
+                {
+                    if (!string.IsNullOrEmpty(p))
+                        PendingInvalidatedPaths.Add(p.Replace('\\', '/'));
+                }
+            }
+        }
+
+        static List<string> TakeInvalidatedPaths()
+        {
+            lock (InvalidationLock)
+            {
+                if (PendingInvalidatedPaths.Count == 0) return null;
+                var list = PendingInvalidatedPaths.ToList();
+                PendingInvalidatedPaths.Clear();
+                return list;
+            }
+        }
+
         public static Dictionary<string, object> Request(Workspace workspace)
         {
-            workspace.KernelRequests(out var pairs, out var records, out var made);
             return new Dictionary<string, object>
             {
+                ["project"] = ProjectRoot,
+                ["work"] = WorkDirectory,
+                ["packages"] = new List<object> { PackageRootPath },
+                [WorkspaceSyncMarker] = true,
+            };
+        }
+
+        static Dictionary<string, object> BuildDidChangePayload(Workspace workspace, long epoch, bool refresh, List<string> invalidatedPaths)
+        {
+            workspace.KernelRequests(out var pairs, out var records, out var made, out var writtenOverrides);
+            var msg = new Dictionary<string, object>
+            {
+                ["command"] = "workspace/didChange",
+                ["epoch"] = (double)epoch,
                 ["project"] = ProjectRoot,
                 ["work"] = WorkDirectory,
                 ["packages"] = new List<object> { PackageRootPath },
@@ -145,163 +161,229 @@ namespace F2U
                 ["pairs"] = pairs,
                 ["records"] = records,
                 ["made"] = made,
+                ["writtenOverrides"] = writtenOverrides,
             };
+            if (refresh) msg["refresh"] = true;
+            if (invalidatedPaths != null && invalidatedPaths.Count > 0)
+                msg["invalidatedPaths"] = invalidatedPaths.Cast<object>().ToList();
+            return msg;
         }
 
-        public static async Task<Dictionary<string, object>> Run(string command, Dictionary<string, object> request, Func<bool> wanted = null)
+        public static async Task<Dictionary<string, object>> RenderIr(string docPath, string frameId)
         {
-            var node = Node;
-            var cli = Cli;
-            var adapter = Adapter;
-            request["command"] = command;
-            var clock = System.Diagnostics.Stopwatch.StartNew();
-            var input = Json.Write(request);
-            var written = clock.ElapsedMilliseconds;
-            await Turn.WaitAsync();
-            var waited = clock.ElapsedMilliseconds;
-            try
+            if (string.IsNullOrEmpty(docPath) || string.IsNullOrEmpty(frameId)) return null;
+            var abs = Path.IsPathRooted(docPath) ? docPath : Path.GetFullPath(Path.Combine(ProjectRoot, docPath));
+            abs = abs.Replace('\\', '/');
+            if (!File.Exists(abs)) return null;
+            var stamp = File.GetLastWriteTimeUtc(abs).Ticks;
+            var cacheKey = abs + "#" + frameId;
+            if (IrCache.TryGetValue(cacheKey, out var hit) && hit.stamp == stamp)
             {
-                if (wanted != null && !wanted()) return new Dictionary<string, object> { ["ok"] = false, ["superseded"] = true };
-                var answer = await ServeOnce(node, cli, adapter, input);
-                Recent.Enqueue($"{command} json={written} wait={waited - written} run={clock.ElapsedMilliseconds - waited} serve in={input.Length / 1024}k");
-                while (Recent.Count > 40) Recent.Dequeue();
-                return answer;
+                IrLru.Remove(hit.lru);
+                IrLru.AddLast(hit.lru);
+                return hit.ir;
             }
-            finally
+
+            var ans = await Run("render-ir", new Dictionary<string, object>
             {
-                Turn.Release();
-            }
-        }
-
-        public static readonly Queue<string> Recent = new Queue<string>();
-
-        static Task Exited(Process process)
-        {
-            if (process.HasExited) return Task.CompletedTask;
-            var done = new TaskCompletionSource<bool>();
-            process.EnableRaisingEvents = true;
-            process.Exited += (_, __) => done.TrySetResult(true);
-            if (process.HasExited) done.TrySetResult(true);
-            return done.Task;
-        }
-
-        static async Task WriteInput(Process process, byte[] bytes)
-        {
-            await process.StandardInput.BaseStream.WriteAsync(bytes, 0, bytes.Length);
-            process.StandardInput.BaseStream.Flush();
-            process.StandardInput.Close();
-        }
-
-        static void Observe(Task task)
-        {
-            task.ContinueWith(t => { _ = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
-        }
-
-        static async Task<string> Drain(Task<string> task)
-        {
-            var done = await Task.WhenAny(task, Task.Delay(PipeDrainTimeoutMilliseconds));
-            if (done != task)
+                ["project"] = ProjectRoot,
+                ["work"] = WorkDirectory,
+                ["docPath"] = abs,
+                ["frameId"] = frameId,
+            });
+            if (!ans.At("ok").Flag())
             {
-                Observe(task);
+                var err = ans.At("error").Str();
+                if (!ans.At("superseded").Flag() && !string.IsNullOrEmpty(err))
+                    UnityEngine.Debug.LogWarning($"F2U RenderIr failed for '{abs}#{frameId}': {err}");
                 return null;
             }
-            return await task;
-        }
-
-        static string Short(string text)
-        {
-            if (text == null) return null;
-            text = text.Trim();
-            return text.Length <= 16384 ? text : text.Substring(0, 16384) + "\n...";
-        }
-
-        static void Kill(Process process)
-        {
-            try
+            var ir = ans.At("ir").Obj();
+            if (ir != null)
             {
-                if (!process.HasExited) process.Kill();
+                if (IrCache.TryGetValue(cacheKey, out var old))
+                    IrLru.Remove(old.lru);
+                var node = IrLru.AddLast(cacheKey);
+                IrCache[cacheKey] = (stamp, ir, node);
+                while (IrCache.Count > MaxIrCacheEntries && IrLru.First != null)
+                {
+                    var evictKey = IrLru.First.Value;
+                    IrLru.RemoveFirst();
+                    IrCache.Remove(evictKey);
+                }
             }
-            catch (InvalidOperationException) { }
-            catch (Exception ex)
-            {
-                UnityEngine.Debug.LogWarning($"F2U kernel process stop failed ({ex.GetType().Name}): {ex.Message}");
-            }
+            return ir;
         }
 
-        static async Task<Dictionary<string, object>> ServeOnce(string node, string cli, string adapter, string input)
+        public static Task<Dictionary<string, object>> Run(string command, Dictionary<string, object> request, Ticket ticket, int ticketId)
         {
-            if (!File.Exists(cli)) return Failure("kernel", $"Kernel CLI not found at '{cli}'");
+            return RunCore(command, request, ticket != null ? () => ticket.Current(ticketId) : (Func<bool>)null, ticket, ticketId);
+        }
+
+        public static Task<Dictionary<string, object>> Run(string command, Dictionary<string, object> request, Func<bool> wanted = null)
+        {
+            return RunCore(command, request, wanted, null, 0);
+        }
+
+        static async Task<Dictionary<string, object>> RunCore(
+            string command,
+            Dictionary<string, object> request,
+            Func<bool> wanted,
+            Ticket ticket,
+            int ticketId)
+        {
+            if (wanted != null && !wanted())
+                return Superseded();
+
+            var node = Node;
+            var cliPath = Cli;
+            var adapter = Adapter;
+            if (!File.Exists(cliPath)) return Failure("kernel", $"Kernel CLI not found at '{cliPath}'");
             if (!string.IsNullOrEmpty(adapter) && !File.Exists(adapter)) return Failure("adapter", $"Figma adapter bundle not found at '{adapter}'");
 
-            var args = string.IsNullOrEmpty(adapter)
-                ? KernelArgs.Quote(cli)
-                : KernelArgs.Join(cli, "--adapter", adapter);
-            Process process;
-            try
+            var clock = Stopwatch.StartNew();
+
+            var payload = request != null ? new Dictionary<string, object>(request) : new Dictionary<string, object>();
+            var usesWorkspaceSync = payload.Remove(WorkspaceSyncMarker);
+            var reqRefresh = payload.At("refresh").Flag();
+
+            SidecarSession session;
+            string startErrKind = null;
+            string startErrDetail = null;
+            lock (SessionLock)
             {
-                process = Process.Start(new ProcessStartInfo
+                if (activeSession == null || !activeSession.Matches(node, cliPath, adapter) || activeSession.IsDead)
                 {
-                    FileName = node,
-                    Arguments = args,
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    RedirectStandardInput = true,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    StandardOutputEncoding = Encoding.UTF8,
-                    StandardErrorEncoding = Encoding.UTF8,
+                    var old = activeSession;
+                    activeSession = null;
+                    if (old != null) old.CloseAsync();
+                    activeSession = SidecarSession.Start(node, cliPath, adapter, out startErrKind, out startErrDetail);
+                }
+                session = activeSession;
+            }
+            if (session == null)
+                return Failure(startErrKind ?? "crash", startErrDetail ?? "Failed to start sidecar");
+
+            if (wanted != null && !wanted())
+                return Superseded();
+
+            string didChangeJson = null;
+            Task syncBarrier = null;
+            lock (session.SyncLock)
+            {
+                if (wanted != null && !wanted())
+                    return Superseded();
+
+                if (usesWorkspaceSync)
+                {
+                    var ws = Workspace.instance;
+                    var wsVersion = ws.WorkspaceVersion;
+                    var curDoc = ws.CurrentDoc ?? "";
+                    var invalidated = TakeInvalidatedPaths();
+                    var needsSync = session.NeedsWorkspaceSync(wsVersion, curDoc) || reqRefresh || (invalidated != null && invalidated.Count > 0);
+                    if (needsSync)
+                    {
+                        var nextEpoch = Interlocked.Increment(ref monotonicEpoch);
+                        var didChange = BuildDidChangePayload(ws, nextEpoch, reqRefresh, invalidated);
+                        didChangeJson = Json.Write(didChange);
+                        session.MarkWorkspaceSynced(wsVersion, curDoc, nextEpoch);
+                        if (reqRefresh) payload.Remove("refresh");
+                        syncBarrier = session.EnqueueDidChange(didChangeJson);
+                    }
+                    else
+                    {
+                        syncBarrier = session.CurrentSyncBarrier;
+                    }
+                }
+                else
+                {
+                    syncBarrier = session.CurrentSyncBarrier;
+                }
+            }
+
+            var reqId = Interlocked.Increment(ref nextReqId);
+            payload["id"] = (double)reqId;
+            payload["command"] = command;
+            var reqJson = Json.Write(payload);
+            var writtenMs = clock.ElapsedMilliseconds;
+
+            if (wanted != null && !wanted())
+                return Superseded();
+
+            var pendingTask = session.RegisterPending(reqId);
+            if (ticket != null)
+            {
+                ticket.RegisterCancel(ticketId, () =>
+                {
+                    session.CancelPending(reqId);
                 });
             }
-            catch (System.ComponentModel.Win32Exception ex)
+
+            try
             {
-                return Failure("node", $"Unable to start Node.js ('{node}'): {ex.Message}");
+                if (syncBarrier != null)
+                    await syncBarrier;
+                if (wanted != null && !wanted())
+                {
+                    session.CancelPending(reqId);
+                    return Superseded();
+                }
+                await session.SendLineAsync(reqJson);
+
+                var timeoutTask = Task.Delay(TimeSpan.FromSeconds(ProcessTimeoutSeconds));
+                var finished = await Task.WhenAny(pendingTask, timeoutTask);
+                if (finished != pendingTask)
+                {
+                    session.FailPending(reqId, Failure("timeout", $"kernel timed out after {ProcessTimeoutSeconds}s"));
+                    InvalidateSession(session);
+                    return await pendingTask;
+                }
+
+                var answer = await pendingTask;
+                if (answer.At("epoch") is double ep && (long)ep > Epoch)
+                    Interlocked.Exchange(ref monotonicEpoch, (long)ep);
+
+                Recent.Enqueue($"{command}#{reqId} json={writtenMs}ms total={clock.ElapsedMilliseconds}ms in={(reqJson.Length + (didChangeJson?.Length ?? 0)) / 1024}k");
+                while (Recent.Count > 40) Recent.Dequeue();
+
+                if (wanted != null && !wanted())
+                    return Superseded();
+                return answer;
             }
             catch (Exception ex)
             {
+                session.FailPending(reqId, Failure("crash", $"{ex.GetType().Name}: {ex.Message}"));
+                InvalidateSession(session);
                 return Failure("crash", $"{ex.GetType().Name}: {ex.Message}");
             }
-            if (process == null) return Failure("node", node);
-
-            using (process)
-            {
-                var stdout = process.StandardOutput.ReadToEndAsync();
-                var stderr = process.StandardError.ReadToEndAsync();
-                var bytes = new UTF8Encoding(false).GetBytes(input + "\n");
-                Observe(WriteInput(process, bytes));
-                var exited = Exited(process);
-                var timeout = Task.Delay(TimeSpan.FromSeconds(ProcessTimeoutSeconds));
-                if (await Task.WhenAny(exited, timeout) != exited)
-                {
-                    Kill(process);
-                    await Task.WhenAny(exited, Task.Delay(PipeDrainTimeoutMilliseconds));
-                    var timeoutOut = Short(await Drain(stdout));
-                    var timeoutErr = Short(await Drain(stderr));
-                    var timeoutDetail = $"kernel timed out after {ProcessTimeoutSeconds}s";
-                    if (!string.IsNullOrEmpty(timeoutErr)) timeoutDetail += "\n" + timeoutErr;
-                    if (!string.IsNullOrEmpty(timeoutOut)) timeoutDetail += "\nstdout:\n" + timeoutOut;
-                    return Failure("timeout", timeoutDetail);
-                }
-
-                var output = await Drain(stdout);
-                var error = await Drain(stderr);
-                var text = output?.Trim();
-                if (!string.IsNullOrEmpty(text))
-                {
-                    try
-                    {
-                        var answer = Json.Parse(text).Obj();
-                        if (answer != null) return answer;
-                    }
-                    catch (Exception ex) when (ex is FormatException || ex is OverflowException)
-                    {
-                        return Failure("crash", $"invalid json from kernel ({ex.Message}): {Short(text)}");
-                    }
-                }
-                if (!string.IsNullOrEmpty(error)) return Failure("crash", Short(error));
-                if (process.ExitCode != 0) return Failure("crash", $"kernel exited with code {process.ExitCode}");
-                return Failure("crash", string.IsNullOrEmpty(output) ? "kernel produced no output" : Short(output));
-            }
         }
+
+        internal static void ShutdownSidecar()
+        {
+            SidecarSession old;
+            lock (SessionLock)
+            {
+                old = activeSession;
+                activeSession = null;
+            }
+            old?.CloseSync();
+        }
+
+        static void InvalidateSession(SidecarSession session)
+        {
+            lock (SessionLock)
+            {
+                if (ReferenceEquals(activeSession, session))
+                    activeSession = null;
+            }
+            session.CloseAsync();
+        }
+
+        static Dictionary<string, object> Superseded() => new Dictionary<string, object>
+        {
+            ["ok"] = false,
+            ["superseded"] = true,
+        };
 
         static Dictionary<string, object> Failure(string kind, string detail) => new Dictionary<string, object>
         {
@@ -309,5 +391,270 @@ namespace F2U
             ["kind"] = kind,
             ["error"] = detail,
         };
+
+        sealed class SidecarSession
+        {
+            readonly Process process;
+            readonly string node;
+            readonly string cli;
+            readonly string adapter;
+            readonly SemaphoreSlim writeLock = new SemaphoreSlim(1, 1);
+            public readonly object SyncLock = new object();
+            readonly ConcurrentDictionary<int, TaskCompletionSource<Dictionary<string, object>>> inflight =
+                new ConcurrentDictionary<int, TaskCompletionSource<Dictionary<string, object>>>();
+            readonly ConcurrentQueue<string> stderrTail = new ConcurrentQueue<string>();
+
+            volatile bool closed;
+            int syncedWsVersion = -1;
+            string syncedDoc;
+            Task syncBarrier = Task.CompletedTask;
+
+            public Task CurrentSyncBarrier => syncBarrier;
+
+            public Task EnqueueDidChange(string didChangeJson)
+            {
+                var prev = syncBarrier;
+                var next = SendAfterAsync(prev, didChangeJson);
+                syncBarrier = next;
+                return next;
+            }
+
+            async Task SendAfterAsync(Task prior, string line)
+            {
+                try { if (prior != null) await prior.ConfigureAwait(false); }
+                catch { }
+                await SendLineAsync(line).ConfigureAwait(false);
+            }
+
+            public bool IsDead
+            {
+                get
+                {
+                    if (closed) return true;
+                    try { return process.HasExited; }
+                    catch { return true; }
+                }
+            }
+
+            SidecarSession(Process process, string node, string cli, string adapter)
+            {
+                this.process = process;
+                this.node = node;
+                this.cli = cli;
+                this.adapter = adapter;
+                _ = Task.Run(ReadStdoutLoop);
+                _ = Task.Run(ReadStderrLoop);
+            }
+
+            public bool Matches(string n, string c, string a) =>
+                string.Equals(node, n, StringComparison.Ordinal)
+                && string.Equals(cli, c, StringComparison.Ordinal)
+                && string.Equals(adapter ?? "", a ?? "", StringComparison.Ordinal);
+
+            public bool NeedsWorkspaceSync(int wsVersion, string doc) =>
+                syncedWsVersion != wsVersion || !string.Equals(syncedDoc, doc, StringComparison.Ordinal);
+
+            public void MarkWorkspaceSynced(int wsVersion, string doc, long epoch)
+            {
+                syncedWsVersion = wsVersion;
+                syncedDoc = doc;
+            }
+
+            public static SidecarSession Start(string node, string cli, string adapter, out string errKind, out string errDetail)
+            {
+                errKind = null;
+                errDetail = null;
+                var args = string.IsNullOrEmpty(adapter)
+                    ? KernelArgs.Join(cli, "--serve")
+                    : KernelArgs.Join(cli, "--serve", "--adapter", adapter);
+                try
+                {
+                    var p = Process.Start(new ProcessStartInfo
+                    {
+                        FileName = node,
+                        Arguments = args,
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        RedirectStandardInput = true,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        StandardOutputEncoding = Encoding.UTF8,
+                        StandardErrorEncoding = Encoding.UTF8,
+                    });
+                    if (p == null)
+                    {
+                        errKind = "node";
+                        errDetail = node;
+                        return null;
+                    }
+                    return new SidecarSession(p, node, cli, adapter);
+                }
+                catch (System.ComponentModel.Win32Exception ex)
+                {
+                    errKind = "node";
+                    errDetail = $"Unable to start Node.js ('{node}'): {ex.Message}";
+                    return null;
+                }
+                catch (Exception ex)
+                {
+                    errKind = "crash";
+                    errDetail = $"{ex.GetType().Name}: {ex.Message}";
+                    return null;
+                }
+            }
+
+            public Task<Dictionary<string, object>> RegisterPending(int id)
+            {
+                var tcs = new TaskCompletionSource<Dictionary<string, object>>(TaskCreationOptions.RunContinuationsAsynchronously);
+                inflight[id] = tcs;
+                return tcs.Task;
+            }
+
+            public void FailPending(int id, Dictionary<string, object> result)
+            {
+                if (inflight.TryRemove(id, out var tcs))
+                    tcs.TrySetResult(result);
+            }
+
+            public void CancelPending(int id)
+            {
+                if (inflight.TryRemove(id, out var tcs))
+                    tcs.TrySetResult(Superseded());
+                if (closed || IsDead) return;
+                var cancelJson = "{\"command\":\"$/cancelRequest\",\"cancelId\":" + id + "}";
+                _ = SendLineFireAndForget(cancelJson);
+            }
+
+            async Task SendLineFireAndForget(string line)
+            {
+                try { await SendLineAsync(line); }
+                catch { }
+            }
+
+            public async Task SendLineAsync(string jsonLine)
+            {
+                if (closed || IsDead) throw new IOException("Sidecar process is not running");
+                var bytes = Utf8NoBom.GetBytes(jsonLine + "\n");
+                await writeLock.WaitAsync().ConfigureAwait(false);
+                try
+                {
+                    if (closed || IsDead) throw new IOException("Sidecar process is not running");
+                    var stream = process.StandardInput.BaseStream;
+                    await stream.WriteAsync(bytes, 0, bytes.Length).ConfigureAwait(false);
+                    await stream.FlushAsync().ConfigureAwait(false);
+                }
+                finally
+                {
+                    writeLock.Release();
+                }
+            }
+
+            async Task ReadStdoutLoop()
+            {
+                try
+                {
+                    string line;
+                    while ((line = await process.StandardOutput.ReadLineAsync().ConfigureAwait(false)) != null)
+                    {
+                        if (string.IsNullOrWhiteSpace(line)) continue;
+                        Dictionary<string, object> msg;
+                        try
+                        {
+                            msg = Json.Parse(line).Obj();
+                        }
+                        catch (Exception ex)
+                        {
+                            stderrTail.Enqueue($"bad json from sidecar: {ex.Message}");
+                            continue;
+                        }
+                        if (msg == null) continue;
+                        if (msg.TryGetValue("id", out var rawId) && rawId is double d)
+                        {
+                            var id = (int)d;
+                            if (inflight.TryRemove(id, out var tcs))
+                                tcs.TrySetResult(msg);
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    stderrTail.Enqueue($"stdout read failed: {ex.Message}");
+                }
+                finally
+                {
+                    OnProcessEnded();
+                }
+            }
+
+            async Task ReadStderrLoop()
+            {
+                try
+                {
+                    string line;
+                    while ((line = await process.StandardError.ReadLineAsync().ConfigureAwait(false)) != null)
+                    {
+                        stderrTail.Enqueue(line);
+                        while (stderrTail.Count > 32) stderrTail.TryDequeue(out _);
+                    }
+                }
+                catch { }
+            }
+
+            void OnProcessEnded()
+            {
+                closed = true;
+                var detail = string.Join("\n", stderrTail.ToArray()).Trim();
+                if (string.IsNullOrEmpty(detail))
+                {
+                    try
+                    {
+                        detail = process.HasExited ? $"kernel sidecar exited with code {process.ExitCode}" : "kernel sidecar closed unexpectedly";
+                    }
+                    catch
+                    {
+                        detail = "kernel sidecar closed unexpectedly";
+                    }
+                }
+                if (detail.Length > 16384) detail = detail.Substring(0, 16384) + "\n...";
+                var failure = Failure("crash", detail);
+                foreach (var kv in inflight.ToArray())
+                {
+                    if (inflight.TryRemove(kv.Key, out var tcs))
+                        tcs.TrySetResult(failure);
+                }
+                lock (SessionLock)
+                {
+                    if (ReferenceEquals(activeSession, this))
+                        activeSession = null;
+                }
+            }
+
+            public void CloseAsync()
+            {
+                if (closed) return;
+                closed = true;
+                _ = Task.Run(CloseSync);
+            }
+
+            public void CloseSync()
+            {
+                closed = true;
+                foreach (var kv in inflight.ToArray())
+                {
+                    if (inflight.TryRemove(kv.Key, out var tcs))
+                        tcs.TrySetResult(Superseded());
+                }
+                try { process.StandardInput.Close(); } catch { }
+                try
+                {
+                    if (!process.HasExited && !process.WaitForExit(ShutdownWaitMs))
+                    {
+                        try { process.Kill(); } catch { }
+                    }
+                }
+                catch { }
+                try { process.Dispose(); } catch { }
+            }
+        }
     }
 }

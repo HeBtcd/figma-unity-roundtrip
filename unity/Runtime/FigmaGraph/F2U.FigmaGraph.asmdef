@@ -1,9 +1,8 @@
 {
-  "name": "F2U.Vector",
+  "name": "F2U.FigmaGraph",
   "rootNamespace": "F2U",
   "references": [
     "F2U.Runtime",
-    "F2U.Paints",
     "UnityEngine.UI",
     "FigmaGraph"
   ],

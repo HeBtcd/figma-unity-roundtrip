@@ -26,7 +26,7 @@ namespace F2U
         }
     }
 
-    sealed class TmpCompanion : IRoundtripCompanion
+    sealed class TmpCompanion : IRoundtripCompanion, IRoundtripLockReasonProvider
     {
         static readonly Dictionary<string, string> HAlign = new Dictionary<string, string>
         {
@@ -41,25 +41,6 @@ namespace F2U
             ["TOP"] = "Top",
             ["CENTER"] = "Middle",
             ["BOTTOM"] = "Bottom",
-        };
-
-        static readonly Dictionary<string, string> TextCaseTag = new Dictionary<string, string>
-        {
-            ["ORIGINAL"] = "",
-            ["UPPER"] = "uppercase",
-            ["LOWER"] = "lowercase",
-        };
-
-        static readonly Dictionary<string, string> DecorationTag = new Dictionary<string, string>
-        {
-            ["NONE"] = "",
-            ["UNDERLINE"] = "u",
-            ["STRIKETHROUGH"] = "s",
-        };
-
-        static readonly HashSet<string> SupportedStyleKeys = new HashSet<string>
-        {
-            "fills", "fillPaints", "fontSize", "letterSpacing", "textCase", "textDecoration", "hyperlink", "styleID",
         };
 
         public bool AppliesTo(Object target) =>
@@ -155,10 +136,23 @@ namespace F2U
 
         public void CollectLocks(Object target, IReadOnlyDictionary<string, object> nodeFacts, HashSet<string> lockedProperties)
         {
-            if (target == null) return;
-            var p = new SerializedObject(target).FindProperty("m_enableAutoSizing");
-            if (p != null && p.propertyType == SerializedPropertyType.Boolean && p.boolValue)
-                lockedProperties.Add("m_fontSize");
+            if (IsAutoSizing(target)) lockedProperties.Add("m_fontSize");
+        }
+
+        public void CollectLocksWithReason(Object target, IReadOnlyDictionary<string, object> nodeFacts, Dictionary<string, string> lockedWithReason)
+        {
+            if (IsAutoSizing(target) && !lockedWithReason.ContainsKey("m_fontSize"))
+                lockedWithReason["m_fontSize"] = "TMP AutoSizing";
+        }
+
+        static bool IsAutoSizing(Object target)
+        {
+            if (target == null) return false;
+            using (var so = new SerializedObject(target))
+            {
+                var p = so.FindProperty("m_enableAutoSizing");
+                return p != null && p.propertyType == SerializedPropertyType.Boolean && p.boolValue;
+            }
         }
 
         public void CollectWrites(RoundtripNodeContext ctx, List<RoundtripWrite> writes) { }
@@ -184,8 +178,9 @@ namespace F2U
             switch (propertyPath)
             {
                 case "m_Color":
-                case "m_Sprite":
                     return figmaKind == "paints";
+                case "m_Sprite":
+                    return figmaKind == "paints" ? true : (bool?)null;
                 case "m_Enabled":
                     return figmaKind == "paints" || figmaKind == "bool" || figmaKind == "any" ? true : (bool?)null;
                 default:
@@ -251,7 +246,7 @@ namespace F2U
         public void CollectWrites(RoundtripNodeContext ctx, List<RoundtripWrite> writes) { }
     }
 
-    sealed class LayoutGroupCompanion : IRoundtripCompanion
+    sealed class LayoutGroupCompanion : IRoundtripCompanion, IRoundtripLockReasonProvider
     {
         static readonly PropertyInfo DrivenProps =
             typeof(RectTransform).GetProperty("drivenProperties", BindingFlags.Instance | BindingFlags.NonPublic);
@@ -288,6 +283,51 @@ namespace F2U
             if (!(DrivenProps?.GetValue(rt) is DrivenTransformProperties driven) || driven == DrivenTransformProperties.None) return;
             foreach (var (path, flags) in DrivenPaths)
                 if ((driven & flags) != 0) lockedProperties.Add(path);
+        }
+
+        public void CollectLocksWithReason(Object target, IReadOnlyDictionary<string, object> nodeFacts, Dictionary<string, string> lockedWithReason)
+        {
+            if (!(target is RectTransform rt)) return;
+            if (!(DrivenProps?.GetValue(rt) is DrivenTransformProperties driven) || driven == DrivenTransformProperties.None) return;
+            var reason = DriverReasonOf(rt);
+            foreach (var (path, flags) in DrivenPaths)
+                if ((driven & flags) != 0 && !lockedWithReason.ContainsKey(path))
+                    lockedWithReason[path] = reason;
+        }
+
+        static string DriverReasonOf(RectTransform rt)
+        {
+            if (rt == null) return "LayoutGroup";
+            var selfDriver = FindLayoutDriverName(rt.gameObject, selfOnly: true);
+            if (selfDriver != null) return selfDriver;
+            if (rt.parent != null)
+            {
+                var parentDriver = FindLayoutDriverName(rt.parent.gameObject, selfOnly: false);
+                if (parentDriver != null) return parentDriver;
+            }
+            return "LayoutGroup";
+        }
+
+        static string FindLayoutDriverName(GameObject go, bool selfOnly)
+        {
+            if (go == null) return null;
+            foreach (var c in go.GetComponents<Component>())
+            {
+                if (c == null) continue;
+                if (c is Behaviour b && !b.enabled) continue;
+                var typeName = c.GetType().Name;
+                if (selfOnly)
+                {
+                    if (typeName == "ContentSizeFitter" || typeName == "AspectRatioFitter")
+                        return typeName;
+                }
+                else
+                {
+                    if (typeName.EndsWith("LayoutGroup", StringComparison.Ordinal))
+                        return typeName;
+                }
+            }
+            return null;
         }
 
         public void CollectWrites(RoundtripNodeContext ctx, List<RoundtripWrite> writes) { }

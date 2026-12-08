@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { DECLARATIONS } from '../frontend/figma/figma.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const tablePath = process.env.F2U_DEFAULT_RULES ?? path.join(root, '..', 'unity', 'Templates', 'default.json');
@@ -99,29 +100,65 @@ test('SPEC 4.2: checked-in formatting is one row per line at four-space indent',
   assert.ok(rowLines.every(line => /^\s{4}\[".*"\],?$/.test(line)), 'row lines do not match canonical indentation');
 });
 
-const mirrorText = fs.readFileSync(path.join(root, '..', 'unity', 'Templates', 'mirror.json'), 'utf8');
-const mirrorRows = JSON.parse(mirrorText).pairs;
-const MIRRORS = [
-  'type:114:002812e29a174a8f8b99e868d4104943',
-  'type:114:457c552c0f1a428ebc0f4d47bc3e9452',
-  'type:114:514c65f340d84c17288acecd63342375',
-  'type:114:c1f1c5bf0a524aa892a5e3dd545a33ec',
-  'type:114:ce17028133c1445ebe8e3b44101f8b63',
-];
-const NON_CLIP_TYPES = ['BOOLEAN_OPERATION', 'ELLIPSE', 'GROUP', 'LINE', 'RECTANGLE', 'REGULAR_POLYGON', 'ROUNDED_RECTANGLE', 'STAR', 'TEXT', 'VECTOR'];
+const fgText = fs.readFileSync(path.join(root, '..', 'unity', 'Templates', 'figma-graph.json'), 'utf8');
+const fgRows = JSON.parse(fgText).pairs;
+const SURFACE = 'type:114:f2a050fa4c3e4b199a7d6c8e1f2b3a40';
+const IMG = 'type:114:fe87c0e1cc204ed48ad3b37840f39efc';
+const CLIP_TYPES = new Set(['COMPONENT', 'COMPONENT_SET', 'FRAME', 'SECTION', 'SYMBOL']);
+const NON_CLIP_TYPES = ['BOOLEAN_OPERATION', 'ELLIPSE', 'GROUP', 'INSTANCE', 'LINE', 'RECTANGLE', 'REGULAR_POLYGON', 'ROUNDED_RECTANGLE', 'STAR', 'TEXT', 'VECTOR'];
 
-test('item 5: every row onto a mirror component names the Figma field as its property', () => {
-  const onto = mirrorRows.filter(r => MIRRORS.includes(r[2]) && r[1] !== '');
-  assert.ok(onto.length > 0, 'no mirror rows');
+test('built-in default (figma-graph.json): every row onto FigmaSurface names the Figma field as its property', () => {
+  const onto = fgRows.filter(r => r[2] === SURFACE && r[1] !== '');
+  assert.ok(onto.length > 0, 'no FigmaSurface rows');
   for (const r of onto) assert.equal(r[3], r[1], JSON.stringify(r));
 });
 
-test('item 5: mirror.json is sorted, omits frameMaskDisabled on non-clipping types, and default rows never target mirrors', () => {
-  assert.deepEqual([...mirrorRows].sort(cmpRow), mirrorRows);
-  assert.equal(new Set(mirrorRows.map(r => JSON.stringify(r))).size, mirrorRows.length);
-  assert.ok(!mirrorText.startsWith('\ufeff'));
+test('built-in default (figma-graph.json): sorted, deduplicated, TEXT uses TMP only, INSTANCE uses skeleton only, default.json is independent', () => {
+  assert.deepEqual([...fgRows].sort(cmpRow), fgRows);
+  assert.equal(new Set(fgRows.map(r => JSON.stringify(r))).size, fgRows.length);
+  assert.ok(!fgText.startsWith('\ufeff'));
   for (const t of NON_CLIP_TYPES) {
-    assert.equal(mirrorRows.some(r => r[0] === t && r[1] === 'frameMaskDisabled'), false, `${t} must not bind frameMaskDisabled`);
+    assert.equal(fgRows.some(r => r[0] === t && r[1] === 'frameMaskDisabled'), false, `${t} must not bind frameMaskDisabled`);
   }
-  assert.deepEqual(rows.filter(r => MIRRORS.includes(r[2])), [], 'default.json must not depend on mirror components');
+  for (const t of CLIP_TYPES) {
+    assert.equal(fgRows.some(r => r[0] === t && r[1] === 'frameMaskDisabled' && r[2] === SURFACE), true, `${t} must bind frameMaskDisabled on FigmaSurface`);
+  }
+  assert.equal(fgRows.some(r => r[0] === 'TEXT' && (r[2] === SURFACE || r[2] === IMG)), false, 'TEXT must not bind FigmaSurface or Image');
+  assert.equal(fgRows.some(r => r[0] === 'INSTANCE' && (r[2] === SURFACE || r[2] === IMG)), false, 'INSTANCE must carry outer skeleton only');
+  assert.deepEqual(rows.filter(r => r[2] === SURFACE), [], 'default.json must not depend on FigmaSurface');
+});
+
+test('A2 exhaustiveness: every DECLARATIONS field is accounted for in figma-graph.json or explicit normalization/gap ledger', () => {
+  const mapped = new Set(fgRows.map(r => r[1]).filter(Boolean));
+  const normalizedOrBundled = new Set([
+    'transform.m01', 'transform.m10', 'transform.m11', 'rotation',
+    'isMask', 'clipsContent', 'rectangleCornerRadii',
+    'textData.characterStyleIDs', 'textData.styleOverrideTable', 'styledTextSegments',
+    'componentId', 'drawn',
+  ]);
+  const trackedGaps = new Set([
+    'blendMode', 'lineHeight', 'letterSpacing', 'textCase', 'textDecoration',
+    'paragraphIndent', 'paragraphSpacing', 'maxLines', 'textTruncation',
+    'layoutMode', 'primaryAxisSizingMode', 'counterAxisSizingMode',
+    'primaryAxisAlignItems', 'counterAxisAlignItems', 'layoutWrap',
+    'itemSpacing', 'counterAxisSpacing', 'paddingLeft', 'paddingRight',
+    'paddingTop', 'paddingBottom', 'layoutAlign', 'layoutGrow',
+    'layoutPositioning', 'constraints',
+  ]);
+
+  assert.equal(mapped.has('opacity'), true, 'opacity must be mapped in figma-graph.json');
+  assert.equal(trackedGaps.has('opacity'), false, 'opacity must not remain in trackedGaps');
+
+  for (const k of mapped) {
+    assert.equal(normalizedOrBundled.has(k), false, `overlap between mapped and normalizedOrBundled: ${k}`);
+    assert.equal(trackedGaps.has(k), false, `overlap between mapped and trackedGaps: ${k}`);
+  }
+  for (const k of normalizedOrBundled) {
+    assert.equal(trackedGaps.has(k), false, `overlap between normalizedOrBundled and trackedGaps: ${k}`);
+  }
+
+  for (const field of Object.keys(DECLARATIONS)) {
+    const accounted = mapped.has(field) || normalizedOrBundled.has(field) || trackedGaps.has(field);
+    assert.equal(accounted, true, `unaccounted DECLARATIONS field (silent drop hazard): ${field}`);
+  }
 });

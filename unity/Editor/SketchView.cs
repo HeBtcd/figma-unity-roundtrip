@@ -9,7 +9,10 @@ namespace F2U
 {
     class SketchView : ViewportCanvas
     {
-        static readonly Dictionary<string, (long stamp, Texture2D texture)> Previews = new Dictionary<string, (long, Texture2D)>();
+        const int MaxPreviewCache = 64;
+        static readonly Dictionary<string, (long stamp, Texture2D texture, LinkedListNode<string> lru)> Previews =
+            new Dictionary<string, (long, Texture2D, LinkedListNode<string>)>(StringComparer.OrdinalIgnoreCase);
+        static readonly LinkedList<string> PreviewLru = new LinkedList<string>();
         static bool cleanupHooked;
 
         static void EnsureCleanupHooked()
@@ -25,6 +28,7 @@ namespace F2U
             foreach (var entry in Previews.Values)
                 if (entry.texture != null) UnityEngine.Object.DestroyImmediate(entry.texture);
             Previews.Clear();
+            PreviewLru.Clear();
             if (cleanupHooked)
             {
                 UnityEditor.AssemblyReloadEvents.beforeAssemblyReload -= ClearPreviewCache;
@@ -44,6 +48,7 @@ namespace F2U
         public string selected;
         public Action<string> picked;
         public HashSet<string> lit;
+        public bool showUnpaired;
 
         public void Relight() => marks.MarkDirtyRepaint();
 
@@ -68,9 +73,12 @@ namespace F2U
 
         public void Show(Sketch next, List<TreeNode> frameNodes, string selection, string docPath = null, string frameId = null)
         {
+            var sketchChanged = next != sketch;
+            var selChanged = !string.Equals(selected, selection, StringComparison.Ordinal);
+            var nodesChanged = !ReferenceEquals(nodes, frameNodes);
             nodes = frameNodes ?? new List<TreeNode>();
             selected = selection;
-            if (next != sketch)
+            if (sketchChanged)
             {
                 sketch = next;
                 stage.Clear();
@@ -86,8 +94,10 @@ namespace F2U
                 irKey = key;
                 _ = LoadIrAsync(docPath, frameId, ++irTicket);
             }
-            MarkDirtyRepaint();
-            marks.MarkDirtyRepaint();
+            if (sketchChanged && image.image == null && stage.style.display != DisplayStyle.Flex)
+                MarkDirtyRepaint();
+            if (sketchChanged || selChanged || nodesChanged)
+                marks.MarkDirtyRepaint();
         }
 
         async System.Threading.Tasks.Task LoadIrAsync(string docPath, string frameId, int ticket)
@@ -139,11 +149,8 @@ namespace F2U
                 }
                 if (e.At("type").Str() == "ELLIPSE")
                 {
-                    var rx = (float)rect.At("w").Num() * 0.5f;
-                    var ry = (float)rect.At("h").Num() * 0.5f;
-                    var rr = Mathf.Min(rx, ry);
-                    el.style.borderTopLeftRadius = rr; el.style.borderTopRightRadius = rr;
-                    el.style.borderBottomRightRadius = rr; el.style.borderBottomLeftRadius = rr;
+                    var rr = Mathf.Min((float)rect.At("w").Num(), (float)rect.At("h").Num()) * 0.5f;
+                    NativeUi.SetRadius(el, rr);
                 }
                 foreach (var opRaw in e.At("ops").Arr())
                 {
@@ -173,12 +180,7 @@ namespace F2U
                     }
                     else if (kind == "stroke" && pKind == "solid")
                     {
-                        var w = (float)opObj.At("weight").Num();
-                        var col = IrColor(paint.At("color").Obj());
-                        el.style.borderLeftWidth = w; el.style.borderRightWidth = w;
-                        el.style.borderTopWidth = w; el.style.borderBottomWidth = w;
-                        el.style.borderLeftColor = col; el.style.borderRightColor = col;
-                        el.style.borderTopColor = col; el.style.borderBottomColor = col;
+                        NativeUi.SetBorder(el, (float)opObj.At("weight").Num(), IrColor(paint.At("color").Obj()));
                     }
                 }
                 if (el is Label label && text != null)
@@ -186,10 +188,7 @@ namespace F2U
                     var fs = (float)text.At("fontSize").Num();
                     if (fs > 0) label.style.fontSize = fs;
                     label.style.whiteSpace = WhiteSpace.Normal;
-                    label.style.marginLeft = 0; label.style.marginRight = 0;
-                    label.style.marginTop = 0; label.style.marginBottom = 0;
-                    label.style.paddingLeft = 0; label.style.paddingRight = 0;
-                    label.style.paddingTop = 0; label.style.paddingBottom = 0;
+                    NativeUi.SetZeroBox(label);
                     label.style.unityTextAlign = IrAlign(text.At("alignH").Str(), text.At("alignV").Str());
                 }
                 map[id] = el;
@@ -221,7 +220,8 @@ namespace F2U
             stage.style.height = sketch.h;
             stage.style.transformOrigin = new TransformOrigin(0, 0);
             stage.style.scale = new Scale(new Vector3(zoom, zoom, 1));
-            MarkDirtyRepaint();
+            if (image.image == null && stage.style.display != DisplayStyle.Flex)
+                MarkDirtyRepaint();
             marks.MarkDirtyRepaint();
         }
 
@@ -243,7 +243,12 @@ namespace F2U
         {
             if (string.IsNullOrEmpty(path) || !File.Exists(path)) return null;
             var stamp = File.GetLastWriteTimeUtc(path).Ticks;
-            if (Previews.TryGetValue(path, out var cached) && cached.texture != null && cached.stamp == stamp) return cached.texture;
+            if (Previews.TryGetValue(path, out var cached) && cached.texture != null && cached.stamp == stamp)
+            {
+                PreviewLru.Remove(cached.lru);
+                PreviewLru.AddLast(cached.lru);
+                return cached.texture;
+            }
             var bytes = File.ReadAllBytes(path);
             var texture = new Texture2D(2, 2, TextureFormat.RGBA32, false) { hideFlags = HideFlags.HideAndDontSave };
             if (!texture.LoadImage(bytes))
@@ -251,9 +256,24 @@ namespace F2U
                 UnityEngine.Object.DestroyImmediate(texture);
                 return null;
             }
-            if (cached.texture != null) UnityEngine.Object.DestroyImmediate(cached.texture);
+            if (cached.texture != null)
+            {
+                UnityEngine.Object.DestroyImmediate(cached.texture);
+                if (cached.lru != null) PreviewLru.Remove(cached.lru);
+            }
             EnsureCleanupHooked();
-            Previews[path] = (stamp, texture);
+            var node = PreviewLru.AddLast(path);
+            Previews[path] = (stamp, texture, node);
+            while (Previews.Count > MaxPreviewCache && PreviewLru.First != null)
+            {
+                var evictKey = PreviewLru.First.Value;
+                PreviewLru.RemoveFirst();
+                if (Previews.TryGetValue(evictKey, out var evicted))
+                {
+                    if (evicted.texture != null) UnityEngine.Object.DestroyImmediate(evicted.texture);
+                    Previews.Remove(evictKey);
+                }
+            }
             return texture;
         }
 
@@ -296,7 +316,61 @@ namespace F2U
         }
 
         static readonly Color Accent = new Color(0.33f, 0.59f, 0.9f, 1);
-        static readonly Color Unpaired = new Color(0.95f, 0.65f, 0.2f, 0.9f);
+        static readonly Color Unpaired = new Color(0.95f, 0.65f, 0.2f, 0.5f);
+
+        static List<TreeNode> CollectUnpairedFrontier(List<TreeNode> frameNodes)
+        {
+            var result = new List<TreeNode>();
+            if (frameNodes == null || frameNodes.Count == 0) return result;
+
+            var byId = new Dictionary<string, TreeNode>(frameNodes.Count);
+            foreach (var n in frameNodes)
+                if (!string.IsNullOrEmpty(n.id)) byId[n.id] = n;
+
+            var hasPairedMemo = new Dictionary<string, bool>(frameNodes.Count);
+            bool HasPaired(TreeNode n)
+            {
+                if (n == null || string.IsNullOrEmpty(n.id)) return false;
+                if (hasPairedMemo.TryGetValue(n.id, out var cached)) return cached;
+                hasPairedMemo[n.id] = false;
+                var hit = n.state == "paired";
+                if (!hit && n.children != null)
+                {
+                    foreach (var ch in n.children)
+                    {
+                        if (HasPaired(ch)) { hit = true; break; }
+                    }
+                }
+                hasPairedMemo[n.id] = hit;
+                return hit;
+            }
+
+            bool IsActionable(TreeNode n) =>
+                n != null
+                && n.state == "unpaired"
+                && n.visible
+                && !n.inPairedComponent
+                && string.IsNullOrEmpty(n.skip)
+                && string.IsNullOrEmpty(n.pass)
+                && !HasPaired(n);
+
+            var actionableIds = new HashSet<string>();
+            foreach (var n in frameNodes)
+                if (IsActionable(n) && !string.IsNullOrEmpty(n.id))
+                    actionableIds.Add(n.id);
+
+            foreach (var n in frameNodes)
+            {
+                if (!actionableIds.Contains(n.id)) continue;
+                var hiddenByAncestor = false;
+                for (var cur = n.parent; !string.IsNullOrEmpty(cur) && byId.TryGetValue(cur, out var p); cur = p.parent)
+                {
+                    if (actionableIds.Contains(p.id)) { hiddenByAncestor = true; break; }
+                }
+                if (!hiddenByAncestor) result.Add(n);
+            }
+            return result;
+        }
 
         void DrawMarks(MeshGenerationContext context)
         {
@@ -304,23 +378,25 @@ namespace F2U
             var painter = context.painter2D;
             var vis = View();
             if (float.IsNaN(vis.width) || vis.width <= 0) return;
-            painter.lineWidth = 1;
-            painter.strokeColor = Unpaired;
             const int Budget = 55000, StrokeCost = 64, SpeckCost = 32;
             var spent = 0;
-            foreach (var n in nodes)
+            if (showUnpaired)
             {
-                if (n.state != "unpaired" || !n.visible) continue;
-                var r = RectOf(n);
-                if (Off(r, vis) || r.width < 0.8f || r.height < 0.8f) continue;
-                var overBitmap = image.image != null;
-                var outline = r.width >= (overBitmap ? 24 : 8) && r.height >= (overBitmap ? 24 : 8);
-                if (!outline && overBitmap) continue;
-                var cost = outline ? StrokeCost : SpeckCost;
-                if (spent + cost > Budget) break;
-                spent += cost;
-                if (outline) Outline(painter, r);
-                else Box(painter, r.x + r.width / 2 - 1, r.y + r.height / 2 - 1, 2, 2, 0, Unpaired);
+                painter.lineWidth = 1;
+                painter.strokeColor = Unpaired;
+                var hasVisual = image.image != null || stage.style.display == DisplayStyle.Flex;
+                foreach (var n in CollectUnpairedFrontier(nodes))
+                {
+                    var r = RectOf(n);
+                    if (Off(r, vis) || r.width < 0.8f || r.height < 0.8f) continue;
+                    var outline = r.width >= (hasVisual ? 24 : 8) && r.height >= (hasVisual ? 24 : 8);
+                    if (!outline && hasVisual) continue;
+                    var cost = outline ? StrokeCost : SpeckCost;
+                    if (spent + cost > Budget) break;
+                    spent += cost;
+                    if (outline) Outline(painter, r);
+                    else Box(painter, r.x + r.width / 2 - 1, r.y + r.height / 2 - 1, 2, 2, 0, Unpaired);
+                }
             }
             if (lit != null)
             {
@@ -339,9 +415,12 @@ namespace F2U
             }
             var sel = nodes.Find(n => n.id == selected);
             if (sel == null) return;
+            var selRect = RectOf(sel);
+            if (!Off(selRect, vis) && selRect.width >= 1 && selRect.height >= 1)
+                Box(painter, selRect.x, selRect.y, selRect.width, selRect.height, 0, new Color(Accent.r, Accent.g, Accent.b, 0.14f));
             painter.lineWidth = 2;
             painter.strokeColor = Accent;
-            Outline(painter, RectOf(sel));
+            Outline(painter, selRect);
         }
 
         void Outline(Painter2D painter, Rect r)

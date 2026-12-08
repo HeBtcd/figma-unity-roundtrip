@@ -4,6 +4,16 @@ export { relOf };
 import { FAMILIES, DEFAULT_FAMILY, targetText, parseGid, GID_FILE, fileModel } from '../backend/unity/unityfile.mjs';
 import { parseRows, tablesOf } from '../core/rows.mjs';
 
+const extractRecords = (rawRecords, rawWritten) => {
+  const recRows = Array.isArray(rawRecords) ? rawRecords
+    : Array.isArray(rawRecords?.pairs) ? rawRecords.pairs : [];
+  const writtenOverrides = [
+    ...(Array.isArray(rawRecords?.writtenOverrides) ? rawRecords.writtenOverrides : []),
+    ...(Array.isArray(rawWritten) ? rawWritten : []),
+  ];
+  return { recRows, writtenOverrides };
+};
+
 const rowsOf = (pairs, records) => {
   const tables = tablesOf(pairs);
   const { rows, faults } = parseRows([...tables, Array.isArray(records) ? records : []], FAMILIES, DEFAULT_FAMILY);
@@ -33,29 +43,72 @@ export const isObject = (ctx, u) => {
 };
 
 export const contextOf = (req, opts = {}) => {
-  const rowIndex = rowsOf(req.pairs, req.records);
+  const trustCache = opts?.trustCache === true && req.refresh !== true;
+  const ws = workspace({ work: req.work, docs: req.docs ?? [], fresh: req.refresh === true, adapter: opts?.adapter ?? null, trustCache });
+  let view = projectView(req.project, req.work, req.packages, req.refresh === true, { trustCache });
+  let rowEntry;
+  const rc = opts?.rowCache;
+  if (rc && rc.pairs === req.pairs && rc.records === req.records && rc.writtenOverrides === req.writtenOverrides && rc.view === view) {
+    rowEntry = rc.value;
+  } else {
+    const { recRows, writtenOverrides } = extractRecords(req.records, req.writtenOverrides);
+    const rowIndex = rowsOf(req.pairs, recRows);
+    const objectRows = new Map();
+    for (const r of rowIndex.rows)
+      if (whole(r) && r.target.family === 'unity' && isObject({ view: () => view }, r[2])) {
+        if (!objectRows.has(r[2])) objectRows.set(r[2], []);
+        objectRows.get(r[2]).push(r[0]);
+      }
+    rowIndex.objectRows = objectRows;
+    rowEntry = { writtenOverrides, rowIndex, objectRows };
+    if (rc) {
+      rc.pairs = req.pairs;
+      rc.records = req.records;
+      rc.writtenOverrides = req.writtenOverrides;
+      rc.view = view;
+      rc.value = rowEntry;
+    }
+  }
+  const { writtenOverrides, rowIndex, objectRows } = rowEntry;
   const { rows, faults, recordTable } = rowIndex;
-  const ws = workspace({ work: req.work, docs: req.docs ?? [], fresh: req.refresh === true, adapter: opts?.adapter ?? null });
-  let view = projectView(req.project, req.work, req.packages, req.refresh === true);
   const files = new Map();
+  let refreshedMissing = false;
   const unityFile = guid => {
     if (files.has(guid)) return files.get(guid);
     let abs = view.fileOf(guid);
-    if (!abs) { view = projectView(req.project, req.work, req.packages, true); abs = view.fileOf(guid); }
-    const f = abs && fs.existsSync(abs) ? { abs, rel: view.pathOf(guid), model: fileModel(fs.readFileSync(abs, 'utf8')) } : null;
+    if (!abs && !trustCache && !refreshedMissing) {
+      refreshedMissing = true;
+      view = projectView(req.project, req.work, req.packages, true);
+      abs = view.fileOf(guid);
+    }
+    if (!abs || !fs.existsSync(abs)) {
+      files.set(guid, null);
+      opts?.unityFileCache?.delete(guid);
+      return null;
+    }
+    let f = null;
+    const shared = opts?.unityFileCache;
+    if (shared) {
+      let st;
+      try { st = fs.statSync(abs); } catch { st = null; }
+      const hit = shared.get(guid);
+      if (st && hit && hit.abs === abs && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+        f = hit.entry;
+      } else {
+        const entry = { abs, rel: view.pathOf(guid), model: fileModel(fs.readFileSync(abs, 'utf8')) };
+        if (st) shared.set(guid, { abs, mtimeMs: st.mtimeMs, size: st.size, entry });
+        f = entry;
+      }
+    } else {
+      f = { abs, rel: view.pathOf(guid), model: fileModel(fs.readFileSync(abs, 'utf8')) };
+    }
     files.set(guid, f);
     return f;
   };
-  const objectRows = new Map();
-  for (const r of rows)
-    if (whole(r) && r.target.family === 'unity' && isObject({ view: () => view }, r[2])) {
-      if (!objectRows.has(r[2])) objectRows.set(r[2], []);
-      objectRows.get(r[2]).push(r[0]);
-    }
-  rowIndex.objectRows = objectRows;
   return {
     req, ws, rows, faults, recordTable, rowIndex, unityFile, view: () => view, sourceOf: guid => view.prefabs.get(guid),
-    held: req.objects ?? {}, unseen: new Set(), objectsOf: objectRows,
+    held: req.objects ?? {}, unseen: new Set(), objectsOf: objectRows, writtenOverrides,
+    planCache: opts?.planCache ?? null,
   };
 };
 
