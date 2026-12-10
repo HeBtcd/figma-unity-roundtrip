@@ -644,14 +644,13 @@ test('LAW Ax7 explicit target: a "=t" row matched at a specific name writes t wh
     const slot = (t, b) => canon({ node: t }) + '|' + b;
     const settled = new Set([...out.plan.puts, ...out.plan.clears].map(p => slot(p.target.node, p.attr)));
     for (const f of out.faults) if (f.kind === 'conflict' && f.slot?.target.node !== undefined) settled.add(slot(f.slot.target.node, f.slot.attr));
-    const suppInh = new Set(out.suppressed.filter(x => x.kind === 'inherited' && x.target?.node !== undefined).map(x => slot(x.target.node, x.tattr)));
     for (const n of w.S.nodes) {
       if (excluded(n.id)) continue;
       for (const name of n.names.filter(k => k.reach === 'spec'))
         for (const [k, a, tg, b] of w.rules.flat()) {
           if (k !== name.key || a === '' || tg[0] !== '=' || !n.facts[a] || !tIds.has(tg.slice(1)) || claimed.has(canon([tg.slice(1), b]))) continue;
           if (n.facts[a].set !== undefined && JSON.stringify(n.facts[a].set).includes('$ref')) continue;
-          assert.ok(settled.has(slot(tg.slice(1), b)) || suppInh.has(slot(tg.slice(1), b)), `${n.id} lost its explicit write to ${tg} ${b}`);
+          assert.ok(settled.has(slot(tg.slice(1), b)), `${n.id} lost its explicit write to ${tg} ${b}`);
           if (!placed.has(n.id)) unplaced++;
         }
     }
@@ -863,30 +862,42 @@ test('LAW replaces + proto: nested swap replaces owned target and replays child 
   assert.equal(canon(r3.out), canon(r2.out));
 });
 
-test('LAW inherited + written 3-way branch: !derived->put, derived+written->1-shot clear, derived+!written->suppressed(inherited)', () => {
+test('LAW template interior protection + written 3-way branch: root->put, !derived->put, member+gen+written->1-shot clear, member+gen+!written->suppressed(inherited), member+spec->put', () => {
   const S = { nodes: [
     { id: 'm', parent: null, order: 0, names: [{ key: 'km', reach: 'spec' }], facts: {} },
-    { id: 'iDer', parent: null, order: 1, from: 'm', names: [{ key: 'kd', reach: 'spec' }], facts: { a: { set: 'V', inherited: true } } },
-    { id: 'iPlain', parent: null, order: 2, from: 'm', names: [{ key: 'kp', reach: 'spec' }], facts: { a: { set: 'V', inherited: true } } },
+    { id: 'm/c', parent: 'm', order: 0, names: [{ key: 'kmc', reach: 'spec' }], facts: {} },
+    { id: 'iDer', parent: null, order: 1, from: 'm', names: [{ key: 'kd', reach: 'spec' }, { key: 'T', reach: 'gen' }], facts: { a: { set: 'V', inherited: true } } },
+    { id: 'iMem', parent: 'iDer', order: 0, from: 'm/c', names: [{ key: 'kim', reach: 'spec' }, { key: 'T', reach: 'gen' }], facts: { a: { set: 'V', inherited: true }, e: { set: 'E', inherited: true } } },
+    { id: 'iPlain', parent: null, order: 2, from: 'm', names: [{ key: 'kp', reach: 'spec' }, { key: 'T', reach: 'gen' }], facts: { a: { set: 'V', inherited: true } } },
   ] };
   const T = { nodes: [
     { id: 'tm', parent: null, order: 0, parts: {} },
+    { id: 'tm/c', parent: 'tm', order: 0, parts: {} },
     { id: 'td', parent: null, order: 1, from: 'tm', parts: {} },
+    { id: 'td/c', parent: 'td', order: 0, from: 'tm/c', parts: {} },
     { id: 'tp', parent: null, order: 2, from: null, parts: {} },
   ], complete: true };
-  const rules = [[['km', '', '=tm', ''], ['kd', '', '=td', ''], ['kp', '', '=tp', ''], ['kd', 'a', '.', 'b'], ['kp', 'a', '.', 'b']]];
-  // 1) derived && !written -> suppressed(inherited); !derived -> put('V')
+  const rules = [[
+    ['km', '', '=tm', ''], ['kmc', '', '=tm/c', ''],
+    ['kd', '', '=td', ''], ['kim', '', '=td/c', ''], ['kp', '', '=tp', ''],
+    ['T', 'a', '.', 'b'], ['kim', 'e', '.', 'be'],
+  ]];
+  // 1) root (iDer->td, !isMember) and !derived (iPlain->tp) always put('V'); member + gen -> suppressed(inherited); member + spec -> put('E')
   const o1 = reconcile(S, T, rules, { records: [['iDer', 'td'], ['iPlain', 'tp']], claims: [], written: [] });
-  assert.deepEqual(o1.plan.puts, [{ target: { node: 'tp' }, attr: 'b', v: 'V', by: [['iPlain', 'a']] }]);
+  assert.deepEqual(o1.plan.puts, [
+    { target: { node: 'td' }, attr: 'b', v: 'V', by: [['iDer', 'a']] },
+    { target: { node: 'tp' }, attr: 'b', v: 'V', by: [['iPlain', 'a']] },
+    { target: { node: 'td/c' }, attr: 'be', v: 'E', by: [['iMem', 'e']] },
+  ]);
   assert.deepEqual(o1.plan.clears, []);
-  assert.ok(o1.suppressed.some(x => x.kind === 'inherited' && x.source === 'iDer' && x.target?.node === 'td' && x.tattr === 'b'));
-  // 2) derived && written -> 1-shot clear, then next step suppressed(inherited)
-  const w = { S, T, rules, own: { records: [['iDer', 'td'], ['iPlain', 'tp']], claims: [], written: [['iDer', 'td', 'b']] } };
+  assert.ok(o1.suppressed.some(x => x.kind === 'inherited' && x.source === 'iMem' && x.target?.node === 'td/c' && x.tattr === 'b'));
+  // 2) member + gen + written -> 1-shot clear, then next step converges to suppressed(inherited)
+  const w = { S, T, rules, own: { records: [['iDer', 'td'], ['iPlain', 'tp']], claims: [], written: [['iMem', 'td/c', 'b']] } };
   const r1 = step(w, backendOf(w));
-  assert.deepEqual(r1.out.plan.clears, [{ target: { node: 'td' }, attr: 'b', by: [['iDer', 'a']] }]);
+  assert.deepEqual(r1.out.plan.clears, [{ target: { node: 'td/c' }, attr: 'b', by: [['iMem', 'a']] }]);
   const r2 = step(w, r1.B);
   assert.deepEqual(r2.out.plan.clears, []);
-  assert.ok(r2.out.suppressed.some(x => x.kind === 'inherited' && x.source === 'iDer' && x.target?.node === 'td' && x.tattr === 'b'));
+  assert.ok(r2.out.suppressed.some(x => x.kind === 'inherited' && x.source === 'iMem' && x.target?.node === 'td/c' && x.tattr === 'b'));
   assert.equal(changes(r1.B, r2.out.plan), 0);
   const r3 = step(w, r2.B);
   assert.equal(canon(r3.out), canon(r2.out));
