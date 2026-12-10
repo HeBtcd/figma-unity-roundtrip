@@ -131,6 +131,7 @@ export const defines = (ctx, e, n) => {
 
 export const docsOf = ctx => ctx.ws.sessions.map(({ session, doc, index }) => ({
   source: session.source, id: session.documentId, name: session.file, nodes: index.all.length,
+  ...(session.fileKey ? { fileKey: session.fileKey } : {}),
   ...(session.noIdentity ? { noIdentity: true } : {}),
   frames: framesOf(doc).map(f => ({ id: f.id, name: f.name, w: f.size?.x ?? 0, h: f.size?.y ?? 0,
     preview: session.previews[session.ident.address(f.id)] ?? null })),

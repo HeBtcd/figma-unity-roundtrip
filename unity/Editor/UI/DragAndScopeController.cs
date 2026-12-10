@@ -292,7 +292,7 @@ namespace F2U
             {
                 DragAndDrop.visualMode = DragAndDropVisualMode.Rejected;
                 ev.StopPropagation();
-                if (perform) Debug.LogWarning($"Roundtrip: cannot bind '{propPath}' — locked by {lockReason}");
+                if (perform) Debug.LogWarning($"Figma Unity Roundtrip: cannot bind '{propPath}' — locked by {lockReason}");
                 return;
             }
 
@@ -357,10 +357,33 @@ namespace F2U
             return obj;
         }
 
+        internal static bool ShouldCollapseToTypeAddr(TreeNode n, string key, string gid)
+        {
+            if (n == null || string.IsNullOrEmpty(key) || string.IsNullOrEmpty(gid)) return false;
+            if (gid.StartsWith("type:", StringComparison.Ordinal)) return false;
+            var i = n.names != null ? n.names.IndexOf(key) : -1;
+            var scope = i >= 0 && n.scopes != null && i < n.scopes.Count ? n.scopes[i] : null;
+            if (string.Equals(scope, "type", StringComparison.Ordinal)) return true;
+            if (TreeScope.Defines(n, key)) return false;
+            if (string.Equals(scope, "component", StringComparison.Ordinal)
+                && gid.StartsWith("GlobalObjectId_V1-1-", StringComparison.Ordinal)
+                && GlobalObjectId.TryParse(gid, out var parsed))
+            {
+                var path = AssetDatabase.GUIDToAssetPath(parsed.assetGUID);
+                if (!string.IsNullOrEmpty(path) && path.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase))
+                {
+                    var genDir = (RoundtripSettings.Generated ?? "").Replace('\\', '/').TrimEnd('/');
+                    if (string.IsNullOrEmpty(genDir) || !path.StartsWith(genDir + "/", StringComparison.OrdinalIgnoreCase))
+                        return false;
+                }
+            }
+            return true;
+        }
+
         string ResolveTargetAddrForWrite(TreeNode n, string key, DropTarget t)
         {
             if (!string.IsNullOrEmpty(t.typeAddr)) return t.typeAddr;
-            if (!TreeScope.Defines(n, key))
+            if (ShouldCollapseToTypeAddr(n, key, t.gid))
                 return Apply.TypeAddr(ResolveCached(t.gid));
             return t.gid;
         }
@@ -450,7 +473,7 @@ namespace F2U
             veil.RegisterCallback<PointerDownEvent>(e => { if (e.target == veil) CloseScope(); });
             veil.RegisterCallback<DetachFromPanelEvent>(_ => { if (scopeVeil == veil) CloseScope(); });
 
-            var box = new VisualElement();
+            var box = new VisualElement { name = "f2u-scope-box" };
             box.AddToClassList("f2u-scopes");
             veil.Add(box);
 
@@ -480,6 +503,7 @@ namespace F2U
                 var key = c.key;
                 var chip = new Button(() => { CloseScope(); write(key); })
                 {
+                    name = "f2u-scope-" + (c.component ? "comp" : c.type ? "type" : "own") + "-" + key,
                     tooltip = c.component ? ComponentOf(nodes, key) : c.type ? key : n.name,
                 };
                 chip.AddToClassList("f2u-scope");
@@ -538,7 +562,7 @@ namespace F2U
                 }
                 else
                 {
-                    g = leaf && !TreeScope.Defines(nn, nn.names[i]) ? Apply.TypeAddr(ResolveCached(t.gid)) : t.gid;
+                    g = leaf && ShouldCollapseToTypeAddr(nn, nn.names[i], t.gid) ? Apply.TypeAddr(ResolveCached(t.gid)) : t.gid;
                 }
                 if (g == null) continue;
                 probe[0] = nn.names[i];

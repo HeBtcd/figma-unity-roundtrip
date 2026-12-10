@@ -1,8 +1,8 @@
 import { reconcile, canon } from '../core/reconcile.mjs';
-import { NONE, PASS } from '../core/rows.mjs';
+import { NONE, PASS, parseConstField } from '../core/rows.mjs';
 import { cellsOf } from '../frontend/figma/figma.mjs';
 import { isMasterType } from './model.mjs';
-import { parseGid, gidOf, GID_FILE, parseType, objectOf, goOf, childrenOf, parentOf, membersOf, componentsOf as partsOf } from '../backend/unity/unityfile.mjs';
+import { parseGid, gidOf, GID_FILE, parseType, objectOf, goOf, childrenOf, parentOf, membersOf, componentsOf as partsOf, sourceChain } from '../backend/unity/unityfile.mjs';
 import { fold, mintFileId } from '../backend/unity/ids.mjs';
 import { isObject, defines, whole, memberOfDef, relOf } from './context.mjs';
 import { valueAt } from './mu.mjs';
@@ -104,34 +104,35 @@ const rawCellMap = node => {
   return m;
 };
 
-const classifyCell = (e, cell, isDerived, masterNode) => {
+const classifyCell = (e, cell, isDerived, masterNode, slotMasterNode = null, swapped = false) => {
   if (!isDerived) return { overrideSource: cell.synthetic ? 'synthetic' : 'own', inherited: false };
   if (cell.synthetic) return { overrideSource: 'synthetic', inherited: true };
   const prov = e.node.provenance;
-  const masterCells = rawCellMap(masterNode);
+  const baseNode = (!swapped && slotMasterNode) ? slotMasterNode : (masterNode ?? slotMasterNode);
+  const baseCells = rawCellMap(baseNode);
+  const baseHas = Boolean(baseCells && baseCells.has(cell.path));
+  const baseValue = baseHas ? baseCells.get(cell.path) : undefined;
+
   if (prov?.hasProvenance) {
     if (prov.swappedTo && cell.path === 'componentId') return { overrideSource: 'swapped', inherited: false };
     if (fieldMatches(prov.propFields, cell.path)) return { overrideSource: 'component-prop', inherited: false };
     if (fieldMatches(prov.overriddenFields, cell.path)) return { overrideSource: 'overridden', inherited: false };
-    if (fieldMatches(prov.derivedFields, cell.path)) return { overrideSource: 'derived-layout', inherited: false };
     if (prov.uniformScaleFactor && fieldMatches(prov.uniformScaleFactor.scaledFields, cell.path)) return { overrideSource: 'overridden', inherited: false };
-    if (e.node.type === 'INSTANCE') {
-      if (cell.path.startsWith('transform.')) return { overrideSource: 'own', inherited: false };
-      if ((cell.path === 'name' || cell.path === 'visible' || cell.path === 'size.x' || cell.path === 'size.y')
-        && masterCells && canon(cell.v) !== canon(masterCells.get(cell.path))) {
-        return { overrideSource: 'overridden', inherited: false };
-      }
+    if (fieldMatches(prov.derivedFields, cell.path)) {
+      if (baseHas && canon(cell.v) === canon(baseValue)) return { overrideSource: 'inherited', inherited: true };
+      return { overrideSource: 'derived-layout', inherited: false, derived: true };
     }
+    if (baseHas && canon(cell.v) !== canon(baseValue)) return { overrideSource: 'overridden', inherited: false };
     return { overrideSource: 'inherited', inherited: true };
   }
-  if (e.node.type === 'INSTANCE' && cell.path.startsWith('transform.')) return { overrideSource: 'own', inherited: false };
-  if (masterCells) {
-    if (masterCells.has(cell.path) && canon(masterCells.get(cell.path)) === canon(cell.v)) {
-      return { overrideSource: 'inherited', inherited: true };
-    }
-    return { overrideSource: 'overridden', inherited: false };
+  if (baseHas) {
+    return canon(baseValue) === canon(cell.v)
+      ? { overrideSource: 'inherited', inherited: true }
+      : { overrideSource: 'overridden', inherited: false };
   }
-  return { overrideSource: 'own', inherited: false };
+  return baseNode
+    ? { overrideSource: 'overridden', inherited: false }
+    : { overrideSource: 'own', inherited: false };
 };
 
 export function sourceBaseOf(ctx) {
@@ -143,6 +144,12 @@ export function sourceBaseOf(ctx) {
   const enclosingInst = e => {
     for (let x = e.parent; x; x = x.parent)
       if (x.node.type === 'INSTANCE' && x.node.component !== undefined) return x;
+    return null;
+  };
+  const isPlacedMaster = e => !e.internal && isMasterType(e.node)
+    && e.parent != null && e.parent.node.type !== 'CANVAS' && e.parent.node.type !== 'COMPONENT_SET';
+  const enclosingPlacedMaster = e => {
+    for (let x = e; x; x = x.parent) if (isPlacedMaster(x)) return x;
     return null;
   };
   const masterEntryOf = (token, n) => {
@@ -164,14 +171,12 @@ export function sourceBaseOf(ctx) {
     const key = rel === '' ? token : `${token}/${rel}`;
     const nLike = { key, token };
     const hit = masterEntryOf(token, nLike);
-    if (hit?.authoritative && byId.has(idOf(hit.entry))) return { id: idOf(hit.entry), entry: hit.entry };
+    const placed = hit?.entry && enclosingPlacedMaster(hit.entry);
+    if (hit?.authoritative && !placed && byId.has(idOf(hit.entry))) return { id: idOf(hit.entry), entry: hit.entry };
     const id = `master:${key}`;
     if (!depMasters.has(id)) {
       const depEntry = hit?.entry ?? null;
-      const facts = depEntry
-        ? Object.fromEntries(cellsOf(depEntry.node).map(c => [c.path, { set: c.v }]))
-        : {};
-      facts[SELF] = { set: { $ref: id } };
+      const facts = { [SELF]: { set: { $ref: id } } };
       const nodeObj = {
         id,
         parent: null,
@@ -182,6 +187,7 @@ export function sourceBaseOf(ctx) {
         facts,
         entry: depEntry,
         virtual: !depEntry,
+        anchor: true,
       };
       depMasters.set(id, nodeObj);
       if (depEntry?.node.type === 'INSTANCE' && depEntry.node.component && depEntry.node.component !== token) {
@@ -196,7 +202,7 @@ export function sourceBaseOf(ctx) {
     if (!n) return null;
     const token = n.token;
     const hit = masterEntryOf(token, n);
-    if (hit?.authoritative && hit.entry !== e && byId.has(idOf(hit.entry))) return { id: idOf(hit.entry), entry: hit.entry };
+    if (hit?.authoritative && !enclosingPlacedMaster(hit.entry) && hit.entry !== e && byId.has(idOf(hit.entry))) return { id: idOf(hit.entry), entry: hit.entry };
     const rel = relOf(n) ?? '';
     const res = ensureMasterByToken(token, rel);
     const mNode = depMasters.get(res.id);
@@ -214,16 +220,28 @@ export function sourceBaseOf(ctx) {
   for (const e of entries) {
     const sid = idOf(e);
     const enc = enclosingInst(e);
+    const placedM = enclosingPlacedMaster(e);
+    const usePlacedSlot = Boolean(placedM && placedM !== e && (!enc || placedM.depth > enc.depth));
     let from = null;
     let proto = null;
     let effectiveMasterEntry = null;
+    let slotMasterEntry = null;
+    let isSwapped = false;
 
-    if (e.node.type === 'INSTANCE' && e.node.component !== undefined) {
+    if (placedM === e) {
+      const ownName = e.names.find(n => n.at === 'component' && relOf(n) === '') ?? null;
+      const ownMaster = ownName ? masterOf(e, ownName) : null;
+      from = ownMaster?.id ?? null;
+      effectiveMasterEntry = ownMaster?.entry ?? null;
+    } else if (e.node.type === 'INSTANCE' && e.node.component !== undefined) {
       const ownName = nameFor(e, e.node.component);
-      const ownMaster = ownName && !defines(ctx, e, ownName) ? masterOf(e, ownName) : null;
-      if (enc) {
-        const slotName = nameFor(e, enc.node.component);
-        const slotMaster = slotName && !defines(ctx, e, slotName) ? masterOf(e, slotName) : null;
+      const ownMaster = ownName && (!defines(ctx, e, ownName) || placedM) ? masterOf(e, ownName) : null;
+      const enclosing = usePlacedSlot ? placedM : enc;
+      const placedTok = placedM ? (placedM.node.component ?? placedM.names.find(n => n.at === 'component' && relOf(n) === '')?.token ?? null) : null;
+      const encTok = usePlacedSlot ? placedTok : enc?.node.component;
+      if (enclosing && encTok) {
+        const slotName = nameFor(e, encTok);
+        const slotMaster = slotName && (!defines(ctx, e, slotName) || placedM) ? masterOf(e, slotName) : null;
         from = slotMaster?.id ?? ownMaster?.id ?? null;
         const slotComp = slotMaster?.entry?.node?.component ?? null;
         const swapped = Boolean(
@@ -233,6 +251,8 @@ export function sourceBaseOf(ctx) {
         );
         if (swapped && ownMaster && ownMaster.id !== from) proto = ownMaster.id;
         effectiveMasterEntry = ownMaster?.entry ?? slotMaster?.entry ?? null;
+        slotMasterEntry = slotMaster?.entry ?? null;
+        isSwapped = swapped;
       } else {
         const wasTok = e.node.wasComponent ?? e.node.provenance?.swappedTo?.wasToken ?? null;
         if (wasTok && wasTok !== e.node.component) {
@@ -244,17 +264,29 @@ export function sourceBaseOf(ctx) {
         }
         effectiveMasterEntry = ownMaster?.entry ?? null;
       }
+    } else if (usePlacedSlot) {
+      const placedTok = placedM.node.component ?? placedM.names.find(n => n.at === 'component' && relOf(n) === '')?.token ?? null;
+      const slotName = placedTok ? nameFor(e, placedTok) : null;
+      const slotMaster = slotName ? masterOf(e, slotName) : null;
+      from = slotMaster?.id ?? null;
+      effectiveMasterEntry = slotMaster?.entry ?? null;
+      slotMasterEntry = slotMaster?.entry ?? null;
     } else if (enc) {
       const slotName = nameFor(e, enc.node.component);
       const slotMaster = slotName && !defines(ctx, e, slotName) ? masterOf(e, slotName) : null;
       from = slotMaster?.id ?? null;
       effectiveMasterEntry = slotMaster?.entry ?? null;
+      slotMasterEntry = slotMaster?.entry ?? null;
     }
 
     const isDerived = from != null || proto != null;
     const names = e.names.map(x => ({
       key: x.key,
-      reach: x.at === 'own' || x.at === 'only' || (x.at === 'component' && defines(ctx, e, x)) ? 'spec' : 'gen',
+      reach: x.at === 'own' || x.at === 'only' || (x.at === 'component' && !placedM && defines(ctx, e, x))
+        ? 'spec'
+        : x.at === 'component'
+          ? 'comp'
+          : 'gen',
       at: x.at,
       token: x.token,
     }));
@@ -263,9 +295,20 @@ export function sourceBaseOf(ctx) {
     const facts = {};
     const srcByPath = new Map();
     for (const c of cells) {
-      const { overrideSource, inherited } = classifyCell(e, c, isDerived, effectiveMasterEntry?.node ?? null);
+      const { overrideSource, inherited, derived } = classifyCell(
+        e, c, isDerived,
+        effectiveMasterEntry?.node ?? null,
+        slotMasterEntry?.node ?? null,
+        isSwapped
+      );
       srcByPath.set(c.path, overrideSource);
-      facts[c.path] = inherited ? { set: c.v, inherited: true } : { set: c.v };
+      const isFrameRelative = c.path.startsWith('transform.') || c.path === 'size.x' || c.path === 'size.y';
+      facts[c.path] = {
+        set: c.v,
+        ...(inherited ? { inherited } : {}),
+        ...(derived ? { derived: true } : {}),
+        ...(isFrameRelative ? { frameRelative: true } : {}),
+      };
     }
     facts[SELF] = { set: { $ref: sid } };
     overrideSourceByNode.set(sid, srcByPath);
@@ -308,8 +351,8 @@ function compileRules(ctx, base) {
     if (!loweredByKey.has(k[0])) loweredByKey.set(k[0], []);
     loweredByKey.get(k[0]).push(l);
   };
-  const sameGoAsPaired = (key, targetGid) => {
-    const pg = parseGid(targetGid);
+  const inSamePrefabSubtree = (key, target) => {
+    const pg = parseGid(target);
     if (!pg || pg.type !== GID_FILE) return false;
     const paired = pairedGoByKey.get(key);
     if (!paired) return true;
@@ -319,10 +362,15 @@ function compileRules(ctx, base) {
     if (!f) return true;
     const tgo = goOf(f, pg, ctx.sourceOf);
     if (!tgo) return true;
-    const tgoGid = tgo.prefab && tgo.prefab !== '0'
-      ? gidOf(GID_FILE, pg.guid, `${fold([tgo.prefab, tgo.object])}`, '0')
-      : gidOf(GID_FILE, pg.guid, `${tgo.object}`, '0');
-    return tgoGid === paired;
+    let cur = tgo;
+    for (let depth = 0; cur && depth < 64; depth++) {
+      const curGid = cur.prefab && cur.prefab !== '0'
+        ? gidOf(GID_FILE, pg.guid, `${fold([cur.prefab, cur.object])}`, '0')
+        : gidOf(GID_FILE, pg.guid, `${cur.object}`, '0');
+      if (curGid === paired) return true;
+      cur = parentOf(f, cur, ctx.sourceOf);
+    }
+    return false;
   };
 
   const minArchetypeTable = new Map();
@@ -363,7 +411,7 @@ function compileRules(ctx, base) {
     let at;
     if (isType) {
       at = target === 'type:1' ? '.' : `./${target}`;
-    } else if (base.componentKeys.has(key) && parseGid(target)?.type === GID_FILE && sameGoAsPaired(key, target)) {
+    } else if (base.componentKeys.has(key) && parseGid(target)?.type === GID_FILE && inSamePrefabSubtree(key, target)) {
       at = `./src:${target}`;
     } else {
       at = `=${target}`;
@@ -437,16 +485,37 @@ function targetOf(ctx, seeds) {
       const id = emit(g);
       const parts = {};
       const counts = new Map();
+      const chain = sourceChain(f, g, ctx.sourceOf);
+      const from = chain[0] ?? null;
+      for (const srcId of chain) {
+        parts[`src:${srcId}`] = id;
+        const p = parseGid(srcId);
+        if (p?.guid) sources.add(p.guid);
+      }
+      parts[`src:${id}`] ??= id;
       for (const c of partsOf(f, g, ctx.sourceOf)) {
         const co = objectOf(f, c, ctx.sourceOf);
         if (!co) continue;
         const cg = emit(c);
         registerPart(parts, counts, { cls: co.classId, script: co.members?.m_Script?.guid ?? null, typeName: co.typeName }, cg);
-        parts[`src:${(c.prefab === g.prefab && srcOf(c.object)) || cg}`] = cg;
+        const cChain = sourceChain(f, c, ctx.sourceOf);
+        for (const srcId of cChain) parts[`src:${srcId}`] = cg;
+        parts[`src:${cg}`] ??= cg;
       }
-      parts[`src:${srcOf(g.object) ?? id}`] = id;
-      add({ id, parent, order, from: srcOf(g.object), parts });
-      (childrenOf(f, g, ctx.sourceOf) ?? []).forEach((k, i) => visit({ ...k.g, type: GID_FILE, guid }, id, i));
+      add({ id, parent, order, from, parts });
+      const kidIds = [];
+      (childrenOf(f, g, ctx.sourceOf) ?? []).forEach((k, i) => {
+        const kidId = emit({ ...k.g, type: GID_FILE, guid });
+        visit({ ...k.g, type: GID_FILE, guid }, id, i);
+        kidIds.push(kidId);
+      });
+      for (const kidId of kidIds) {
+        const cp = nodes.get(kidId)?.parts;
+        if (!cp) continue;
+        for (const [k, v] of Object.entries(cp)) {
+          if (k.startsWith('src:') && !(k in parts)) parts[k] = v;
+        }
+      }
     };
     let order = 0;
     for (const [id, b] of f.blocks) {
@@ -480,6 +549,7 @@ function targetOf(ctx, seeds) {
     const rename = id => { const p = parseGid(id); return p && p.guid === assetGuid ? sceneId(p.object, g.prefab) : null; };
     const under = new Set([rootSrc]);
     for (let grew = true; grew;) { grew = false; for (const n of srcNodes) if (!under.has(n.id) && under.has(n.parent)) { under.add(n.id); grew = true; } }
+    const addedIds = [];
     for (const n of srcNodes) {
       if (!under.has(n.id)) continue;
       const id = rename(n.id), mh = ctx.held[id];
@@ -494,8 +564,24 @@ function targetOf(ctx, seeds) {
           parts[`src:${c.srcId ?? gidOf(GID_FILE, assetGuid, c.object, '0')}`] = cg;
         }
         parts[`src:${n.id}`] = id;
+        for (const [k, targetInAsset] of Object.entries(n.parts ?? {})) {
+          if (!k.startsWith('src:') || k in parts) continue;
+          if (targetInAsset === n.id) parts[k] = id;
+          else if (parts[`src:${targetInAsset}`]) parts[k] = parts[`src:${targetInAsset}`];
+        }
       }
       add({ id, parent: n.id === rootSrc ? h.parent ?? null : rename(n.parent), order: n.order, from: n.id, parts });
+      addedIds.push(id);
+    }
+    const rootInstId = rename(rootSrc);
+    for (let i = addedIds.length - 1; i >= 0; i--) {
+      const cn = nodes.get(addedIds[i]);
+      if (!cn?.parts || cn.id === rootInstId) continue;
+      const pn = nodes.get(cn.parent);
+      if (!pn?.parts) continue;
+      for (const [k, v] of Object.entries(cn.parts)) {
+        if (k.startsWith('src:') && !(k in pn.parts)) pn.parts[k] = v;
+      }
     }
     return true;
   };
@@ -520,6 +606,9 @@ function targetOf(ctx, seeds) {
       }
     }
     const from = h.prefab?.srcChain?.[0] ?? (g.prefab !== '0' && assetGuid ? gidOf(GID_FILE, assetGuid, g.object, '0') : null);
+    if (parts) {
+      for (const sId of h.prefab?.srcChain ?? []) parts[`src:${sId}`] ??= s;
+    }
     add({ id: s, parent: h.parent ?? null, order: typeof h.siblingIndex === 'number' ? h.siblingIndex : 0, from, parts });
   }
   for (const n of nodes.values()) {
@@ -713,9 +802,20 @@ function winningRowsOf(S, R, T, out) {
   return { counterpart, winners };
 }
 
-const buildReplaces = (ctx, S, T, out, leaves, fresh) => {
+const effectiveParentFn = (S, R) => {
+  const passKeys = new Set(R.lowered.filter(l => l.k[2] === PASS && l.k[1] === '').map(l => l.k[0]));
+  const passed = new Set(S.nodes.filter(n => n.names.some(x => (x.reach === 'spec' || x.reach === 'comp') && passKeys.has(x.key))).map(n => n.id));
+  return e => {
+    let x = e?.parent ?? null;
+    while (x && passed.has(S.idOf(x))) x = x.parent;
+    return x;
+  };
+};
+
+const buildReplaces = (ctx, S, T, out, leaves, fresh, effectiveParentOf = null) => {
   const rawReplaces = out.plan.replaces ?? [];
   if (rawReplaces.length === 0) return [];
+  const resolveParent = effectiveParentOf ?? (e => e?.parent ?? null);
   const createBySeed = new Map((out.plan.creates ?? []).map(c => [c.seed, c]));
   const underSeed = root => {
     const set = new Set([root]);
@@ -739,12 +839,12 @@ const buildReplaces = (ctx, S, T, out, leaves, fresh) => {
     };
     for (const l of leaves) {
       if (sub.has(l.at) && !l.clear) {
-        pushKeep({ source: l.at, field: l.declared[1], target: l.pair[2], property: l.pair[3], value: quantize(l.value), ...(l.box ? { box: quantize(l.box) } : {}) });
+        pushKeep({ source: l.at, field: l.declared[1], target: l.pair[2], property: l.pair[3], value: quantize(l.value), ...(l.box ? { box: quantize(l.box) } : {}), ...(l.frame ? { frame: quantize(l.frame) } : {}) });
       }
     }
     for (const l of fresh) {
       if (l.source && sub.has(l.source) && !l.clear) {
-        pushKeep({ source: l.source, field: l.field, target: l.unity ?? l.type, type: l.type, property: l.property, value: quantize(l.value), ...(l.box ? { box: quantize(l.box) } : {}) });
+        pushKeep({ source: l.source, field: l.field, target: l.unity ?? l.type, type: l.type, property: l.property, value: quantize(l.value), ...(l.box ? { box: quantize(l.box) } : {}), ...(l.frame ? { frame: quantize(l.frame) } : {}) });
       }
     }
     for (const p of out.plan.puts ?? []) {
@@ -762,14 +862,18 @@ const buildReplaces = (ctx, S, T, out, leaves, fresh) => {
         const partGid = sourceMember && p.target.part ? (T.get(sourceMember)?.parts?.[p.target.part] ?? null) : sourceMember;
         target = partGid ?? p.target.part ?? p.target.seed;
       }
-      let value, box;
+      let value, box, frame;
+      const cst = parseConstField(attr);
       if (attr === SELF) {
         value = { $ref: sourceMember ?? target };
+      } else if (cst?.ok) {
+        value = quantize(cst.value);
       } else {
-        const v = valueAt(ctx, e, attr, target);
+        const v = valueAt(ctx, e, attr, target, undefined, { parentEntry: resolveParent(e) });
         if (v.missing !== undefined || v.value === undefined) continue;
         value = quantize(v.value);
         if (v.box) box = quantize(v.box);
+        if (v.frame) frame = quantize(v.frame);
       }
       pushKeep({
         source: sid,
@@ -780,6 +884,7 @@ const buildReplaces = (ctx, S, T, out, leaves, fresh) => {
         property: p.attr,
         value,
         ...(box ? { box } : {}),
+        ...(frame ? { frame } : {}),
       });
     }
     const e = S.byId.get(r.seed);
@@ -812,6 +917,7 @@ export function leavesOf(ctx, trust = false, planned = null, made = null) {
   }
   const { S, R, T, out, claimReasons } = planned ?? planOf(ctx, null, trust);
   const { counterpart, winners } = winningRowsOf(S, R, T, out);
+  const effectiveParentOf = effectiveParentFn(S, R);
   const fresh = [];
   const leaves = [];
   const ops = [];
@@ -832,15 +938,17 @@ export function leavesOf(ctx, trust = false, planned = null, made = null) {
     const m = target === undefined ? made?.get(p.target.seed) : undefined;
     if (m) {
       const leaf = { index: m.index, type: p.target.part ?? 'type:1', field: attr, property: p.attr, source: sid, unity: m.unity };
+      const cst = parseConstField(attr);
       if (attr === SELF) leaf.value = { $ref: m.unity };
+      else if (cst?.ok) leaf.value = cst.value;
       else {
-        const { missing, ...v } = valueAt(ctx, e, attr, m.unity, m.cells?.(e));
+        const { missing, ...v } = valueAt(ctx, e, attr, m.unity, m.cells?.(e), { parentEntry: effectiveParentOf(e) });
         if (missing !== undefined || v.value === undefined) { fault({ kind: 'unencodable', source: sid, field: attr, target: m.unity, property: p.attr, missing: missing ?? 'no value' }); continue; }
         Object.assign(leaf, v);
       }
       fresh.push(leaf); ledger.leaf++;
       const opKind = m.derived ? 'set-mod' : 'set-prop';
-      const op = { kind: opKind, target: m.unity, type: leaf.type, property: p.attr, value: quantize(leaf.value), ...(leaf.box ? { box: quantize(leaf.box) } : {}), source: sid, field: attr };
+      const op = { kind: opKind, target: m.unity, type: leaf.type, property: p.attr, value: quantize(leaf.value), ...(leaf.box ? { box: quantize(leaf.box) } : {}), ...(leaf.frame ? { frame: quantize(leaf.frame) } : {}), source: sid, field: attr };
       if (opKind === 'set-mod') op.recordWritten = [sid, m.unity, p.attr];
       ops.push(op);
       continue;
@@ -849,11 +957,14 @@ export function leavesOf(ctx, trust = false, planned = null, made = null) {
     const declared = win?.row;
     if (!declared) { fault({ kind: 'undeclared', source: sid, field: attr, target, property: p.attr }); continue; }
     const leaf = { pair: [declared[0], declared[1], target, declared[3]], declared, at: sid, ...(p.by.length > 1 ? { contributors: p.by } : {}) };
+    const cst = parseConstField(attr);
     if (attr === SELF) {
       if (!counterpart.has(sid)) { waiting.add(sid); ledger.awaits++; continue; }
       leaf.value = { $ref: counterpart.get(sid) };
+    } else if (cst?.ok) {
+      leaf.value = cst.value;
     } else {
-      const { missing, ...v } = valueAt(ctx, e, attr, target);
+      const { missing, ...v } = valueAt(ctx, e, attr, target, undefined, { parentEntry: effectiveParentOf(e) });
       Object.assign(leaf, v);
       if (missing !== undefined) { fault({ kind: 'unencodable', source: sid, field: attr, target, property: declared[3], missing }); continue; }
       if (leaf.value === undefined) { fault({ kind: 'unencodable', source: sid, field: attr, target, property: declared[3], missing: 'no value' }); continue; }
@@ -862,12 +973,13 @@ export function leavesOf(ctx, trust = false, planned = null, made = null) {
     const derivedTarget = Boolean(ownerOf.get(target)?.from);
     const qVal = quantize(leaf.value);
     const qBox = leaf.box ? quantize(leaf.box) : undefined;
+    const qFrame = leaf.frame ? quantize(leaf.frame) : undefined;
     if (derivedTarget) {
       const rec = [sid, target, declared[3]];
-      ops.push({ kind: 'set-mod', target, property: declared[3], value: qVal, ...(qBox ? { box: qBox } : {}), source: sid, field: declared[1], declared, recordWritten: rec });
+      ops.push({ kind: 'set-mod', target, property: declared[3], value: qVal, ...(qBox ? { box: qBox } : {}), ...(qFrame ? { frame: qFrame } : {}), source: sid, field: declared[1], declared, recordWritten: rec });
       writtenDelta.add.push(rec);
     } else {
-      ops.push({ kind: 'set-prop', target, property: declared[3], value: qVal, ...(qBox ? { box: qBox } : {}), source: sid, field: declared[1], declared });
+      ops.push({ kind: 'set-prop', target, property: declared[3], value: qVal, ...(qBox ? { box: qBox } : {}), ...(qFrame ? { frame: qFrame } : {}), source: sid, field: declared[1], declared });
     }
     facts[sid] ??= Object.fromEntries(cellsOf(e.node).map(x => [x.path, x.v]));
   }
@@ -893,7 +1005,7 @@ export function leavesOf(ctx, trust = false, planned = null, made = null) {
     writtenDelta.remove.push(rec);
   }
 
-  const replaces = buildReplaces(ctx, S, T, out, leaves, fresh);
+  const replaces = buildReplaces(ctx, S, T, out, leaves, fresh, effectiveParentOf);
   const swapOps = replaces.map(r => ({ kind: 'swap-prefab', ...r }));
   const suppressed = formatSuppressed(out.suppressed ?? [], claimReasons);
   const result = { S, R, T, out, leaves, fresh, ops: [...swapOps, ...ops], replaces, suppressed, writtenDelta, facts, waiting, unencodable, ledger };
@@ -1113,13 +1225,13 @@ function settle(S, R, out, ids, outcome, command) {
   const needs = new Set(out.needs);
   const heldKeys = new Set([...R.lowered.filter(l => l.k[1] === '' && l.k[2][0] === '=' && needs.has(l.k[2].slice(1))).map(l => l.k[0]),
     ...R.records.filter(r => needs.has(r[2])).map(r => r[0])]);
-  const spec = (x, keys) => byId.get(x)?.names.some(n => n.reach === 'spec' && keys.has(n.key));
+  const spec = (x, keys, allowComp = false) => byId.get(x)?.names.some(n => (n.reach === 'spec' || (allowComp && n.reach === 'comp')) && keys.has(n.key));
   for (const id of ids) {
     if (outcome.has(id)) continue;
     if (pairOf.has(id)) outcome.set(id, 'kept');
     else if (absorbed.has(id)) outcome.set(id, 'absorbed');
     else if (up(id).some(x => spec(x, noneKeys))) outcome.set(id, 'excluded');
-    else if (spec(id, passKeys)) outcome.set(id, 'passed');
+    else if (spec(id, passKeys, true)) outcome.set(id, 'passed');
     else if (up(id).some(x => blocking.has(x))) outcome.set(id, 'blocked');
     else if (up(id).some(x => spec(x, heldKeys))) outcome.set(id, 'waiting');
     else throw new Error(`Ax5: ${id} has no outcome in ${command} (neither made, kept, excluded, passed, blocked nor waiting)`);
@@ -1211,7 +1323,7 @@ export function treeReconcile(ctx, d) {
   const hasWholeSentinel = (key, sentinel) =>
     (R.loweredByKey.get(key) ?? []).some(l => l.k[2] === sentinel);
   const excludedBy = sid => (namesOf.get(sid) ?? []).find(x => x.reach === 'spec' && hasWholeSentinel(x.key, NONE))?.key ?? null;
-  const passedBy = sid => (namesOf.get(sid) ?? []).find(x => x.reach === 'spec' && hasWholeSentinel(x.key, PASS))?.key ?? null;
+  const passedBy = sid => (namesOf.get(sid) ?? []).find(x => (x.reach === 'spec' || x.reach === 'comp') && hasWholeSentinel(x.key, PASS))?.key ?? null;
   const skipMemo = new Map();
   const skipOf = e => {
     if (!e) return null;
@@ -1278,7 +1390,7 @@ export function treeReconcile(ctx, d) {
     return {
       id: e.node.id,
       key: e.names[0].key,
-      names: e.names.map((n, i) => ({ key: n.key, at: n.at, reach: wireNames[i]?.reach ?? 'gen' })),
+      names: e.names.map((n, i) => ({ key: n.key, at: n.at, reach: wireNames[i]?.reach === 'spec' ? 'spec' : 'gen' })),
       name: e.node.name,
       type: e.node.type,
       depth: e.depth,

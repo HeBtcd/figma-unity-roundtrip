@@ -75,24 +75,25 @@ namespace F2U
         readonly Toggle masterToggle;
         readonly ToolbarSearchField searchField;
         readonly ToolbarMenu filterMenu;
-        readonly VisualElement filterDot;
         readonly Label countLabel;
         readonly VisualElement batchBar;
         readonly Label batchCountLabel;
         readonly Button batchInvertBtn;
-        readonly Button batchPassBtn;
-        readonly Button batchExcludeBtn;
+        readonly Button batchSkipBtn;
         readonly Button batchGenBtn;
         readonly Button batchUnpairBtn;
         readonly Button batchClearBtn;
         readonly ListView listView;
+        readonly VisualElement emptyFilterBox;
 
         readonly List<TreeNode> allNodes = new List<TreeNode>();
         readonly List<TreeNode> shownNodes = new List<TreeNode>();
         readonly Dictionary<string, TreeNode> byId = new Dictionary<string, TreeNode>();
         readonly HashSet<string> collapsed = new HashSet<string>();
+        readonly HashSet<string> knownNodeIds = new HashSet<string>(StringComparer.Ordinal);
         readonly HashSet<string> selectedIds = new HashSet<string>(StringComparer.Ordinal);
         readonly HashSet<string> matchedIds = new HashSet<string>(StringComparer.Ordinal);
+        readonly HashSet<string> reversePingPongIds = new HashSet<string>(StringComparer.Ordinal);
         readonly List<string> visibleMatchedIds = new List<string>();
         readonly ConditionalWeakTable<VisualElement, Func<string[]>> dragPayloads;
 
@@ -101,6 +102,10 @@ namespace F2U
         Func<TreeNode, string, bool> isOwnRule = (_, __) => false;
         Func<List<object>, bool> isRowWritable = _ => false;
 
+        bool hasDocTree;
+        bool hadDepth1;
+        bool isFilteredView;
+        bool bulkReversePingPong;
         bool facetPaired;
         bool facetUnpaired;
         bool facetPass;
@@ -110,6 +115,8 @@ namespace F2U
         string focusId;
         string anchorId;
         string litKey;
+        string hoveredNodeId;
+        VisualElement keyPanelRoot;
 
         public int SelectedCount => selectedIds.Count;
         public TreeNode FocusedNode => !string.IsNullOrEmpty(focusId) && byId.TryGetValue(focusId, out var n) ? n : null;
@@ -128,10 +135,13 @@ namespace F2U
         public event Action<TreeNode, List<object>> UnpairRequested;
         public event Action<TreeNode, bool> PassThroughRequested;
         public event Action<TreeNode, bool> ExcludeRequested;
+        public event Action<TreeNode, string> ScopeTransitionRequested;
         public event Action<TreeNode> GenerateNodeRequested;
+        public event Action<TreeNode> JumpToUnityRequested;
         public event Action<TreeNode, SwapInfo> SwapConfirmRequested;
         public event Action<IReadOnlyList<TreeNode>, bool> BulkPassThroughRequested;
         public event Action<IReadOnlyList<TreeNode>, bool> BulkExcludeRequested;
+        public event Action<IReadOnlyList<TreeNode>, string> BulkScopeTransitionRequested;
         public event Action<IReadOnlyList<TreeNode>> BulkGenerateRequested;
         public event Action<IReadOnlyList<TreeNode>> BulkUnpairRequested;
 
@@ -163,37 +173,30 @@ namespace F2U
                 tooltip = NativeUi.Tip("Search", $"{NativeUi.ModKey}+F"),
             };
             searchField.AddToClassList("f2u-search");
-            searchField.RegisterValueChangedCallback(_ => RebuildShown());
+            searchField.RegisterValueChangedCallback(e =>
+                RebuildShown(pruneSelection: true, expandMatches: !string.IsNullOrEmpty(e.newValue?.Trim())));
             bar.Add(searchField);
 
             filterMenu = new ToolbarMenu { name = "f2u-tree-filter" };
             filterMenu.AddToClassList("f2u-filter-menu");
             filterMenu.Add(NativeUi.Icon("FilterByType"));
-            filterDot = new VisualElement { pickingMode = PickingMode.Ignore };
-            filterDot.AddToClassList("f2u-dot");
-            filterDot.style.display = DisplayStyle.None;
-            filterMenu.Add(filterDot);
             var filterItems = filterMenu.menu.MenuItems();
-            filterItems.Add(new DropdownMenuAction("Paired", _ => { facetPaired = !facetPaired; UpdateFilterMenu(); RebuildShown(); },
+            filterItems.Add(new DropdownMenuAction("Paired", _ => { facetPaired = !facetPaired; UpdateFilterMenu(); RebuildShown(expandMatches: HasActiveFacet()); },
                 _ => facetPaired ? DropdownMenuAction.Status.Checked : DropdownMenuAction.Status.Normal));
-            filterItems.Add(new DropdownMenuAction("Unpaired", _ => { facetUnpaired = !facetUnpaired; UpdateFilterMenu(); RebuildShown(); },
+            filterItems.Add(new DropdownMenuAction("Unpaired", _ => { facetUnpaired = !facetUnpaired; UpdateFilterMenu(); RebuildShown(expandMatches: HasActiveFacet()); },
                 _ => facetUnpaired ? DropdownMenuAction.Status.Checked : DropdownMenuAction.Status.Normal));
-            filterItems.Add(new DropdownMenuAction("Pass-through", _ => { facetPass = !facetPass; UpdateFilterMenu(); RebuildShown(); },
+            filterItems.Add(new DropdownMenuAction("Pass-through", _ => { facetPass = !facetPass; UpdateFilterMenu(); RebuildShown(expandMatches: HasActiveFacet()); },
                 _ => facetPass ? DropdownMenuAction.Status.Checked : DropdownMenuAction.Status.Normal));
-            filterItems.Add(new DropdownMenuAction("Excluded", _ => { facetExcluded = !facetExcluded; UpdateFilterMenu(); RebuildShown(); },
+            filterItems.Add(new DropdownMenuAction("Excluded", _ => { facetExcluded = !facetExcluded; UpdateFilterMenu(); RebuildShown(expandMatches: HasActiveFacet()); },
                 _ => facetExcluded ? DropdownMenuAction.Status.Checked : DropdownMenuAction.Status.Normal));
-            filterItems.Add(new DropdownMenuAction("Faults", _ => { facetFaults = !facetFaults; UpdateFilterMenu(); RebuildShown(); },
+            filterItems.Add(new DropdownMenuAction("Faults", _ => { facetFaults = !facetFaults; UpdateFilterMenu(); RebuildShown(expandMatches: HasActiveFacet()); },
                 _ => facetFaults ? DropdownMenuAction.Status.Checked : DropdownMenuAction.Status.Normal));
             filterItems.Add(new DropdownMenuSeparator(""));
-            filterItems.Add(new DropdownMenuAction("Hide Pass-through", _ => { hidePassThrough = !hidePassThrough; UpdateFilterMenu(); RebuildShown(); },
+            filterItems.Add(new DropdownMenuAction("Hide Pass-through", _ => { hidePassThrough = !hidePassThrough; UpdateFilterMenu(); RebuildShown(expandMatches: HasActiveFacet()); },
                 _ => hidePassThrough ? DropdownMenuAction.Status.Checked : DropdownMenuAction.Status.Normal));
             filterItems.Add(new DropdownMenuSeparator(""));
-            filterItems.Add(new DropdownMenuAction("Reset Filters", _ =>
-            {
-                facetPaired = facetUnpaired = facetPass = facetExcluded = facetFaults = hidePassThrough = false;
-                UpdateFilterMenu();
-                RebuildShown();
-            }, _ => (facetPaired || facetUnpaired || facetPass || facetExcluded || facetFaults || hidePassThrough) ? DropdownMenuAction.Status.Normal : DropdownMenuAction.Status.Disabled));
+            filterItems.Add(new DropdownMenuAction("Reset Filters", _ => ResetFilters(),
+                _ => (facetPaired || facetUnpaired || facetPass || facetExcluded || facetFaults || hidePassThrough) ? DropdownMenuAction.Status.Normal : DropdownMenuAction.Status.Disabled));
             UpdateFilterMenu();
             bar.Add(filterMenu);
 
@@ -212,13 +215,11 @@ namespace F2U
             batchCountLabel.AddToClassList("f2u-batch-count");
             batchBar.Add(batchCountLabel);
 
-            batchInvertBtn = new Button(() => ApplySelection(SelectionOp.Invert))
-            {
-                name = "f2u-batch-invert",
-                text = "⇄",
-                tooltip = NativeUi.Tip("Invert Selection", $"{NativeUi.ModKey}+Shift+I"),
-            };
-            batchInvertBtn.AddToClassList("f2u-icon-btn");
+            batchInvertBtn = NativeUi.CreateHoverIconBtn(
+                EditorIconKind.Swap,
+                "f2u-batch-invert",
+                NativeUi.Tip("Invert Selection", $"{NativeUi.ModKey}+Shift+I"),
+                () => ApplySelection(SelectionOp.Invert));
             batchBar.Add(batchInvertBtn);
 
             var batchSpacer = new VisualElement { pickingMode = PickingMode.Ignore };
@@ -226,35 +227,24 @@ namespace F2U
             batchSpacer.style.flexShrink = 1f;
             batchBar.Add(batchSpacer);
 
-            batchPassBtn = MakeHoverActionBtn("d_FilterByLabel", NativeUi.Tip("Pass-through", "P"), () =>
+            batchSkipBtn = NativeUi.CreateHoverIconBtn(EditorIconKind.PassThrough, "f2u-batch-skip", "Pass-through / Exclude", () =>
             {
                 var list = GetSelectedNodes();
-                if (list.Count > 0) BulkPassThroughRequested?.Invoke(list, !AreAllSelectedPassThrough(list));
+                if (list.Count > 0) TriggerBulkSkip(list);
             });
-            batchPassBtn.name = "f2u-batch-pass";
-            batchExcludeBtn = MakeHoverActionBtn("TestIgnored", NativeUi.Tip("Exclude", "X"), () =>
-            {
-                var list = GetSelectedNodes();
-                if (list.Count > 0) BulkExcludeRequested?.Invoke(list, !AreAllSelectedExcluded(list));
-            });
-            batchExcludeBtn.name = "f2u-batch-exclude";
-            batchGenBtn = MakeHoverActionBtn("Prefab Icon", NativeUi.Tip("Generate Prefab", $"{NativeUi.ModKey}+G"), () =>
+            batchGenBtn = NativeUi.CreateHoverIconBtn(EditorIconKind.Generate, "f2u-batch-generate", NativeUi.Tip("Generate Prefab", $"{NativeUi.ModKey}+G"), () =>
             {
                 var list = GetSelectedNodes();
                 if (list.Count > 0) BulkGenerateRequested?.Invoke(list);
             });
-            batchGenBtn.name = "f2u-batch-generate";
-            batchUnpairBtn = MakeHoverActionBtn("Unlinked", "Unpair", () =>
+            batchUnpairBtn = NativeUi.CreateHoverIconBtn(EditorIconKind.Unpair, "f2u-batch-unpair", "Unpair", () =>
             {
                 var list = GetSelectedNodes();
                 if (list.Count > 0) BulkUnpairRequested?.Invoke(list);
             });
-            batchUnpairBtn.name = "f2u-batch-unpair";
-            batchClearBtn = MakeHoverActionBtn("winbtn_win_close", NativeUi.Tip("Deselect All", "Esc"), () => ApplySelection(SelectionOp.None));
-            batchClearBtn.name = "f2u-batch-clear";
+            batchClearBtn = NativeUi.CreateHoverIconBtn(EditorIconKind.Remove, "f2u-batch-clear", NativeUi.Tip("Deselect All", "Esc"), () => ApplySelection(SelectionOp.None));
 
-            batchBar.Add(batchPassBtn);
-            batchBar.Add(batchExcludeBtn);
+            batchBar.Add(batchSkipBtn);
             batchBar.Add(batchGenBtn);
             batchBar.Add(batchUnpairBtn);
             batchBar.Add(batchClearBtn);
@@ -271,7 +261,35 @@ namespace F2U
                 bindItem = BindRow,
             };
             listView.AddToClassList("f2u-scroll");
+            // Keyboard events are dispatched to the panel's leaf focused element, which for a
+            // ListView is not necessarily the ListView itself; listen at the panel root and only
+            // act while focus is inside the tree list.
+            listView.RegisterCallback<AttachToPanelEvent>(e =>
+            {
+                keyPanelRoot?.UnregisterCallback<KeyDownEvent>(OnPanelKeyDown, TrickleDown.TrickleDown);
+                keyPanelRoot = e.destinationPanel?.visualTree;
+                keyPanelRoot?.RegisterCallback<KeyDownEvent>(OnPanelKeyDown, TrickleDown.TrickleDown);
+            });
+            listView.RegisterCallback<DetachFromPanelEvent>(_ =>
+            {
+                keyPanelRoot?.UnregisterCallback<KeyDownEvent>(OnPanelKeyDown, TrickleDown.TrickleDown);
+                keyPanelRoot = null;
+            });
             topContainer.Add(listView);
+
+            emptyFilterBox = new VisualElement { name = "f2u-tree-empty-filter" };
+            emptyFilterBox.style.flexGrow = 1f;
+            emptyFilterBox.style.alignItems = Align.Center;
+            emptyFilterBox.style.justifyContent = Justify.Center;
+            emptyFilterBox.style.paddingTop = 16f;
+            emptyFilterBox.style.display = DisplayStyle.None;
+            var emptyLabel = new Label("No matching nodes");
+            emptyLabel.AddToClassList("f2u-muted");
+            emptyLabel.style.marginBottom = 6f;
+            emptyFilterBox.Add(emptyLabel);
+            var resetBtn = new Button(ResetFilters) { name = "f2u-tree-reset-filters", text = "Reset Filters" };
+            emptyFilterBox.Add(resetBtn);
+            topContainer.Add(emptyFilterBox);
 
             Sketch = new SketchView();
             Sketch.picked = id =>
@@ -291,14 +309,62 @@ namespace F2U
         {
             allNodes.Clear();
             byId.Clear();
-            if (nodes != null)
+            if (nodes == null || nodes.Count == 0)
+            {
+                collapsed.Clear();
+                knownNodeIds.Clear();
+                reversePingPongIds.Clear();
+                bulkReversePingPong = false;
+                hasDocTree = false;
+                hadDepth1 = false;
+                hoveredNodeId = null;
+            }
+            else
             {
                 allNodes.AddRange(nodes);
                 foreach (var n in allNodes) byId[n.id] = n;
+
+                var hasDepth1 = allNodes.Any(n => n.depth >= 1);
+                var isNewDoc = !hasDocTree
+                    || (hasDepth1 && hadDepth1 && !allNodes.Any(n => n.depth >= 1 && knownNodeIds.Contains(n.id)))
+                    || (!hasDepth1 && !allNodes.Any(n => knownNodeIds.Contains(n.id)));
+
+                if (isNewDoc)
+                {
+                    collapsed.Clear();
+                    foreach (var n in allNodes)
+                        if (n.depth >= 1 && n.children.Count > 0) collapsed.Add(n.id);
+                    hoveredNodeId = null;
+                    hasDocTree = true;
+                }
+                else
+                {
+                    collapsed.RemoveWhere(id => !byId.ContainsKey(id));
+                    foreach (var n in allNodes)
+                        if (!knownNodeIds.Contains(n.id) && n.depth >= 1 && n.children.Count > 0) collapsed.Add(n.id);
+                    if (!string.IsNullOrEmpty(hoveredNodeId) && !byId.ContainsKey(hoveredNodeId))
+                        hoveredNodeId = null;
+                }
+
+                knownNodeIds.Clear();
+                foreach (var n in allNodes) knownNodeIds.Add(n.id);
+                hadDepth1 = hasDepth1;
             }
+
             this.keyStates = keyStates ?? new Dictionary<string, LeafFault>();
             this.isOwnRule = isOwnRule ?? ((_, __) => false);
-            RebuildShown(pruneSelection);
+            var expandActiveMatches = !string.IsNullOrEmpty(searchField.value?.Trim()) || HasActiveFacet();
+            RebuildShown(pruneSelection, expandMatches: expandActiveMatches);
+        }
+
+        bool HasActiveFacet() => facetPaired || facetUnpaired || facetPass || facetExcluded || facetFaults;
+
+        void ResetFilters()
+        {
+            searchField.SetValueWithoutNotify("");
+            facetPaired = facetUnpaired = facetPass = facetExcluded = facetFaults = hidePassThrough = false;
+            UpdateFilterMenu();
+            RebuildShown(pruneSelection: true, expandMatches: false);
         }
 
         public void RefreshAfterLocalMutation()
@@ -314,10 +380,10 @@ namespace F2U
             }
         }
 
-        public void SetNodeFaults(IReadOnlyDictionary<string, List<string>> details)
+        public void SetNodeFaults(IReadOnlyDictionary<string, List<string>> details, bool refresh = true)
         {
             keyFaultDetails = details ?? new Dictionary<string, List<string>>();
-            listView.RefreshItems();
+            if (refresh) listView.RefreshItems();
         }
 
         public void SelectNode(string nodeId, bool notify)
@@ -400,6 +466,155 @@ namespace F2U
             SelectionChanged?.Invoke(selectedIds.Count, FocusedNode);
         }
 
+        void SelectRangeTo(TreeNode n, bool keepExisting)
+        {
+            var startId = !string.IsNullOrEmpty(anchorId) ? anchorId : focusId;
+            var startIdx = !string.IsNullOrEmpty(startId) ? shownNodes.FindIndex(x => x.id == startId) : -1;
+            var endIdx = shownNodes.FindIndex(x => x.id == n.id);
+            if (!keepExisting) selectedIds.Clear();
+            if (startIdx >= 0 && endIdx >= 0)
+            {
+                var lo = Math.Min(startIdx, endIdx);
+                var hi = Math.Max(startIdx, endIdx);
+                for (var i = lo; i <= hi; i++)
+                {
+                    var m = shownNodes[i];
+                    if (matchedIds.Count == 0 || matchedIds.Contains(m.id)) selectedIds.Add(m.id);
+                }
+            }
+            else
+            {
+                selectedIds.Add(n.id);
+                anchorId = n.id;
+            }
+            focusId = n.id;
+        }
+
+        void NavigateToIndex(int idx, bool extendRange)
+        {
+            if (idx < 0 || idx >= shownNodes.Count) return;
+            var n = shownNodes[idx];
+            if (extendRange)
+            {
+                SelectRangeTo(n, keepExisting: false);
+            }
+            else
+            {
+                selectedIds.Clear();
+                selectedIds.Add(n.id);
+                focusId = n.id;
+                anchorId = n.id;
+            }
+            listView.ScrollToItem(idx);
+            UpdateSelectionUi();
+            listView.RefreshItems();
+            NodeSelected?.Invoke(n);
+            SelectionChanged?.Invoke(selectedIds.Count, n);
+        }
+
+        void OnPanelKeyDown(KeyDownEvent e)
+        {
+            var fe = listView.focusController?.focusedElement as VisualElement;
+            if (fe == null || (fe != listView && !listView.Contains(fe))) return;
+            OnTreeKeyDown(e);
+        }
+
+        void OnTreeKeyDown(KeyDownEvent e)
+        {
+            if (e == null || shownNodes.Count == 0) return;
+            if (e.ctrlKey || e.commandKey || e.altKey) return;
+            for (var v = e.target as VisualElement; v != null && v != listView; v = v.parent)
+            {
+                if (v.GetType().Name.IndexOf("TextInput", StringComparison.Ordinal) >= 0) return;
+            }
+
+            var curIdx = !string.IsNullOrEmpty(focusId) ? shownNodes.FindIndex(x => x.id == focusId) : -1;
+            switch (e.keyCode)
+            {
+                case KeyCode.DownArrow:
+                    NavigateToIndex(curIdx < 0 ? 0 : Math.Min(shownNodes.Count - 1, curIdx + 1), e.shiftKey);
+                    e.StopPropagation();
+                    e.PreventDefault();
+                    return;
+                case KeyCode.UpArrow:
+                    NavigateToIndex(curIdx < 0 ? 0 : Math.Max(0, curIdx - 1), e.shiftKey);
+                    e.StopPropagation();
+                    e.PreventDefault();
+                    return;
+                case KeyCode.Home:
+                    NavigateToIndex(0, e.shiftKey);
+                    e.StopPropagation();
+                    e.PreventDefault();
+                    return;
+                case KeyCode.End:
+                    NavigateToIndex(shownNodes.Count - 1, e.shiftKey);
+                    e.StopPropagation();
+                    e.PreventDefault();
+                    return;
+                case KeyCode.LeftArrow:
+                {
+                    if (curIdx < 0)
+                    {
+                        NavigateToIndex(0, false);
+                    }
+                    else
+                    {
+                        var cur = shownNodes[curIdx];
+                        if (cur.children.Count > 0 && !collapsed.Contains(cur.id))
+                        {
+                            collapsed.Add(cur.id);
+                            RebuildShown(pruneSelection: false);
+                            var newIdx = shownNodes.IndexOf(cur);
+                            if (newIdx >= 0) listView.ScrollToItem(newIdx);
+                        }
+                        else if (!string.IsNullOrEmpty(cur.parent) && byId.TryGetValue(cur.parent, out var parentNode))
+                        {
+                            var parentIdx = shownNodes.IndexOf(parentNode);
+                            if (parentIdx >= 0) NavigateToIndex(parentIdx, false);
+                        }
+                    }
+                    e.StopPropagation();
+                    e.PreventDefault();
+                    return;
+                }
+                case KeyCode.RightArrow:
+                {
+                    if (curIdx < 0)
+                    {
+                        NavigateToIndex(0, false);
+                    }
+                    else
+                    {
+                        var cur = shownNodes[curIdx];
+                        if (cur.children.Count > 0 && collapsed.Contains(cur.id))
+                        {
+                            collapsed.Remove(cur.id);
+                            RebuildShown(pruneSelection: false);
+                            var newIdx = shownNodes.IndexOf(cur);
+                            if (newIdx >= 0) listView.ScrollToItem(newIdx);
+                        }
+                        else if (cur.children.Count > 0)
+                        {
+                            var childIdx = -1;
+                            if (curIdx + 1 < shownNodes.Count && shownNodes[curIdx + 1].parent == cur.id)
+                            {
+                                childIdx = curIdx + 1;
+                            }
+                            else
+                            {
+                                for (var i = 0; i < cur.children.Count && childIdx < 0; i++)
+                                    childIdx = shownNodes.IndexOf(cur.children[i]);
+                            }
+                            if (childIdx >= 0) NavigateToIndex(childIdx, false);
+                        }
+                    }
+                    e.StopPropagation();
+                    e.PreventDefault();
+                    return;
+                }
+            }
+        }
+
         void HandleRowClick(TreeNode n, PointerUpEvent e)
         {
             if (n == null) return;
@@ -408,26 +623,7 @@ namespace F2U
 
             if (shift)
             {
-                var startId = !string.IsNullOrEmpty(anchorId) ? anchorId : focusId;
-                var startIdx = !string.IsNullOrEmpty(startId) ? shownNodes.FindIndex(x => x.id == startId) : -1;
-                var endIdx = shownNodes.FindIndex(x => x.id == n.id);
-                if (!mod) selectedIds.Clear();
-                if (startIdx >= 0 && endIdx >= 0)
-                {
-                    var lo = Math.Min(startIdx, endIdx);
-                    var hi = Math.Max(startIdx, endIdx);
-                    for (var i = lo; i <= hi; i++)
-                    {
-                        var m = shownNodes[i];
-                        if (matchedIds.Count == 0 || matchedIds.Contains(m.id)) selectedIds.Add(m.id);
-                    }
-                }
-                else
-                {
-                    selectedIds.Add(n.id);
-                    anchorId = n.id;
-                }
-                focusId = n.id;
+                SelectRangeTo(n, keepExisting: mod);
             }
             else if (mod)
             {
@@ -456,7 +652,6 @@ namespace F2U
         void UpdateFilterMenu()
         {
             var any = facetPaired || facetUnpaired || facetPass || facetExcluded || facetFaults || hidePassThrough;
-            filterDot.style.display = any ? DisplayStyle.Flex : DisplayStyle.None;
             filterMenu.EnableInClassList("f2u-filter-menu--active", any);
             if (Sketch != null) { Sketch.showUnpaired = facetUnpaired; Sketch.Relight(); }
             var active = new List<string>(6);
@@ -494,21 +689,113 @@ namespace F2U
 
             var multi = selectedIds.Count > 1;
             batchBar.style.display = multi ? DisplayStyle.Flex : DisplayStyle.None;
-            if (!multi) return;
+            if (!multi)
+            {
+                bulkReversePingPong = false;
+                return;
+            }
 
             var selNodes = GetSelectedNodes();
+            if (!AreAllSelectedExcluded(selNodes) && !AreAllSelectedAtPassStep(selNodes))
+                bulkReversePingPong = false;
             batchCountLabel.text = $"{selNodes.Count}";
-            var passCount = selNodes.Count(IsPassThrough);
-            var exclCount = selNodes.Count(IsExcluded);
             var canGenCount = selNodes.Count(CanGenerateNode);
             var writablePairCount = selNodes.Count(CanUnpairNode);
+            var skipDesc = DescribeBulkSkip(selNodes);
 
-            batchPassBtn.EnableInClassList("f2u-icon-btn--active", passCount == selNodes.Count);
-            batchPassBtn.EnableInClassList("f2u-icon-btn--mixed", passCount > 0 && passCount < selNodes.Count);
-            batchExcludeBtn.EnableInClassList("f2u-icon-btn--active", exclCount == selNodes.Count);
-            batchExcludeBtn.EnableInClassList("f2u-icon-btn--mixed", exclCount > 0 && exclCount < selNodes.Count);
+            NativeUi.UpdateHoverIconBtn(batchSkipBtn, skipDesc.Icon, skipDesc.Tooltip, visible: true, active: skipDesc.Active);
+            batchSkipBtn.EnableInClassList("f2u-icon-btn--mixed", skipDesc.Mixed);
+
             batchGenBtn.SetEnabled(canGenCount > 0);
             batchUnpairBtn.SetEnabled(writablePairCount > 0);
+        }
+
+        readonly struct SkipDescriptor
+        {
+            public readonly string TargetScope;
+            public readonly EditorIconKind Icon;
+            public readonly string Tooltip;
+            public readonly bool Active;
+            public readonly bool Mixed;
+            public readonly bool NextReverse;
+
+            public SkipDescriptor(string targetScope, EditorIconKind icon, string tooltip, bool active, bool mixed, bool nextReverse)
+            {
+                TargetScope = targetScope;
+                Icon = icon;
+                Tooltip = tooltip;
+                Active = active;
+                Mixed = mixed;
+                NextReverse = nextReverse;
+            }
+        }
+
+        static bool HasChildren(TreeNode n) => n != null && n.children != null && n.children.Count > 0;
+        static bool IsAtPassStep(TreeNode n) => HasChildren(n) ? IsPassThrough(n) : (IsExcluded(n) || IsPassThrough(n));
+        static bool AreAllSelectedAtPassStep(IReadOnlyList<TreeNode> nodes) => nodes != null && nodes.Count > 0 && nodes.All(IsAtPassStep);
+
+        SkipDescriptor DescribeSingleSkip(TreeNode n)
+        {
+            var isPass = IsPassThrough(n);
+            var isExcl = IsExcluded(n);
+            if (!HasChildren(n))
+            {
+                if (isExcl || isPass)
+                    return new SkipDescriptor("normal", EditorIconKind.Include, "Include", active: true, mixed: false, nextReverse: false);
+                return new SkipDescriptor("none", EditorIconKind.Exclude, "Exclude", active: false, mixed: false, nextReverse: false);
+            }
+
+            if (isExcl)
+                return new SkipDescriptor("pass", EditorIconKind.PassThrough, "Step back to Pass-through", active: true, mixed: false, nextReverse: true);
+
+            if (isPass)
+            {
+                if (reversePingPongIds.Contains(n.id))
+                    return new SkipDescriptor("normal", EditorIconKind.Include, "Restore (Normal)", active: true, mixed: false, nextReverse: false);
+                return new SkipDescriptor("none", EditorIconKind.Exclude, "Exclude", active: true, mixed: false, nextReverse: false);
+            }
+
+            return new SkipDescriptor("pass", EditorIconKind.PassThrough, "Pass-through", active: false, mixed: false, nextReverse: false);
+        }
+
+        SkipDescriptor DescribeBulkSkip(IReadOnlyList<TreeNode> bulkNodes)
+        {
+            if (AreAllSelectedExcluded(bulkNodes))
+            {
+                if (bulkNodes.Any(HasChildren))
+                    return new SkipDescriptor("pass", EditorIconKind.PassThrough, $"Step back {bulkNodes.Count} to Pass-through", active: true, mixed: false, nextReverse: true);
+                return new SkipDescriptor("normal", EditorIconKind.Include, $"Include {bulkNodes.Count} selected", active: true, mixed: false, nextReverse: false);
+            }
+
+            if (AreAllSelectedAtPassStep(bulkNodes))
+            {
+                if (bulkReversePingPong)
+                    return new SkipDescriptor("normal", EditorIconKind.Include, $"Restore {bulkNodes.Count} (Normal)", active: true, mixed: false, nextReverse: false);
+                return new SkipDescriptor("none", EditorIconKind.Exclude, $"Exclude {bulkNodes.Count} selected", active: true, mixed: false, nextReverse: false);
+            }
+
+            var anyContainer = bulkNodes.Any(HasChildren);
+            var anySkipped = bulkNodes.Any(x => IsExcluded(x) || IsPassThrough(x));
+            return anyContainer
+                ? new SkipDescriptor("pass", EditorIconKind.PassThrough, $"Pass-through {bulkNodes.Count} selected", active: false, mixed: anySkipped, nextReverse: false)
+                : new SkipDescriptor("none", EditorIconKind.Exclude, $"Exclude {bulkNodes.Count} selected", active: false, mixed: anySkipped, nextReverse: false);
+        }
+
+        void TriggerSingleSkip(TreeNode n)
+        {
+            if (n == null) return;
+            var desc = DescribeSingleSkip(n);
+            if (desc.NextReverse) reversePingPongIds.Add(n.id);
+            else reversePingPongIds.Remove(n.id);
+            ScopeTransitionRequested?.Invoke(n, desc.TargetScope);
+        }
+
+        void TriggerBulkSkip(IReadOnlyList<TreeNode> bulkNodes)
+        {
+            if (bulkNodes == null || bulkNodes.Count == 0) return;
+            var desc = DescribeBulkSkip(bulkNodes);
+            bulkReversePingPong = desc.NextReverse;
+            BulkScopeTransitionRequested?.Invoke(bulkNodes, desc.TargetScope);
         }
 
         public void SetLitKey(string key)
@@ -548,7 +835,7 @@ namespace F2U
         }
 
         public static bool CanGenerateNode(TreeNode n) =>
-            n != null && string.IsNullOrEmpty(n.unity) && n.state != "paired" && string.IsNullOrEmpty(n.skip) && !IsPassThrough(n);
+            n != null && string.IsNullOrEmpty(n.unity) && n.state != "paired" && !IsExcluded(n) && !IsPassThrough(n);
 
         bool CanUnpairNode(TreeNode n) =>
             n != null && n.pair != null && isRowWritable(n.pair);
@@ -563,6 +850,22 @@ namespace F2U
                 if (keyFaultDetails.TryGetValue(k, out var details) && details != null && details.Count > 0) return true;
             }
             return false;
+        }
+
+        void SetSubtreeCollapsed(TreeNode root, bool collapse)
+        {
+            if (root == null) return;
+            var stack = new Stack<TreeNode>();
+            stack.Push(root);
+            while (stack.Count > 0)
+            {
+                var cur = stack.Pop();
+                if (cur.children.Count == 0) continue;
+                if (collapse) collapsed.Add(cur.id);
+                else collapsed.Remove(cur.id);
+                for (var i = 0; i < cur.children.Count; i++)
+                    stack.Push(cur.children[i]);
+            }
         }
 
         void Reveal(TreeNode n)
@@ -580,18 +883,19 @@ namespace F2U
             || (facetExcluded && IsExcluded(n))
             || (facetFaults && HasNodeFault(n));
 
-        void RebuildShown(bool pruneSelection = true)
+        void RebuildShown(bool pruneSelection = true, bool expandMatches = false)
         {
             shownNodes.Clear();
             matchedIds.Clear();
             visibleMatchedIds.Clear();
 
             var q = searchField.value?.Trim();
-            var hasFacet = facetPaired || facetUnpaired || facetPass || facetExcluded || facetFaults;
+            var hasFacet = HasActiveFacet();
             var hasQuery = !string.IsNullOrEmpty(q);
-            var filtering = hasQuery || hasFacet || hidePassThrough;
+            isFilteredView = hasQuery || hasFacet;
+            var filtering = isFilteredView || hidePassThrough;
 
-            if (hasQuery || hasFacet)
+            if (isFilteredView)
             {
                 var treeVisible = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var n in allNodes)
@@ -599,6 +903,13 @@ namespace F2U
                     if (hasFacet && !MatchesFacets(n)) continue;
                     if (hasQuery && n.name.IndexOf(q, StringComparison.OrdinalIgnoreCase) < 0) continue;
                     matchedIds.Add(n.id);
+                    if (expandMatches)
+                    {
+                        for (var a = n.parent != null && byId.TryGetValue(n.parent, out var p) ? p : null;
+                             a != null;
+                             a = a.parent != null && byId.TryGetValue(a.parent, out var gp) ? gp : null)
+                            collapsed.Remove(a.id);
+                    }
                     for (var a = n; a != null; a = a.parent != null && byId.TryGetValue(a.parent, out var p) ? p : null)
                         if (!treeVisible.Add(a.id)) break;
                 }
@@ -651,7 +962,9 @@ namespace F2U
             }
 
             UpdateSelectionUi();
+            var showEmptyFilter = shownNodes.Count == 0 && allNodes.Count > 0;
             listView.style.display = shownNodes.Count > 0 ? DisplayStyle.Flex : DisplayStyle.None;
+            emptyFilterBox.style.display = showEmptyFilter ? DisplayStyle.Flex : DisplayStyle.None;
             listView.RefreshItems();
             SelectionChanged?.Invoke(selectedIds.Count, FocusedNode);
         }
@@ -659,33 +972,24 @@ namespace F2U
         sealed class TreeRowRefs
         {
             public TreeNode Node;
-            public bool IsPass;
-            public bool IsExcluded;
             public bool HasStatusTail;
-            public bool IsHovered;
+            public bool HasHoverActions;
+            public bool FoldAltDown;
             public Toggle Fold;
             public VisualElement TypeIcon;
             public Label Name;
-            public Image StatusIcon;
-            public Button SwapBadge;
-            public VisualElement StatusTail;
-            public Label FaultCount;
             public VisualElement HoverActions;
             public Button GenBtn;
+            public Button JumpBtn;
+            public Button SwapBtn;
             public Button UnpairBtn;
-            public Button PassBtn;
-            public Button ExcludeBtn;
-            public VisualElement BindSlot;
-        }
-
-        static Button MakeHoverActionBtn(string iconName, string tooltip, Action onClick)
-        {
-            var btn = new Button(onClick) { tooltip = tooltip };
-            btn.AddToClassList("f2u-icon-btn");
-            btn.Add(NativeUi.Icon(iconName, 0.85f));
-            btn.RegisterCallback<PointerDownEvent>(e => e.StopPropagation());
-            btn.RegisterCallback<PointerUpEvent>(e => e.StopPropagation());
-            return btn;
+            public Button SkipBtn;
+            public VisualElement StatusTail;
+            public Label PassPill;
+            public Label SwapBadge;
+            public VisualElement BindIndicator;
+            public VisualElement ErrorIcon;
+            public Label FaultCount;
         }
 
         VisualElement MakeRow()
@@ -701,15 +1005,35 @@ namespace F2U
             var foldSize = NativeUi.IconSize;
             fold.style.width = foldSize;
             fold.style.height = foldSize;
+            // Toggle's Clickable only activates with no modifiers, so Alt+Click never reaches the
+            // value-changed callback. Handle the recursive fold directly on pointer down instead.
+            fold.RegisterCallback<PointerDownEvent>(e =>
+            {
+                refs.FoldAltDown = false;
+                if (e.button == 0 && e.altKey && refs.Node != null && refs.Node.children.Count > 0)
+                {
+                    refs.FoldAltDown = true;
+                    SetSubtreeCollapsed(refs.Node, !collapsed.Contains(refs.Node.id));
+                    RebuildShown(pruneSelection: false);
+                    e.PreventDefault();
+                }
+                e.StopPropagation();
+            });
+            fold.RegisterCallback<PointerUpEvent>(e => e.StopPropagation());
             fold.RegisterValueChangedCallback(e =>
             {
                 if (refs.Node == null || refs.Node.children.Count == 0) return;
+                if (refs.FoldAltDown)
+                {
+                    // Alt press already applied the recursive fold; ignore a trailing toggle.
+                    refs.FoldAltDown = false;
+                    refs.Fold.SetValueWithoutNotify(!collapsed.Contains(refs.Node.id));
+                    return;
+                }
                 if (e.newValue) collapsed.Remove(refs.Node.id);
                 else collapsed.Add(refs.Node.id);
                 RebuildShown(pruneSelection: false);
             });
-            fold.RegisterCallback<PointerDownEvent>(e => e.StopPropagation());
-            fold.RegisterCallback<PointerUpEvent>(e => e.StopPropagation());
             row.Add(fold);
             refs.Fold = fold;
 
@@ -722,6 +1046,24 @@ namespace F2U
 
             var name = new Label { name = "f2u-node-name", pickingMode = PickingMode.Ignore };
             name.AddToClassList("f2u-name");
+            name.generateVisualContent += ctx =>
+            {
+                if (!name.ClassListContains("f2u-name--excluded") || string.IsNullOrEmpty(name.text)) return;
+                var rect = name.contentRect;
+                if (rect.width <= 0f || rect.height <= 0f) return;
+                var measuredW = name.MeasureTextSize(name.text, 0f, VisualElement.MeasureMode.Undefined, 0f, VisualElement.MeasureMode.Undefined).x;
+                var x1 = rect.x + Mathf.Min(rect.width, measuredW);
+                if (x1 <= rect.x) return;
+                var y = rect.y + rect.height * 0.5f;
+                var col = name.resolvedStyle.color;
+                var p = ctx.painter2D;
+                p.strokeColor = new Color(col.r, col.g, col.b, 0.65f);
+                p.lineWidth = 1f;
+                p.BeginPath();
+                p.MoveTo(new Vector2(rect.x, y));
+                p.LineTo(new Vector2(x1, y));
+                p.Stroke();
+            };
             row.Add(name);
             refs.Name = name;
 
@@ -731,98 +1073,97 @@ namespace F2U
             spacer.style.minWidth = 4f;
             row.Add(spacer);
 
-            var swapBadge = new Button { name = "f2u-swap-badge" };
-            swapBadge.AddToClassList("f2u-icon-btn");
-            swapBadge.style.marginLeft = 4f;
-            swapBadge.style.marginRight = 2f;
-            swapBadge.style.backgroundColor = new Color(0.85f, 0.55f, 0.12f, 0.25f);
-            NativeUi.SetBorder(swapBadge, 1f, new Color(0.95f, 0.7f, 0.25f, 0.65f));
-            swapBadge.Add(NativeUi.Icon("Refresh", 0.8f));
-            swapBadge.style.display = DisplayStyle.None;
-            swapBadge.clicked += () =>
-            {
-                if (refs.Node != null && refs.Node.swap != null)
+            var hoverActions = NativeUi.CreateHoverStrip("f2u-row-hover-actions");
+            refs.GenBtn = NativeUi.CreateHoverIconBtn(EditorIconKind.Generate, "f2u-row-generate",
+                NativeUi.Tip("Generate Prefab", $"{NativeUi.ModKey}+G"),
+                () =>
                 {
-                    SelectNode(refs.Node.id, true);
-                    if (refs.Node.swap.owned) SwapConfirmRequested?.Invoke(refs.Node, refs.Node.swap);
-                }
-            };
-            swapBadge.RegisterCallback<PointerDownEvent>(e => e.StopPropagation());
-            row.Add(swapBadge);
-            refs.SwapBadge = swapBadge;
+                    if (refs.Node == null) return;
+                    if (selectedIds.Count > 1 && selectedIds.Contains(refs.Node.id))
+                        BulkGenerateRequested?.Invoke(GetSelectedNodes());
+                    else
+                        GenerateNodeRequested?.Invoke(refs.Node);
+                });
+            refs.JumpBtn = NativeUi.CreateHoverIconBtn(EditorIconKind.Jump, "f2u-row-jump", "Jump to Unity Target",
+                () => { if (refs.Node != null) JumpToUnityRequested?.Invoke(refs.Node); });
+            refs.SwapBtn = NativeUi.CreateHoverIconBtn(EditorIconKind.Swap, "f2u-row-swap", "Confirm Swap Prefab",
+                () =>
+                {
+                    if (refs.Node != null && refs.Node.swap != null && refs.Node.swap.owned)
+                        SwapConfirmRequested?.Invoke(refs.Node, refs.Node.swap);
+                });
+            refs.UnpairBtn = NativeUi.CreateHoverIconBtn(EditorIconKind.Unpair, "f2u-row-unpair", "Unpair",
+                () =>
+                {
+                    if (refs.Node == null) return;
+                    if (selectedIds.Count > 1 && selectedIds.Contains(refs.Node.id))
+                        BulkUnpairRequested?.Invoke(GetSelectedNodes());
+                    else if (CanUnpairNode(refs.Node))
+                        UnpairRequested?.Invoke(refs.Node, refs.Node.pair);
+                });
+            refs.SkipBtn = NativeUi.CreateHoverIconBtn(EditorIconKind.PassThrough, "f2u-row-skip",
+                "Pass-through / Exclude",
+                () =>
+                {
+                    if (refs.Node == null) return;
+                    if (selectedIds.Count > 1 && selectedIds.Contains(refs.Node.id))
+                        TriggerBulkSkip(GetSelectedNodes());
+                    else
+                        TriggerSingleSkip(refs.Node);
+                });
+            hoverActions.Add(refs.GenBtn);
+            hoverActions.Add(refs.JumpBtn);
+            hoverActions.Add(refs.SwapBtn);
+            hoverActions.Add(refs.UnpairBtn);
+            hoverActions.Add(refs.SkipBtn);
+            row.Add(hoverActions);
+            refs.HoverActions = hoverActions;
 
             var statusTail = new VisualElement { name = "f2u-row-status-tail", pickingMode = PickingMode.Ignore };
-            statusTail.style.flexDirection = FlexDirection.Row;
-            statusTail.style.alignItems = Align.Center;
-            statusTail.style.flexShrink = 0f;
-            statusTail.style.marginLeft = 2f;
+            statusTail.AddToClassList("f2u-status-zone");
+            statusTail.style.display = DisplayStyle.None;
             row.Add(statusTail);
             refs.StatusTail = statusTail;
 
-            var statusIcon = NativeUi.Icon(null, 0.8f);
-            statusIcon.name = "f2u-status-icon";
-            statusIcon.style.marginLeft = 2f;
-            statusIcon.style.marginRight = 2f;
-            statusIcon.style.opacity = 0.7f;
-            statusIcon.style.display = DisplayStyle.None;
-            statusTail.Add(statusIcon);
-            refs.StatusIcon = statusIcon;
+            var passPill = NativeUi.CreateStatusPill();
+            statusTail.Add(passPill);
+            refs.PassPill = passPill;
+
+            var swapBadge = NativeUi.CreateStatusPill("f2u-swap-badge");
+            statusTail.Add(swapBadge);
+            refs.SwapBadge = swapBadge;
+
+            var bindIndicator = NativeUi.CreateBindIndicator("f2u-row-bind");
+            statusTail.Add(bindIndicator);
+            refs.BindIndicator = bindIndicator;
+
+            var errIcon = EditorIcons.Create(EditorIconKind.Error, Mathf.Max(11f, Mathf.Round(NativeUi.IconSize * 0.8f)));
+            errIcon.name = "f2u-row-error";
+            errIcon.AddToClassList("f2u-error-text");
+            errIcon.style.marginLeft = 2f;
+            errIcon.style.display = DisplayStyle.None;
+            statusTail.Add(errIcon);
+            refs.ErrorIcon = errIcon;
 
             var faultCount = new Label { name = "f2u-fault-count", pickingMode = PickingMode.Ignore };
-            faultCount.style.fontSize = 9f;
-            faultCount.style.color = new Color(0.95f, 0.35f, 0.35f, 1f);
-            faultCount.style.marginLeft = 2f;
-            faultCount.style.marginRight = 2f;
+            faultCount.AddToClassList("f2u-fault-count");
             faultCount.style.display = DisplayStyle.None;
             statusTail.Add(faultCount);
             refs.FaultCount = faultCount;
 
-            var bindSlot = NativeUi.CreateBindSlot();
-            bindSlot.name = "f2u-row-bind";
-            bindSlot.pickingMode = PickingMode.Ignore;
-            bindSlot.style.marginLeft = 2f;
-            statusTail.Add(bindSlot);
-            refs.BindSlot = bindSlot;
-
-            var hoverActions = new VisualElement { name = "f2u-row-hover-actions" };
-            hoverActions.AddToClassList("f2u-hover-actions");
-            hoverActions.style.display = DisplayStyle.None;
-            refs.GenBtn = MakeHoverActionBtn("Prefab Icon",
-                NativeUi.Tip("Generate Prefab", $"{NativeUi.ModKey}+G"),
-                () => { if (refs.Node != null) GenerateNodeRequested?.Invoke(refs.Node); });
-            refs.GenBtn.name = "f2u-row-generate";
-            refs.UnpairBtn = MakeHoverActionBtn("Unlinked", "Unpair",
-                () => { if (refs.Node != null && CanUnpairNode(refs.Node)) UnpairRequested?.Invoke(refs.Node, refs.Node.pair); });
-            refs.UnpairBtn.name = "f2u-row-unpair";
-            refs.PassBtn = MakeHoverActionBtn("d_FilterByLabel",
-                NativeUi.Tip("Pass-through", "P"),
-                () => { if (refs.Node != null) PassThroughRequested?.Invoke(refs.Node, !refs.IsPass); });
-            refs.PassBtn.name = "f2u-row-pass";
-            refs.ExcludeBtn = MakeHoverActionBtn("TestIgnored",
-                NativeUi.Tip("Exclude", "X"),
-                () => { if (refs.Node != null) ExcludeRequested?.Invoke(refs.Node, !refs.IsExcluded); });
-            refs.ExcludeBtn.name = "f2u-row-exclude";
-            hoverActions.Add(refs.GenBtn);
-            hoverActions.Add(refs.UnpairBtn);
-            hoverActions.Add(refs.PassBtn);
-            hoverActions.Add(refs.ExcludeBtn);
-            row.Add(hoverActions);
-            refs.HoverActions = hoverActions;
-
             row.RegisterCallback<PointerEnterEvent>(_ =>
             {
-                if (refs.Node != null)
+                if (refs.Node != null && refs.HasHoverActions)
                 {
-                    refs.IsHovered = true;
-                    refs.StatusTail.style.display = DisplayStyle.None;
+                    hoveredNodeId = refs.Node.id;
                     refs.HoverActions.style.display = DisplayStyle.Flex;
                 }
             });
             row.RegisterCallback<PointerLeaveEvent>(_ =>
             {
-                refs.IsHovered = false;
+                if (refs.Node != null && string.Equals(hoveredNodeId, refs.Node.id, StringComparison.Ordinal))
+                    hoveredNodeId = null;
                 refs.HoverActions.style.display = DisplayStyle.None;
-                refs.StatusTail.style.display = refs.HasStatusTail ? DisplayStyle.Flex : DisplayStyle.None;
             });
 
             row.AddManipulator(new ContextualMenuManipulator(evt =>
@@ -886,8 +1227,7 @@ namespace F2U
         {
             var n = shownNodes[idx];
             var refs = (TreeRowRefs)row.userData;
-            if (refs.Node == null || !string.Equals(refs.Node.id, n.id, StringComparison.Ordinal))
-                refs.IsHovered = false;
+            refs.FoldAltDown = false;
             refs.Node = n;
             var indentUnit = Mathf.Max(10f, Mathf.Round(EditorGUIUtility.singleLineHeight * 0.7f));
             row.style.paddingLeft = 4f + n.depth * indentUnit;
@@ -900,56 +1240,69 @@ namespace F2U
 
             var isPass = IsPassThrough(n);
             var isExcluded = IsExcluded(n);
-            refs.IsPass = isPass;
-            refs.IsExcluded = isExcluded;
+            var isAncestorOnly = isFilteredView && !matchedIds.Contains(n.id);
+            if (!isPass && !isExcluded)
+                reversePingPongIds.Remove(n.id);
 
-            if (isExcluded)
-            {
-                refs.StatusIcon.image = EditorGUIUtility.IconContent("TestIgnored").image;
-                refs.StatusIcon.style.display = DisplayStyle.Flex;
-            }
-            else if (isPass)
-            {
-                refs.StatusIcon.image = EditorGUIUtility.IconContent("d_FilterByLabel").image;
-                refs.StatusIcon.style.display = DisplayStyle.Flex;
-            }
-            else
-            {
-                refs.StatusIcon.style.display = DisplayStyle.None;
-            }
+            var uName = !string.IsNullOrEmpty(n.unity) ? NativeUi.UnityTargetLabel(n.unity) : null;
+            var isBulkRow = selectedIds.Count > 1 && selectedIds.Contains(n.id);
+            var bulkNodes = isBulkRow ? GetSelectedNodes() : null;
+            NativeUi.SetHoverStripBulkCount(refs.HoverActions, isBulkRow ? selectedIds.Count : 0);
 
-            refs.HoverActions.style.display = DisplayStyle.None;
-            refs.GenBtn.style.display = CanGenerateNode(n) ? DisplayStyle.Flex : DisplayStyle.None;
-            refs.UnpairBtn.style.display = CanUnpairNode(n) ? DisplayStyle.Flex : DisplayStyle.None;
-            refs.PassBtn.EnableInClassList("f2u-icon-btn--active", isPass);
-            refs.ExcludeBtn.EnableInClassList("f2u-icon-btn--active", isExcluded);
+            var showGen = isBulkRow ? bulkNodes.Any(CanGenerateNode) : CanGenerateNode(n);
+            var genTip = isBulkRow
+                ? NativeUi.Tip($"Generate {bulkNodes.Count(CanGenerateNode)} selected", $"{NativeUi.ModKey}+G")
+                : NativeUi.Tip("Generate Prefab", $"{NativeUi.ModKey}+G");
+            NativeUi.UpdateHoverIconBtn(refs.GenBtn, EditorIconKind.Generate, genTip, visible: showGen);
+
+            NativeUi.UpdateHoverIconBtn(
+                refs.JumpBtn,
+                EditorIconKind.Jump,
+                string.IsNullOrEmpty(uName) ? "Jump to Unity Target" : $"Jump to {uName}",
+                visible: !string.IsNullOrEmpty(n.unity));
+
+            var canSwap = n.swap != null && n.swap.owned;
+            var swapFrom = n.swap != null && !string.IsNullOrEmpty(n.swap.from) ? NativeUi.UnityTargetLabel(n.swap.from) : null;
+            var swapTo = n.swap != null && !string.IsNullOrEmpty(n.swap.to) ? NativeUi.UnityTargetLabel(n.swap.to) : null;
+            var swapDesc = n.swap != null ? $"Swap Prefab: {swapFrom ?? "?"} → {swapTo ?? "?"}" : null;
+            NativeUi.UpdateHoverIconBtn(
+                refs.SwapBtn,
+                EditorIconKind.Swap,
+                canSwap ? $"Confirm {swapDesc}" : "",
+                visible: canSwap);
+
+            var showUnpair = isBulkRow ? bulkNodes.Any(CanUnpairNode) : CanUnpairNode(n);
+            var unpairTip = isBulkRow ? $"Unpair {bulkNodes.Count(CanUnpairNode)} selected" : "Unpair";
+            NativeUi.UpdateHoverIconBtn(refs.UnpairBtn, EditorIconKind.Unpair, unpairTip, visible: showUnpair);
+
+            var skipDesc = isBulkRow ? DescribeBulkSkip(bulkNodes) : DescribeSingleSkip(n);
+            NativeUi.UpdateHoverIconBtn(refs.SkipBtn, skipDesc.Icon, skipDesc.Tooltip, visible: true, active: skipDesc.Active);
+            refs.SkipBtn.EnableInClassList("f2u-icon-btn--mixed", skipDesc.Mixed);
+
+            refs.HasHoverActions = showGen || !string.IsNullOrEmpty(n.unity) || canSwap || showUnpair
+                || refs.SkipBtn.style.display == DisplayStyle.Flex;
 
             var isMultiFocused = selectedIds.Count > 1 && n.id == focusId;
             row.EnableInClassList("f2u-row--selected", selectedIds.Contains(n.id));
             row.EnableInClassList("f2u-row--focused", isMultiFocused);
             row.EnableInClassList("f2u-row--lit", litKey != null && n.names.Contains(litKey));
-            row.EnableInClassList("f2u-row--dim", !n.visible || n.skip != null || isPass);
             row.EnableInClassList("f2u-row--component", n.inComponent);
-            if (isPass && !isMultiFocused)
-            {
-                row.style.borderLeftWidth = 1f;
-                row.style.borderLeftColor = new Color(0.55f, 0.55f, 0.55f, 0.55f);
-            }
-            else
-            {
-                row.style.borderLeftWidth = StyleKeyword.Null;
-                row.style.borderLeftColor = StyleKeyword.Null;
-            }
 
-            if (n.swap != null)
-            {
-                refs.SwapBadge.style.display = DisplayStyle.Flex;
-                refs.SwapBadge.tooltip = $"Swap Prefab: {n.swap.from ?? "?"} → {n.swap.to ?? "?"}" + (n.swap.owned ? " (click to confirm)" : " (not owned)");
-            }
+            refs.Name.EnableInClassList("f2u-name--hidden", !n.visible);
+            refs.TypeIcon.EnableInClassList("f2u-name--hidden", !n.visible);
+            refs.Name.EnableInClassList("f2u-name--excluded", isExcluded);
+            refs.Name.EnableInClassList("f2u-name--ancestor", isAncestorOnly);
+            refs.Name.MarkDirtyRepaint();
+
+            NativeUi.SetStatusPill(refs.PassPill, isPass ? "Pass" : null, isPass ? "pass" : null,
+                isPass ? "Pass-through" : null);
+            NativeUi.SetStatusPill(refs.SwapBadge, n.swap != null ? "Swap" : null, n.swap != null ? "swap" : null,
+                n.swap != null ? swapDesc + (n.swap.owned ? "" : " (read-only)") : null);
+
+            if (!string.IsNullOrEmpty(n.unity))
+                NativeUi.SetBindIndicator(refs.BindIndicator, n.pair != null ? "direct" : "inherited", 1, uName);
             else
-            {
-                refs.SwapBadge.style.display = DisplayStyle.None;
-            }
+                NativeUi.SetBindIndicator(refs.BindIndicator, null, 0, null);
 
             List<string> faultList = null;
             var firstFault = LeafFault.None;
@@ -967,6 +1320,20 @@ namespace F2U
             var totalFaults = Math.Max(faultCount, n.faultCount);
             if (totalFaults == 0 && firstFault != LeafFault.None) totalFaults = 1;
 
+            if (totalFaults > 0)
+            {
+                var errTip = faultCount > 0 ? string.Join("\n", faultList) : (firstFault != LeafFault.None ? firstFault.ToString() : $"{totalFaults} fault(s)");
+                refs.ErrorIcon.tooltip = errTip;
+                refs.ErrorIcon.pickingMode = PickingMode.Position;
+                refs.ErrorIcon.style.display = DisplayStyle.Flex;
+            }
+            else
+            {
+                refs.ErrorIcon.tooltip = null;
+                refs.ErrorIcon.pickingMode = PickingMode.Ignore;
+                refs.ErrorIcon.style.display = DisplayStyle.None;
+            }
+
             if (totalFaults > 1)
             {
                 refs.FaultCount.text = $"×{totalFaults}";
@@ -977,35 +1344,17 @@ namespace F2U
                 refs.FaultCount.style.display = DisplayStyle.None;
             }
 
-            if (totalFaults > 0)
-            {
-                var errTip = faultCount > 0 ? string.Join("\n", faultList) : (firstFault != LeafFault.None ? firstFault.ToString() : $"{totalFaults} fault(s)");
-                refs.BindSlot.style.display = DisplayStyle.Flex;
-                NativeUi.SetBindSlot(refs.BindSlot, "error", errTip, onClick: null, hoverUnlink: false);
-            }
-            else if (n.unity != null)
-            {
-                var uName = NativeUi.UnityTargetLabel(n.unity);
-                var direct = n.pair != null;
-                refs.BindSlot.style.display = DisplayStyle.Flex;
-                NativeUi.SetBindSlot(refs.BindSlot, direct ? "direct" : "inherited", uName, onClick: null, hoverUnlink: false);
-            }
-            else
-            {
-                NativeUi.SetBindSlot(refs.BindSlot, null, null);
-                refs.BindSlot.style.display = DisplayStyle.None;
-            }
-
-            refs.HasStatusTail = isExcluded || isPass || totalFaults > 0 || n.unity != null;
-            var showHover = refs.IsHovered;
+            refs.HasStatusTail = isPass || n.swap != null || totalFaults > 0 || !string.IsNullOrEmpty(n.unity);
+            var showHover = refs.HasHoverActions && string.Equals(hoveredNodeId, n.id, StringComparison.Ordinal);
             refs.HoverActions.style.display = showHover ? DisplayStyle.Flex : DisplayStyle.None;
-            refs.StatusTail.style.display = (!showHover && refs.HasStatusTail) ? DisplayStyle.Flex : DisplayStyle.None;
+            refs.StatusTail.style.display = refs.HasStatusTail ? DisplayStyle.Flex : DisplayStyle.None;
 
-            var tipParts = new List<string>(6);
+            var tipParts = new List<string>(7);
             if (!string.IsNullOrEmpty(n.name) || !string.IsNullOrEmpty(n.type))
                 tipParts.Add(string.IsNullOrEmpty(n.type) ? n.name : $"{n.name} ({n.type})");
+            if (!string.IsNullOrEmpty(uName)) tipParts.Add("Unity: " + uName);
             if (isPass) tipParts.Add("Pass-through");
-            if (n.skip != null) tipParts.Add("Skipped: " + n.skip);
+            if (isExcluded) tipParts.Add("Excluded");
             if (n.overrideCount > 0) tipParts.Add($"Overrides: {n.overrideCount}");
             if (n.suppressedCount > 0) tipParts.Add($"Suppressed: {n.suppressedCount}");
             if (faultCount > 0) tipParts.Add("Faults:\n" + string.Join("\n", faultList));
@@ -1052,7 +1401,6 @@ namespace F2U
         readonly Label headerIconLabel;
         readonly VisualElement headerIcon;
         readonly ToolbarMenu filterMenu;
-        readonly VisualElement filterDot;
         readonly VisualElement swapBanner;
         readonly Label multiBanner;
         readonly Label swapLabel;
@@ -1064,10 +1412,17 @@ namespace F2U
         bool showRaw;
 
         readonly ConditionalWeakTable<VisualElement, Func<string[]>> dragPayloads;
-        readonly HashSet<string> collapsedSections = new HashSet<string>();
+        readonly HashSet<string> collapsedSections = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "Skipped & Claims",
+            "Component Props",
+        };
         readonly List<PropsRow> displayRows = new List<PropsRow>();
 
         string selectedFieldPath;
+        string pendingFieldNodeId;
+        string pendingFieldPath;
+        string hoveredRowKey;
         TreeNode currentNode;
         IReadOnlyList<Field> currentFields;
         object currentComponentsInfo;
@@ -1084,6 +1439,11 @@ namespace F2U
         public event Action<TreeNode, List<object>, List<List<object>>> RemoveComponentRequested;
         public event Action<TreeNode, string, string, VisualElement> PickRefAssetRequested;
         public event Action<TreeNode, SwapInfo> SwapConfirmRequested;
+        public event Action<string> PingAssetRequested;
+        public event Action<TreeNode, bool> ExcludeNodeRequested;
+        public event Action<TreeNode, bool> PassThroughNodeRequested;
+        public event Action<TreeNode, List<object>> UnpairNodeRequested;
+        public event Action<string, Leaf> JumpToBindingRequested;
 
         public FigmaPropsPane(ConditionalWeakTable<VisualElement, Func<string[]>> dragPayloads)
         {
@@ -1105,10 +1465,6 @@ namespace F2U
             filterMenu = new ToolbarMenu { name = "f2u-props-filter" };
             filterMenu.AddToClassList("f2u-filter-menu");
             filterMenu.Add(NativeUi.Icon("FilterByType"));
-            filterDot = new VisualElement { pickingMode = PickingMode.Ignore };
-            filterDot.AddToClassList("f2u-dot");
-            filterDot.style.display = DisplayStyle.None;
-            filterMenu.Add(filterDot);
             var filterItems = filterMenu.menu.MenuItems();
             filterItems.Add(new DropdownMenuAction("Overrides Only (O)", _ =>
             {
@@ -1146,15 +1502,7 @@ namespace F2U
             Root.Add(multiBanner);
 
             swapBanner = new VisualElement();
-            swapBanner.style.flexDirection = FlexDirection.Row;
-            swapBanner.style.alignItems = Align.Center;
-            swapBanner.style.paddingLeft = 6f;
-            swapBanner.style.paddingRight = 4f;
-            swapBanner.style.paddingTop = 3f;
-            swapBanner.style.paddingBottom = 3f;
-            swapBanner.style.backgroundColor = new Color(0.85f, 0.55f, 0.12f, 0.18f);
-            swapBanner.style.borderBottomWidth = 1f;
-            swapBanner.style.borderBottomColor = new Color(0.95f, 0.7f, 0.25f, 0.45f);
+            swapBanner.AddToClassList("f2u-swap-banner");
             swapBanner.style.display = DisplayStyle.None;
 
             swapLabel = new Label { pickingMode = PickingMode.Ignore };
@@ -1165,13 +1513,11 @@ namespace F2U
             swapLabel.style.whiteSpace = WhiteSpace.NoWrap;
             swapBanner.Add(swapLabel);
 
-            swapConfirmBtn = new Button(() =>
+            swapConfirmBtn = NativeUi.CreateHoverIconBtn(EditorIconKind.Swap, "f2u-props-swap-confirm", "Confirm Swap Prefab", () =>
             {
                 if (currentNode != null && currentSwapInfo != null && currentSwapInfo.owned)
                     SwapConfirmRequested?.Invoke(currentNode, currentSwapInfo);
-            }) { name = "f2u-props-swap-confirm" };
-            swapConfirmBtn.AddToClassList("f2u-icon-btn");
-            swapConfirmBtn.Add(NativeUi.Icon("Refresh", 0.9f));
+            });
             swapConfirmBtn.style.flexShrink = 0f;
             swapBanner.Add(swapConfirmBtn);
             Root.Add(swapBanner);
@@ -1211,12 +1557,40 @@ namespace F2U
             currentSwapInfo = null;
             currentComponentProps = null;
             selectedFieldPath = null;
+            pendingFieldNodeId = null;
+            pendingFieldPath = null;
+            hoveredRowKey = null;
             FigmaIcons.SetIconType(headerIcon, null);
             headerIcon.style.display = DisplayStyle.None;
             headerIconLabel.text = "";
+            multiBanner.style.display = DisplayStyle.None;
             swapBanner.style.display = DisplayStyle.None;
             displayRows.Clear();
             listView.RefreshItems();
+        }
+
+        public void SelectField(string fieldPath, string nodeId = null)
+        {
+            if (string.IsNullOrEmpty(fieldPath)) return;
+            if (currentNode != null && (string.IsNullOrEmpty(nodeId) || string.Equals(currentNode.id, nodeId, StringComparison.Ordinal)))
+            {
+                pendingFieldNodeId = null;
+                pendingFieldPath = null;
+                selectedFieldPath = fieldPath;
+                if (currentFields != null)
+                {
+                    var match = currentFields.FirstOrDefault(f => string.Equals(f.path, fieldPath, StringComparison.Ordinal));
+                    if (match != null) collapsedSections.Remove(match.section ?? "Other");
+                }
+                RebuildDisplayRows();
+                var idx = displayRows.FindIndex(r => r.kind == PropsRowKind.FieldItem && r.field != null && string.Equals(r.field.path, fieldPath, StringComparison.Ordinal));
+                if (idx >= 0) listView.ScrollToItem(idx);
+            }
+            else
+            {
+                pendingFieldNodeId = nodeId;
+                pendingFieldPath = fieldPath;
+            }
         }
 
         public void ShowFields(TreeNode node, IReadOnlyList<Field> fields, object componentsInfo,
@@ -1228,7 +1602,27 @@ namespace F2U
             IReadOnlyList<SuppressedEntry> nodeSuppressed, SwapInfo swapInfo, object componentProps)
         {
             var sameNode = currentNode?.id == node?.id;
-            if (!sameNode) selectedFieldPath = null;
+            if (!sameNode)
+            {
+                selectedFieldPath = null;
+                hoveredRowKey = null;
+            }
+            var appliedPendingField = false;
+            if (!string.IsNullOrEmpty(pendingFieldPath)
+                && node != null
+                && (string.IsNullOrEmpty(pendingFieldNodeId) || string.Equals(pendingFieldNodeId, node.id, StringComparison.Ordinal)))
+            {
+                selectedFieldPath = pendingFieldPath;
+                if (fields != null)
+                {
+                    var match = fields.FirstOrDefault(f => string.Equals(f.path, pendingFieldPath, StringComparison.Ordinal));
+                    if (match != null) collapsedSections.Remove(match.section ?? "Other");
+                }
+                pendingFieldNodeId = null;
+                pendingFieldPath = null;
+                appliedPendingField = true;
+            }
+
             currentNode = node;
             currentFields = fields;
             currentComponentsInfo = componentsInfo;
@@ -1255,7 +1649,7 @@ namespace F2U
                 swapLabel.text = $"Swap: {fromLabel} → {toLabel} (keep {currentSwapInfo.keepCount}, drop {currentSwapInfo.dropCount})";
                 swapLabel.tooltip = swapLabel.text;
                 swapConfirmBtn.SetEnabled(currentSwapInfo.owned);
-                swapConfirmBtn.tooltip = currentSwapInfo.owned ? "Replace prefab instance and migrate overrides" : "Target object is not owned by Roundtrip";
+                swapConfirmBtn.tooltip = currentSwapInfo.owned ? "Replace prefab instance and migrate overrides" : "Target object is not owned by Figma Unity Roundtrip";
                 swapBanner.style.display = DisplayStyle.Flex;
             }
             else
@@ -1264,6 +1658,11 @@ namespace F2U
             }
 
             RebuildDisplayRows();
+            if (appliedPendingField && !string.IsNullOrEmpty(selectedFieldPath))
+            {
+                var idx = displayRows.FindIndex(r => r.kind == PropsRowKind.FieldItem && r.field != null && string.Equals(r.field.path, selectedFieldPath, StringComparison.Ordinal));
+                if (idx >= 0) listView.ScrollToItem(idx);
+            }
         }
 
         static bool IsIdentityMatrixField(Field f) =>
@@ -1298,7 +1697,6 @@ namespace F2U
         void UpdateFilterMenu()
         {
             var any = overridesOnly || showSkipped || showRaw;
-            filterDot.style.display = any ? DisplayStyle.Flex : DisplayStyle.None;
             filterMenu.EnableInClassList("f2u-filter-menu--active", any);
             var active = new List<string>(3);
             if (overridesOnly) active.Add("Overrides");
@@ -1323,6 +1721,7 @@ namespace F2U
             {
                 var key = currentComponentsInfo.At("key").Str();
                 var kind = currentComponentsInfo.At("kind").Str();
+                var rows = currentComponentsInfo.At("rows").Arr().Select(r => r.Arr()).ToList();
                 if (kind == "none" || kind == "pass" || kind == "object")
                 {
                     displayRows.Add(new PropsRow
@@ -1331,11 +1730,11 @@ namespace F2U
                         compKey = key,
                         compKind = kind,
                         compUnity = currentComponentsInfo.At("unity").Str(),
+                        compRow = rows.Count > 0 ? rows[0] : null,
                     });
                 }
                 else
                 {
-                    var rows = currentComponentsInfo.At("rows").Arr().Select(r => r.Arr()).ToList();
                     displayRows.Add(new PropsRow
                     {
                         kind = PropsRowKind.ComponentsHeader,
@@ -1381,12 +1780,37 @@ namespace F2U
                 {
                     var secName = kv.Key;
                     var isOpen = !collapsedSections.Contains(secName);
+                    var headerText = $"{secName} ({kv.Value.Count})";
+                    if (!isOpen)
+                    {
+                        var boundCount = 0;
+                        var overrideCount = 0;
+                        var faultCount = 0;
+                        foreach (var f in kv.Value)
+                        {
+                            if (IsOverriddenField(f)) overrideCount++;
+                            if (f.pairs == null) continue;
+                            var hasVisiblePair = false;
+                            foreach (var l in f.pairs)
+                            {
+                                if (IsTemplateDomainFault(l) && !showSkipped) continue;
+                                hasVisiblePair = true;
+                                if (Land.VisibleFault(l) && !IsTemplateDomainFault(l)) faultCount++;
+                            }
+                            if (hasVisiblePair) boundCount++;
+                        }
+                        var summaryParts = new List<string>(3);
+                        if (boundCount > 0) summaryParts.Add($"{boundCount} bound");
+                        if (overrideCount > 0) summaryParts.Add($"{overrideCount} ov");
+                        if (faultCount > 0) summaryParts.Add($"{faultCount} fault{(faultCount > 1 ? "s" : "")}");
+                        if (summaryParts.Count > 0) headerText += " · " + string.Join(", ", summaryParts);
+                    }
                     displayRows.Add(new PropsRow
                     {
                         kind = PropsRowKind.SectionHeader,
                         sectionName = secName,
                         sectionOpen = isOpen,
-                        text = $"{secName} ({kv.Value.Count})",
+                        text = headerText,
                     });
                     if (!isOpen) continue;
 
@@ -1411,8 +1835,8 @@ namespace F2U
                                             kind = PropsRowKind.SuppressedItem,
                                             field = f,
                                             leaf = l,
-                                            text = $"[template-domain] {NativeUi.UnityTargetLabel(l.Unity)}.{l.Property}",
-                                            subtext = l.resolution?.detail ?? "template row domain mismatch",
+                                            text = $"Skipped · {NativeUi.UnityTargetLabel(l.Unity)}.{l.Property}",
+                                            subtext = l.resolution?.detail ?? "Template mapping does not match target type",
                                         });
                                     }
                                     continue;
@@ -1426,8 +1850,8 @@ namespace F2U
                                             kind = PropsRowKind.SuppressedItem,
                                             field = f,
                                             leaf = l,
-                                            text = $"[claimed] {NativeUi.UnityTargetLabel(l.Unity)}.{l.Property}",
-                                            subtext = l.resolution.drivenReason ?? "driven by Unity component",
+                                            text = $"Driven · {NativeUi.UnityTargetLabel(l.Unity)}.{l.Property}",
+                                            subtext = l.resolution.drivenReason ?? "Driven by Unity component",
                                         });
                                     }
                                     continue;
@@ -1450,12 +1874,14 @@ namespace F2U
                                 var target = !string.IsNullOrEmpty(sup.target) ? NativeUi.UnityTargetLabel(sup.target) : "";
                                 var prop = !string.IsNullOrEmpty(sup.tattr) ? "." + sup.tattr : "";
                                 var why = !string.IsNullOrEmpty(sup.reason) ? sup.reason : (!string.IsNullOrEmpty(sup.by) ? "by " + sup.by : "");
+                                var prefix = IsDrivenSuppressed(sup.kind) ? "Driven" : "Skipped";
+                                var targetPart = $"{target}{prop}";
                                 displayRows.Add(new PropsRow
                                 {
                                     kind = PropsRowKind.SuppressedItem,
                                     field = f,
                                     suppressed = sup,
-                                    text = $"[{sup.kind ?? "suppressed"}] {target}{prop}",
+                                    text = string.IsNullOrEmpty(targetPart) ? prefix : $"{prefix} · {targetPart}",
                                     subtext = why,
                                 });
                             }
@@ -1515,11 +1941,13 @@ namespace F2U
                         var attrPart = !string.IsNullOrEmpty(sup.attr) ? sup.attr : (sup.source ?? "");
                         var targetPart = !string.IsNullOrEmpty(sup.target) ? " → " + NativeUi.UnityTargetLabel(sup.target) + (!string.IsNullOrEmpty(sup.tattr) ? "." + sup.tattr : "") : "";
                         var why = !string.IsNullOrEmpty(sup.reason) ? sup.reason : (!string.IsNullOrEmpty(sup.by) ? "by " + sup.by : "");
+                        var prefix = IsDrivenSuppressed(sup.kind) ? "Driven" : "Skipped";
+                        var detail = $"{attrPart}{targetPart}";
                         displayRows.Add(new PropsRow
                         {
                             kind = PropsRowKind.SuppressedItem,
                             suppressed = sup,
-                            text = $"[{sup.kind ?? "suppressed"}] {attrPart}{targetPart}",
+                            text = string.IsNullOrEmpty(detail) ? prefix : $"{prefix} · {detail}",
                             subtext = why,
                         });
                     }
@@ -1546,7 +1974,7 @@ namespace F2U
                         {
                             kind = PropsRowKind.ComponentPropItem,
                             text = kv.Key,
-                            subtext = Json.Write(kv.Value),
+                            subtext = FormatPropValue(kv.Value),
                         });
                     }
                 }
@@ -1555,24 +1983,86 @@ namespace F2U
             listView.RefreshItems();
         }
 
+        static bool IsDrivenSuppressed(string kind) =>
+            string.Equals(kind, "claimed", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(kind, "driven", StringComparison.OrdinalIgnoreCase);
+
+        static string FormatPropValue(object v)
+        {
+            switch (v)
+            {
+                case null: return "null";
+                case bool b: return b ? "true" : "false";
+                case string s: return s;
+                case double d: return d.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture);
+                default: return Json.Write(v);
+            }
+        }
+
         sealed class PropsRowRefs
         {
             public PropsRow Item;
-            public Label Arrow;
+            public string HoverKey;
+            public bool HasHoverActions;
+            public VisualElement OvMarker;
+            public Toggle Arrow;
             public Image Icon;
+            public Label StatusPill;
             public Label Primary;
+            public Button RefBtn;
+            public Image RefIcon;
+            public VisualElement RefErrIcon;
+            public Label RefLabel;
             public VisualElement ValueBox;
+            public Label NullVal;
             public Toggle BoolVal;
             public ColorField ColorVal;
             public Label TextVal;
-            public Image NullVal;
-            public Button RefBtn;
-            public Image RefIcon;
-            public Label RefLabel;
-            public ToolbarButton AddCompBtn;
-            public VisualElement BindSlot;
+            public VisualElement Spacer;
+            public Button AddCompBtn;
+            public VisualElement HoverStrip;
+            public Button PingBtn;
+            public Button PickBtn;
+            public Button JumpBtn;
+            public Button BindingsBtn;
+            public Button ActionBtn;
+            public Button UnbindBtn;
+            public VisualElement StatusZone;
+            public VisualElement ErrorIcon;
+            public Label FaultCount;
+            public VisualElement BindIndicator;
             public Action OnAddComponent;
             public Action OnRefClick;
+            public Action OnPing;
+            public Action OnPick;
+            public Action OnJump;
+            public Action OnBindings;
+            public Action OnAction;
+            public Action OnUnbind;
+        }
+
+        static string GetPropsRowHoverKey(PropsRow item)
+        {
+            if (item == null) return null;
+            switch (item.kind)
+            {
+                case PropsRowKind.ComponentSummary:
+                    return "cs:" + (item.compKey ?? "");
+                case PropsRowKind.ComponentItem:
+                    return "ci:" + (item.compRow != null && item.compRow.Count > 2 ? item.compRow[2] as string : "");
+                case PropsRowKind.FieldItem:
+                    return "fi:" + (item.field?.path ?? "");
+                case PropsRowKind.FaultItem:
+                    return "fl:" + (item.field?.path ?? "") + ":" + (item.leaf?.Unity ?? "") + ":" + (item.leaf?.Property ?? "");
+                case PropsRowKind.SuppressedItem:
+                    return "sup:" + (item.text ?? "") + ":" + (item.subtext ?? "");
+                case PropsRowKind.RefItem:
+                    return "ref:" + (item.field?.path ?? "") + ":" + (item.refKey ?? "") + ":" + (item.refRow != null && item.refRow.Count > 2 ? item.refRow[2] as string : "");
+                case PropsRowKind.ComponentPropItem:
+                    return "cp:" + (item.text ?? "");
+                default:
+                    return null;
+            }
         }
 
         VisualElement MakePropsRow()
@@ -1586,10 +2076,20 @@ namespace F2U
             var refs = new PropsRowRefs();
             host.userData = refs;
 
-            var arrow = new Label { pickingMode = PickingMode.Ignore };
-            arrow.style.width = 12f;
-            arrow.style.unityTextAlign = TextAnchor.MiddleCenter;
-            arrow.AddToClassList("f2u-muted");
+            var ovMarker = new VisualElement { pickingMode = PickingMode.Ignore };
+            ovMarker.AddToClassList("f2u-ov-marker");
+            ovMarker.style.display = DisplayStyle.None;
+            host.Add(ovMarker);
+            refs.OvMarker = ovMarker;
+
+            var arrow = new Toggle { pickingMode = PickingMode.Ignore, focusable = false };
+            arrow.AddToClassList(Foldout.toggleUssClassName);
+            arrow.AddToClassList("f2u-fold-btn");
+            arrow.style.width = NativeUi.IconSize;
+            arrow.style.height = NativeUi.IconSize;
+            arrow.style.marginRight = 2f;
+            var arrowInput = arrow.Q(className: Toggle.inputUssClassName);
+            if (arrowInput != null) arrowInput.pickingMode = PickingMode.Ignore;
             host.Add(arrow);
             refs.Arrow = arrow;
 
@@ -1598,14 +2098,24 @@ namespace F2U
             host.Add(icon);
             refs.Icon = icon;
 
+            var statusPill = NativeUi.CreateStatusPill("f2u-prop-status-pill");
+            statusPill.style.marginRight = 4f;
+            host.Add(statusPill);
+            refs.StatusPill = statusPill;
+
             var primary = new Label { pickingMode = PickingMode.Ignore };
             host.Add(primary);
             refs.Primary = primary;
 
-            var refBtn = new Button();
+            var refBtn = new Button { name = "f2u-prop-ref-btn" };
             refBtn.AddToClassList("f2u-ref-btn");
             var refIcon = NativeUi.Icon(null);
             refBtn.Add(refIcon);
+            var refErrIcon = EditorIcons.Create(EditorIconKind.Error, Mathf.Max(11f, Mathf.Round(NativeUi.IconSize * 0.85f)));
+            refErrIcon.AddToClassList("f2u-error-text");
+            refErrIcon.style.marginRight = 3f;
+            refErrIcon.style.display = DisplayStyle.None;
+            refBtn.Add(refErrIcon);
             var refLabel = new Label { pickingMode = PickingMode.Ignore };
             refBtn.Add(refLabel);
             refBtn.clicked += () => refs.OnRefClick?.Invoke();
@@ -1613,13 +2123,17 @@ namespace F2U
             host.Add(refBtn);
             refs.RefBtn = refBtn;
             refs.RefIcon = refIcon;
+            refs.RefErrIcon = refErrIcon;
             refs.RefLabel = refLabel;
 
             var valBox = new VisualElement { pickingMode = PickingMode.Ignore };
             valBox.AddToClassList("f2u-field-val");
-            var nullVal = NativeUi.Icon("TestIgnored");
-            var boolVal = new Toggle { pickingMode = PickingMode.Ignore };
-            boolVal.SetEnabled(false);
+            var nullVal = new Label("null") { pickingMode = PickingMode.Ignore };
+            nullVal.AddToClassList("f2u-null-val");
+            var boolVal = new Toggle { pickingMode = PickingMode.Ignore, focusable = false };
+            boolVal.AddToClassList("f2u-readonly-val");
+            var boolInput = boolVal.Q(className: Toggle.inputUssClassName);
+            if (boolInput != null) boolInput.pickingMode = PickingMode.Ignore;
             var colorVal = MakeColorField(Color.clear);
             var textVal = new Label { pickingMode = PickingMode.Ignore };
             textVal.AddToClassList("f2u-muted");
@@ -1634,18 +2148,79 @@ namespace F2U
             refs.ColorVal = colorVal;
             refs.TextVal = textVal;
 
-            var addBtn = new ToolbarButton { tooltip = "Add Component" };
+            var spacer = new VisualElement { pickingMode = PickingMode.Ignore };
+            spacer.style.flexGrow = 1f;
+            spacer.style.flexShrink = 1f;
+            spacer.style.minWidth = 2f;
+            host.Add(spacer);
+            refs.Spacer = spacer;
+
+            var addBtn = NativeUi.CreateHoverIconBtn(EditorIconKind.Add, "f2u-prop-add-comp", "Add Component",
+                () => refs.OnAddComponent?.Invoke());
             addBtn.style.marginLeft = StyleKeyword.Auto;
-            addBtn.Add(NativeUi.Icon("Toolbar Plus"));
-            addBtn.clicked += () => refs.OnAddComponent?.Invoke();
-            addBtn.RegisterCallback<PointerDownEvent>(e => e.StopPropagation());
             host.Add(addBtn);
             refs.AddCompBtn = addBtn;
 
-            var bindSlot = NativeUi.CreateBindSlot();
-            NativeUi.WireBindSlotClick(bindSlot);
-            host.Add(bindSlot);
-            refs.BindSlot = bindSlot;
+            var hoverStrip = NativeUi.CreateHoverStrip("f2u-prop-hover-actions");
+            refs.PingBtn = NativeUi.CreateHoverIconBtn(EditorIconKind.Ping, "f2u-prop-ping", "Ping Asset",
+                () => refs.OnPing?.Invoke());
+            refs.PickBtn = NativeUi.CreateHoverIconBtn(EditorIconKind.Pick, "f2u-prop-pick", "Pick Asset…",
+                () => refs.OnPick?.Invoke());
+            refs.JumpBtn = NativeUi.CreateHoverIconBtn(EditorIconKind.Jump, "f2u-prop-jump", "Jump to Binding",
+                () => refs.OnJump?.Invoke());
+            refs.BindingsBtn = NativeUi.CreateHoverIconBtn(EditorIconKind.Linked, "f2u-prop-bindings", "Bindings Menu",
+                () => refs.OnBindings?.Invoke());
+            refs.ActionBtn = NativeUi.CreateHoverIconBtn(EditorIconKind.Copy, "f2u-prop-action", "Action",
+                () => refs.OnAction?.Invoke());
+            refs.UnbindBtn = NativeUi.CreateHoverIconBtn(EditorIconKind.Unpair, "f2u-prop-unbind", "Unbind",
+                () => refs.OnUnbind?.Invoke());
+            hoverStrip.Add(refs.PingBtn);
+            hoverStrip.Add(refs.PickBtn);
+            hoverStrip.Add(refs.JumpBtn);
+            hoverStrip.Add(refs.BindingsBtn);
+            hoverStrip.Add(refs.ActionBtn);
+            hoverStrip.Add(refs.UnbindBtn);
+            host.Add(hoverStrip);
+            refs.HoverStrip = hoverStrip;
+
+            var statusZone = new VisualElement { name = "f2u-prop-status-zone", pickingMode = PickingMode.Ignore };
+            statusZone.AddToClassList("f2u-status-zone");
+            statusZone.style.display = DisplayStyle.None;
+            host.Add(statusZone);
+            refs.StatusZone = statusZone;
+
+            var errIcon = EditorIcons.Create(EditorIconKind.Error, Mathf.Max(11f, Mathf.Round(NativeUi.IconSize * 0.8f)));
+            errIcon.name = "f2u-prop-error";
+            errIcon.AddToClassList("f2u-error-text");
+            errIcon.style.marginLeft = 2f;
+            errIcon.style.display = DisplayStyle.None;
+            statusZone.Add(errIcon);
+            refs.ErrorIcon = errIcon;
+
+            var faultCount = new Label { name = "f2u-prop-fault-count", pickingMode = PickingMode.Ignore };
+            faultCount.AddToClassList("f2u-fault-count");
+            faultCount.style.display = DisplayStyle.None;
+            statusZone.Add(faultCount);
+            refs.FaultCount = faultCount;
+
+            var bindIndicator = NativeUi.CreateBindIndicator("f2u-prop-bind");
+            statusZone.Add(bindIndicator);
+            refs.BindIndicator = bindIndicator;
+
+            host.RegisterCallback<PointerEnterEvent>(_ =>
+            {
+                if (refs.HasHoverActions && !string.IsNullOrEmpty(refs.HoverKey))
+                {
+                    hoveredRowKey = refs.HoverKey;
+                    refs.HoverStrip.style.display = DisplayStyle.Flex;
+                }
+            });
+            host.RegisterCallback<PointerLeaveEvent>(_ =>
+            {
+                if (!string.IsNullOrEmpty(refs.HoverKey) && string.Equals(hoveredRowKey, refs.HoverKey, StringComparison.Ordinal))
+                    hoveredRowKey = null;
+                refs.HoverStrip.style.display = DisplayStyle.None;
+            });
 
             FigmaDragHelper.AttachDrag(host, dragPayloads,
                 () => refs.Item != null && refs.Item.kind == PropsRowKind.FieldItem && refs.Item.field != null && currentNode != null
@@ -1667,6 +2242,10 @@ namespace F2U
                         listView.RefreshItems();
                         FieldSelected?.Invoke(currentNode, pr.field);
                     }
+                    else if (pr.kind == PropsRowKind.FaultItem && pr.leaf != null)
+                    {
+                        JumpToBindingRequested?.Invoke(pr.field?.path ?? pr.leaf.FieldPath, pr.leaf);
+                    }
                 });
 
             return host;
@@ -1674,32 +2253,78 @@ namespace F2U
 
         static void ResetPropsRow(VisualElement host, PropsRowRefs refs)
         {
+            host.name = "";
             host.RemoveFromClassList("f2u-row--selected");
             host.RemoveFromClassList("f2u-row--dim");
+            host.RemoveFromClassList("f2u-row--inert");
             host.style.borderLeftWidth = 0f;
             host.style.paddingLeft = 4f;
             host.style.opacity = 1f;
             host.tooltip = null;
 
+            refs.HoverKey = null;
+            refs.HasHoverActions = false;
+
+            refs.OvMarker.style.display = DisplayStyle.None;
             refs.Arrow.style.display = DisplayStyle.None;
             refs.Icon.style.display = DisplayStyle.None;
+            NativeUi.SetStatusPill(refs.StatusPill, null, null);
             refs.Primary.style.display = DisplayStyle.None;
-            refs.Primary.ClearClassList();
+            refs.Primary.RemoveFromClassList("f2u-muted");
+            refs.Primary.RemoveFromClassList("f2u-name");
+            refs.Primary.RemoveFromClassList("f2u-name--excluded");
+            refs.Primary.RemoveFromClassList("f2u-field-key");
+            refs.Primary.RemoveFromClassList("f2u-fault-line");
             refs.Primary.style.unityFontStyleAndWeight = FontStyle.Normal;
             refs.Primary.style.opacity = 1f;
             refs.Primary.style.color = StyleKeyword.Null;
             refs.Primary.tooltip = null;
+
             refs.RefBtn.style.display = DisplayStyle.None;
+            refs.RefBtn.style.borderTopWidth = StyleKeyword.Null;
+            refs.RefBtn.style.borderBottomWidth = StyleKeyword.Null;
+            refs.RefBtn.style.borderLeftWidth = StyleKeyword.Null;
+            refs.RefBtn.style.borderRightWidth = StyleKeyword.Null;
+            refs.RefIcon.style.display = DisplayStyle.Flex;
+            refs.RefErrIcon.style.display = DisplayStyle.None;
+            refs.RefLabel.RemoveFromClassList("f2u-muted");
+            refs.RefLabel.RemoveFromClassList("f2u-name");
+            refs.RefLabel.RemoveFromClassList("f2u-error-text");
+            refs.RefLabel.style.color = StyleKeyword.Null;
+
             refs.ValueBox.style.display = DisplayStyle.None;
+            refs.Spacer.style.display = DisplayStyle.Flex;
             refs.AddCompBtn.style.display = DisplayStyle.None;
-            refs.BindSlot.style.display = DisplayStyle.None;
+
+            refs.HoverStrip.style.display = DisplayStyle.None;
+            refs.PingBtn.style.display = DisplayStyle.None;
+            refs.PickBtn.style.display = DisplayStyle.None;
+            refs.JumpBtn.style.display = DisplayStyle.None;
+            refs.BindingsBtn.style.display = DisplayStyle.None;
+            refs.ActionBtn.style.display = DisplayStyle.None;
+            refs.UnbindBtn.style.display = DisplayStyle.None;
+
+            refs.StatusZone.style.display = DisplayStyle.None;
+            refs.ErrorIcon.style.display = DisplayStyle.None;
+            refs.ErrorIcon.tooltip = null;
+            refs.ErrorIcon.pickingMode = PickingMode.Ignore;
+            refs.FaultCount.style.display = DisplayStyle.None;
+            NativeUi.SetBindIndicator(refs.BindIndicator, null, 0, null);
+
             refs.OnAddComponent = null;
             refs.OnRefClick = null;
+            refs.OnPing = null;
+            refs.OnPick = null;
+            refs.OnJump = null;
+            refs.OnBindings = null;
+            refs.OnAction = null;
+            refs.OnUnbind = null;
         }
 
-        static void BindValueBox(PropsRowRefs refs, object v)
+        void BindValueBox(PropsRowRefs refs, object v)
         {
             refs.ValueBox.style.display = DisplayStyle.Flex;
+            refs.Spacer.style.display = DisplayStyle.None;
             refs.NullVal.style.display = DisplayStyle.None;
             refs.BoolVal.style.display = DisplayStyle.None;
             refs.ColorVal.style.display = DisplayStyle.None;
@@ -1738,7 +2363,7 @@ namespace F2U
                     refs.TextVal.style.display = DisplayStyle.Flex;
                     return;
                 default:
-                    var j = Json.Write(v);
+                    var j = showRaw ? Json.Write(v) : "(object)";
                     refs.TextVal.text = j.Length > 48 ? j.Substring(0, 48) + "…" : j;
                     refs.TextVal.style.display = DisplayStyle.Flex;
                     return;
@@ -1751,23 +2376,77 @@ namespace F2U
             var refs = (PropsRowRefs)host.userData;
             refs.Item = item;
             ResetPropsRow(host, refs);
+            refs.HoverKey = GetPropsRowHoverKey(item);
 
             switch (item.kind)
             {
                 case PropsRowKind.ComponentSummary:
                 {
-                    var iconName = item.compKind == "none" ? "TestIgnored" : item.compKind == "pass" ? "d_FilterByLabel" : "Prefab Icon";
-                    refs.Icon.image = EditorGUIUtility.IconContent(iconName).image;
-                    refs.Icon.style.display = DisplayStyle.Flex;
                     var compLabel = NativeUi.UnityTargetLabel(item.compUnity);
-                    refs.Primary.text = item.compKind == "none" ? "Excluded"
-                        : item.compKind == "pass" ? "Pass-through"
-                        : !string.IsNullOrEmpty(compLabel) ? compLabel : "Prefab";
-                    refs.Primary.tooltip = string.IsNullOrEmpty(item.compUnity)
-                        ? item.compKey
-                        : $"{compLabel}\n{item.compKey}\n{item.compUnity}";
-                    refs.Primary.AddToClassList("f2u-muted");
-                    refs.Primary.style.display = DisplayStyle.Flex;
+                    string summaryTip;
+                    if (item.compKind == "none")
+                    {
+                        summaryTip = showRaw && !string.IsNullOrEmpty(item.compKey)
+                            ? $"Excluded from sync\n{item.compKey}"
+                            : "Excluded from sync";
+                        NativeUi.SetStatusPill(refs.StatusPill, "Excluded", "excl", summaryTip);
+                        refs.Primary.text = "Excluded";
+                        refs.Primary.AddToClassList("f2u-name");
+                        refs.Primary.AddToClassList("f2u-name--excluded");
+                        refs.Primary.style.display = DisplayStyle.Flex;
+                        NativeUi.UpdateHoverIconBtn(refs.ActionBtn, EditorIconKind.Include, "Include", visible: true);
+                        refs.OnAction = () => ExcludeNodeRequested?.Invoke(currentNode, false);
+                        refs.HasHoverActions = true;
+                    }
+                    else if (item.compKind == "pass")
+                    {
+                        summaryTip = showRaw && !string.IsNullOrEmpty(item.compKey)
+                            ? $"Pass-through (children keep layout)\n{item.compKey}"
+                            : "Pass-through";
+                        NativeUi.SetStatusPill(refs.StatusPill, "Pass", "pass", summaryTip);
+                        refs.Primary.text = "Pass-through";
+                        refs.Primary.AddToClassList("f2u-name");
+                        refs.Primary.style.display = DisplayStyle.Flex;
+                        NativeUi.UpdateHoverIconBtn(refs.ActionBtn, EditorIconKind.Unpass, "Remove Pass-through", visible: true);
+                        refs.OnAction = () => PassThroughNodeRequested?.Invoke(currentNode, false);
+                        refs.HasHoverActions = true;
+                    }
+                    else
+                    {
+                        var compObj = !string.IsNullOrEmpty(item.compUnity) ? Apply.Resolve(item.compUnity) : null;
+                        var compPath = compObj != null ? AssetDatabase.GetAssetPath(compObj) : null;
+                        refs.Icon.image = (!string.IsNullOrEmpty(compPath) ? AssetDatabase.GetCachedIcon(compPath) : null)
+                            ?? (compObj != null ? EditorGUIUtility.ObjectContent(compObj, compObj.GetType()).image : null)
+                            ?? EditorGUIUtility.IconContent("Prefab Icon").image;
+                        refs.Icon.style.display = DisplayStyle.Flex;
+                        refs.Primary.text = !string.IsNullOrEmpty(compLabel) ? compLabel : "Prefab";
+                        refs.Primary.AddToClassList("f2u-name");
+                        refs.Primary.style.display = DisplayStyle.Flex;
+
+                        summaryTip = !string.IsNullOrEmpty(compLabel) ? $"Mapped Prefab: {compLabel}" : "Mapped Prefab";
+                        if (showRaw)
+                        {
+                            if (!string.IsNullOrEmpty(item.compKey)) summaryTip += $"\n{item.compKey}";
+                            if (!string.IsNullOrEmpty(item.compUnity)) summaryTip += $"\n{item.compUnity}";
+                        }
+
+                        if (!string.IsNullOrEmpty(item.compUnity))
+                        {
+                            NativeUi.UpdateHoverIconBtn(refs.PingBtn, EditorIconKind.Ping, "Ping Prefab", visible: true, enabled: compObj != null);
+                            refs.OnPing = () => PingAssetRequested?.Invoke(item.compUnity);
+                            refs.HasHoverActions = true;
+                        }
+                        var pairRow = item.compRow ?? currentNode?.pair;
+                        var writable = pairRow != null && currentIsWritableRow != null && currentIsWritableRow(pairRow);
+                        if (writable)
+                        {
+                            NativeUi.UpdateHoverIconBtn(refs.UnbindBtn, EditorIconKind.Unpair, "Unpair", visible: true);
+                            refs.OnUnbind = () => UnpairNodeRequested?.Invoke(currentNode, pairRow);
+                            refs.HasHoverActions = true;
+                        }
+                    }
+                    refs.Primary.tooltip = summaryTip;
+                    host.tooltip = summaryTip;
                     break;
                 }
                 case PropsRowKind.ComponentsHeader:
@@ -1801,14 +2480,25 @@ namespace F2U
                     var writable = currentIsWritableRow != null && currentIsWritableRow(r);
                     var captured = r;
                     var allRows = item.allCompRows;
-                    refs.BindSlot.style.display = DisplayStyle.Flex;
-                    NativeUi.SetBindSlot(refs.BindSlot, writable ? "direct" : "inherited", r[0] as string,
-                        writable ? (Action)(() => RemoveComponentRequested?.Invoke(currentNode, captured, allRows)) : null, hoverUnlink: writable);
+                    refs.StatusZone.style.display = DisplayStyle.Flex;
+                    var compBindTip = writable ? "Direct component rule" : "Inherited component rule";
+                    if (showRaw && r[0] is string rk && !string.IsNullOrEmpty(rk)) compBindTip += $"\n{rk}";
+                    NativeUi.SetBindIndicator(refs.BindIndicator, writable ? "direct" : "inherited", 1, compBindTip);
+                    if (writable)
+                    {
+                        NativeUi.UpdateHoverIconBtn(refs.UnbindBtn, EditorIconKind.Remove, "Remove Component", visible: true);
+                        refs.OnUnbind = () => RemoveComponentRequested?.Invoke(currentNode, captured, allRows);
+                        refs.HasHoverActions = true;
+                    }
+                    else
+                    {
+                        host.AddToClassList("f2u-row--inert");
+                    }
                     break;
                 }
                 case PropsRowKind.SectionHeader:
                 {
-                    refs.Arrow.text = item.sectionOpen ? "▾" : "▸";
+                    refs.Arrow.SetValueWithoutNotify(item.sectionOpen);
                     refs.Arrow.style.display = DisplayStyle.Flex;
                     refs.Primary.text = item.text;
                     refs.Primary.AddToClassList("f2u-name");
@@ -1820,15 +2510,15 @@ namespace F2U
                 case PropsRowKind.FieldItem:
                 {
                     var f = item.field;
+                    host.name = "f2u-field-" + f.path;
                     host.EnableInClassList("f2u-row--selected", f.path == selectedFieldPath);
 
                     var isOverride = IsOverriddenField(f);
                     var isInherited = string.Equals(f.overrideSource, "inherited", StringComparison.Ordinal);
                     if (isOverride)
                     {
-                        host.style.borderLeftWidth = 2f;
-                        host.style.borderLeftColor = new Color(0.28f, 0.58f, 0.95f, 1f);
-                        host.style.paddingLeft = 6f;
+                        refs.OvMarker.style.display = DisplayStyle.Flex;
+                        host.style.paddingLeft = 5f;
                     }
                     else
                     {
@@ -1836,19 +2526,24 @@ namespace F2U
                     }
                     if (isInherited) host.style.opacity = 0.62f;
 
-                    var tip = string.IsNullOrEmpty(f.overrideSource) ? f.path : $"{f.path} ({f.overrideSource})";
-                    if (!string.IsNullOrEmpty(f.displayValue) && f.value != null)
-                        tip = $"{tip}\nRaw: {f.value}";
-                    refs.Primary.text = f.label ?? f.path;
+                    var fieldTitle = f.label ?? f.path;
+                    var stateDesc = isInherited ? "Inherited" : isOverride ? "Overridden" : null;
+                    var tip = string.IsNullOrEmpty(stateDesc) ? fieldTitle : $"{fieldTitle} ({stateDesc})";
+                    if (!string.IsNullOrEmpty(f.displayValue))
+                        tip += $"\nValue: {f.displayValue}";
+                    if (showRaw)
+                    {
+                        tip += $"\nPath: {f.path}" + (string.IsNullOrEmpty(f.overrideSource) ? "" : $" ({f.overrideSource})");
+                        if (f.value != null) tip += $"\nRaw: {f.value}";
+                    }
+                    refs.Primary.text = fieldTitle;
                     refs.Primary.tooltip = tip;
                     refs.Primary.AddToClassList("f2u-field-key");
                     if (isOverride) refs.Primary.style.unityFontStyleAndWeight = FontStyle.Bold;
                     refs.Primary.style.display = DisplayStyle.Flex;
 
                     BindValueBox(refs, string.IsNullOrEmpty(f.displayValue) ? f.value : f.displayValue);
-
-                    refs.BindSlot.style.display = DisplayStyle.Flex;
-                    ApplyFieldBindSlot(currentNode, f, refs.BindSlot, currentIsWritableRow);
+                    ApplyFieldBindings(currentNode, f, refs, currentIsWritableRow);
                     host.tooltip = tip;
                     break;
                 }
@@ -1860,6 +2555,20 @@ namespace F2U
                     refs.Primary.AddToClassList("f2u-fault-line");
                     refs.Primary.style.display = DisplayStyle.Flex;
                     host.tooltip = item.text;
+
+                    if (item.leaf != null)
+                    {
+                        NativeUi.UpdateHoverIconBtn(refs.JumpBtn, EditorIconKind.Jump, "Jump to Binding", visible: true);
+                        refs.OnJump = () => JumpToBindingRequested?.Invoke(item.field?.path ?? item.leaf.FieldPath, item.leaf);
+                        refs.HasHoverActions = true;
+
+                        var decl = item.leaf.declared ?? item.leaf.pair;
+                        if (decl != null && currentIsWritableRow != null && currentIsWritableRow(decl))
+                        {
+                            NativeUi.UpdateHoverIconBtn(refs.UnbindBtn, EditorIconKind.Unpair, "Unbind", visible: true);
+                            refs.OnUnbind = () => UnpairRequested?.Invoke(currentNode, decl);
+                        }
+                    }
                     break;
                 }
                 case PropsRowKind.SuppressedItem:
@@ -1868,17 +2577,21 @@ namespace F2U
                     host.style.opacity = 0.72f;
                     refs.Primary.text = item.text;
                     refs.Primary.AddToClassList("f2u-name");
-                    refs.Primary.style.color = new Color(0.85f, 0.68f, 0.35f, 1f);
                     refs.Primary.style.display = DisplayStyle.Flex;
                     if (!string.IsNullOrEmpty(item.subtext))
                     {
                         refs.ValueBox.style.display = DisplayStyle.Flex;
+                        refs.Spacer.style.display = DisplayStyle.None;
                         refs.NullVal.style.display = DisplayStyle.None;
                         refs.BoolVal.style.display = DisplayStyle.None;
                         refs.ColorVal.style.display = DisplayStyle.None;
                         refs.TextVal.text = "— " + item.subtext;
                         refs.TextVal.style.display = DisplayStyle.Flex;
                     }
+                    var copyText = string.IsNullOrEmpty(item.subtext) ? item.text : item.text + " — " + item.subtext;
+                    NativeUi.UpdateHoverIconBtn(refs.ActionBtn, EditorIconKind.Copy, "Copy", visible: true);
+                    refs.OnAction = () => EditorGUIUtility.systemCopyBuffer = copyText;
+                    refs.HasHoverActions = true;
                     host.tooltip = string.IsNullOrEmpty(item.subtext) ? item.text : item.text + "\n" + item.subtext;
                     break;
                 }
@@ -1888,35 +2601,81 @@ namespace F2U
                     var f = item.field;
                     var refKey = item.refKey;
                     refs.RefBtn.style.display = DisplayStyle.Flex;
+                    refs.Spacer.style.display = DisplayStyle.None;
                     refs.OnRefClick = () => PickRefAssetRequested?.Invoke(currentNode, f.path, refKey, refs.RefBtn);
-                    refs.RefLabel.ClearClassList();
                     if (item.refRow == null)
                     {
-                        refs.RefBtn.tooltip = string.IsNullOrEmpty(item.refLabel) ? refKey : $"{item.refLabel}\n{refKey}";
+                        var pickTip = string.IsNullOrEmpty(item.refLabel) ? "Pick Unity asset…" : $"Pick asset for {item.refLabel}";
+                        if (showRaw && !string.IsNullOrEmpty(refKey)) pickTip += $"\n{refKey}";
+                        refs.RefBtn.tooltip = pickTip;
                         refs.RefIcon.image = EditorGUIUtility.IconContent("Search Icon").image;
                         refs.RefLabel.text = string.IsNullOrEmpty(item.refLabel) ? "Pick Asset…" : $"Pick Asset: {item.refLabel}";
                         refs.RefLabel.AddToClassList("f2u-muted");
                     }
                     else
                     {
+                        refs.RefBtn.style.borderTopWidth = 0f;
+                        refs.RefBtn.style.borderBottomWidth = 0f;
+                        refs.RefBtn.style.borderLeftWidth = 0f;
+                        refs.RefBtn.style.borderRightWidth = 0f;
+
                         var rr = item.refRow;
                         var gid = rr[2] as string;
                         var assetName = NativeUi.UnityTargetLabel(gid);
                         var assetObj = Apply.Resolve(gid);
                         var assetPath = assetObj != null ? AssetDatabase.GetAssetPath(assetObj) : null;
-                        var objIcon = (!string.IsNullOrEmpty(assetPath) ? AssetDatabase.GetCachedIcon(assetPath) : null)
-                            ?? (assetObj != null ? EditorGUIUtility.ObjectContent(assetObj, assetObj.GetType()).image : null)
-                            ?? EditorGUIUtility.IconContent("Prefab Icon").image;
-                        refs.RefIcon.image = objIcon;
-                        refs.RefLabel.text = assetObj != null ? $"{assetName} ({assetObj.GetType().Name})" : assetName;
-                        refs.RefBtn.tooltip = string.IsNullOrEmpty(assetPath) ? $"{assetName}\n{refKey}" : $"{assetName}\n{assetPath}\n{refKey}";
-                        refs.RefLabel.AddToClassList("f2u-name");
+                        if (assetObj != null)
+                        {
+                            var objIcon = (!string.IsNullOrEmpty(assetPath) ? AssetDatabase.GetCachedIcon(assetPath) : null)
+                                ?? EditorGUIUtility.ObjectContent(assetObj, assetObj.GetType()).image;
+                            refs.RefErrIcon.style.display = DisplayStyle.None;
+                            refs.RefIcon.style.display = DisplayStyle.Flex;
+                            refs.RefIcon.image = objIcon;
+                            refs.RefLabel.text = $"{assetName} ({assetObj.GetType().Name})";
+                            refs.RefLabel.AddToClassList("f2u-name");
+                            var refTip = string.IsNullOrEmpty(assetPath)
+                                ? $"{assetName} ({assetObj.GetType().Name})"
+                                : $"{assetName} ({assetObj.GetType().Name})\n{assetPath}";
+                            if (showRaw && !string.IsNullOrEmpty(refKey)) refTip += $"\n{refKey}";
+                            refs.RefBtn.tooltip = refTip;
+                        }
+                        else
+                        {
+                            refs.RefIcon.style.display = DisplayStyle.None;
+                            refs.RefErrIcon.style.display = DisplayStyle.Flex;
+                            refs.RefLabel.text = string.IsNullOrEmpty(assetName) || assetName == gid ? "Missing asset" : $"{assetName} (Missing asset)";
+                            refs.RefLabel.AddToClassList("f2u-name");
+                            refs.RefLabel.AddToClassList("f2u-error-text");
+                            var missTip = string.IsNullOrEmpty(assetName) || assetName == gid
+                                ? "Missing Unity asset"
+                                : $"Missing Unity asset: {assetName}";
+                            if (showRaw)
+                            {
+                                if (!string.IsNullOrEmpty(gid)) missTip += $"\n{gid}";
+                                if (!string.IsNullOrEmpty(refKey)) missTip += $"\n{refKey}";
+                            }
+                            refs.RefBtn.tooltip = missTip;
+                        }
 
-                        refs.BindSlot.style.display = DisplayStyle.Flex;
                         var writable = currentIsWritableRow != null && currentIsWritableRow(rr);
                         var declared = rr;
-                        NativeUi.SetBindSlot(refs.BindSlot, writable ? "direct" : "inherited", refKey,
-                            writable ? (Action)(() => UnpairRequested?.Invoke(currentNode, declared)) : null, hoverUnlink: writable);
+                        refs.StatusZone.style.display = DisplayStyle.Flex;
+                        var refBindTip = string.IsNullOrEmpty(item.refLabel)
+                            ? (writable ? "Direct asset binding" : "Inherited asset binding")
+                            : $"{item.refLabel} ({(writable ? "direct" : "inherited")})";
+                        if (showRaw && !string.IsNullOrEmpty(refKey)) refBindTip += $"\n{refKey}";
+                        NativeUi.SetBindIndicator(refs.BindIndicator, writable ? "direct" : "inherited", 1, refBindTip);
+
+                        NativeUi.UpdateHoverIconBtn(refs.PingBtn, EditorIconKind.Ping, "Ping Asset", visible: true, enabled: assetObj != null);
+                        refs.OnPing = () => PingAssetRequested?.Invoke(gid);
+                        NativeUi.UpdateHoverIconBtn(refs.PickBtn, EditorIconKind.Pick, "Pick Asset…", visible: true);
+                        refs.OnPick = () => PickRefAssetRequested?.Invoke(currentNode, f.path, refKey, refs.RefBtn);
+                        if (writable)
+                        {
+                            NativeUi.UpdateHoverIconBtn(refs.UnbindBtn, EditorIconKind.Unpair, "Unbind", visible: true);
+                            refs.OnUnbind = () => UnpairRequested?.Invoke(currentNode, declared);
+                        }
+                        refs.HasHoverActions = true;
                     }
                     break;
                 }
@@ -1927,31 +2686,39 @@ namespace F2U
                     refs.Primary.AddToClassList("f2u-field-key");
                     refs.Primary.style.display = DisplayStyle.Flex;
                     refs.ValueBox.style.display = DisplayStyle.Flex;
+                    refs.Spacer.style.display = DisplayStyle.None;
                     refs.NullVal.style.display = DisplayStyle.None;
                     refs.BoolVal.style.display = DisplayStyle.None;
                     refs.ColorVal.style.display = DisplayStyle.None;
                     refs.TextVal.text = item.subtext;
                     refs.TextVal.style.display = DisplayStyle.Flex;
-                    host.tooltip = item.text + " = " + item.subtext;
+                    NativeUi.UpdateHoverIconBtn(refs.ActionBtn, EditorIconKind.Copy, "Copy", visible: true);
+                    refs.OnAction = () => EditorGUIUtility.systemCopyBuffer = item.text + " = " + item.subtext;
+                    refs.HasHoverActions = true;
+                    host.tooltip = item.text + ": " + item.subtext;
                     break;
                 }
             }
+
+            if (refs.HasHoverActions && !string.IsNullOrEmpty(refs.HoverKey) && string.Equals(hoveredRowKey, refs.HoverKey, StringComparison.Ordinal))
+                refs.HoverStrip.style.display = DisplayStyle.Flex;
         }
 
-        void ApplyFieldBindSlot(TreeNode n, Field f, VisualElement slot,
+        void ApplyFieldBindings(TreeNode n, Field f, PropsRowRefs refs,
             Func<List<object>, bool> isWritableRow)
         {
             if (f.pairs == null || f.pairs.Count == 0)
             {
-                NativeUi.SetBindSlot(slot, null, null);
+                NativeUi.SetBindIndicator(refs.BindIndicator, null, 0, null);
                 return;
             }
-            var hasError = false;
+            var faultMsgs = new List<string>();
             var entries = new List<(Leaf leaf, string label, bool writable)>();
             foreach (var l in f.pairs)
             {
                 if (IsTemplateDomainFault(l) && !showSkipped) continue;
-                if (Land.VisibleFault(l) && !IsTemplateDomainFault(l)) hasError = true;
+                if (Land.VisibleFault(l) && !IsTemplateDomainFault(l))
+                    faultMsgs.Add($"{NativeUi.UnityTargetLabel(l.Unity)}.{l.Property} — {l.resolution?.detail}");
                 var declared = l.declared ?? l.pair;
                 var writable = declared != null && isWritableRow != null && isWritableRow(declared);
                 var targetName = NativeUi.UnityTargetLabel(l.Unity);
@@ -1960,28 +2727,61 @@ namespace F2U
             }
             if (entries.Count == 0)
             {
-                NativeUi.SetBindSlot(slot, null, null);
+                NativeUi.SetBindIndicator(refs.BindIndicator, null, 0, null);
                 return;
             }
 
             var writableEntries = entries.Where(x => x.writable).ToList();
             var tip = string.Join("\n", entries.Select(x => x.label));
-            var visualState = hasError ? "error" : (writableEntries.Count > 0 ? "direct" : "inherited");
+            var bindState = writableEntries.Count > 0 ? "direct" : "inherited";
 
-            if (entries.Count == 1 && entries[0].writable)
+            refs.StatusZone.style.display = DisplayStyle.Flex;
+            NativeUi.SetBindIndicator(refs.BindIndicator, bindState, entries.Count, tip);
+
+            if (faultMsgs.Count > 0)
             {
-                var decl = entries[0].leaf.declared ?? entries[0].leaf.pair;
-                NativeUi.SetBindSlot(slot, visualState, tip, () => UnpairRequested?.Invoke(n, decl), hoverUnlink: true);
+                refs.ErrorIcon.tooltip = string.Join("\n", faultMsgs);
+                refs.ErrorIcon.pickingMode = PickingMode.Position;
+                refs.ErrorIcon.style.display = DisplayStyle.Flex;
+                if (faultMsgs.Count > 1)
+                {
+                    refs.FaultCount.text = $"×{faultMsgs.Count}";
+                    refs.FaultCount.style.display = DisplayStyle.Flex;
+                }
             }
-            else if (entries.Count > 1)
+
+            refs.HasHoverActions = true;
+            NativeUi.UpdateHoverIconBtn(
+                refs.JumpBtn,
+                EditorIconKind.Jump,
+                entries.Count == 1 ? $"Jump to {entries[0].label}" : $"Jump to {entries[0].label} (+{entries.Count - 1})",
+                visible: true);
+            refs.OnJump = () =>
             {
-                NativeUi.SetBindSlot(slot, visualState, tip, () =>
+                selectedFieldPath = f.path;
+                listView.RefreshItems();
+                JumpToBindingRequested?.Invoke(f.path, entries[0].leaf);
+            };
+
+            if (entries.Count == 1)
+            {
+                if (entries[0].writable)
+                {
+                    var decl = entries[0].leaf.declared ?? entries[0].leaf.pair;
+                    NativeUi.UpdateHoverIconBtn(refs.UnbindBtn, EditorIconKind.Unpair, "Unbind", visible: true);
+                    refs.OnUnbind = () => UnpairRequested?.Invoke(n, decl);
+                }
+            }
+            else
+            {
+                NativeUi.UpdateHoverIconBtn(refs.BindingsBtn, EditorIconKind.Linked, "Bindings Menu", visible: true);
+                refs.OnBindings = () =>
                 {
                     var menu = new GenericMenu();
                     for (var i = 0; i < entries.Count; i++)
                     {
                         var idx = i;
-                        menu.AddItem(new GUIContent(NativeUi.SafeMenuText(entries[i].label)), false, () =>
+                        menu.AddItem(new GUIContent("Jump: " + NativeUi.SafeMenuText(entries[i].label)), false, () =>
                         {
                             selectedFieldPath = f.path;
                             listView.RefreshItems();
@@ -1997,18 +2797,15 @@ namespace F2U
                             menu.AddItem(new GUIContent("Unbind " + NativeUi.SafeMenuText(we.label)), false,
                                 () => UnpairRequested?.Invoke(n, decl));
                         }
+                        menu.AddSeparator("");
+                        menu.AddItem(new GUIContent("Unbind All Writable"), false, () =>
+                        {
+                            foreach (var we in writableEntries)
+                                UnpairRequested?.Invoke(n, we.leaf.declared ?? we.leaf.pair);
+                        });
                     }
                     menu.ShowAsContext();
-                }, hoverUnlink: false);
-            }
-            else
-            {
-                NativeUi.SetBindSlot(slot, visualState, tip, () =>
-                {
-                    selectedFieldPath = f.path;
-                    listView.RefreshItems();
-                    FieldSelected?.Invoke(n, f);
-                }, hoverUnlink: false);
+                };
             }
         }
 
@@ -2020,8 +2817,10 @@ namespace F2U
                 showEyeDropper = false,
                 showAlpha = true,
                 pickingMode = PickingMode.Ignore,
+                focusable = false,
             };
-            cf.SetEnabled(false);
+            cf.AddToClassList("f2u-readonly-val");
+            foreach (var child in cf.Children()) child.pickingMode = PickingMode.Ignore;
             cf.style.flexGrow = 1f;
             cf.style.maxWidth = EditorGUIUtility.singleLineHeight * 4f;
             return cf;

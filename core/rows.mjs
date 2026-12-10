@@ -20,6 +20,20 @@ export const targetOf = (text, families, fallback) => {
   return { family, address };
 };
 
+export const parseConstField = field => {
+  if (typeof field !== 'string' || !field.startsWith('=')) return null;
+  const raw = field.slice(1);
+  try {
+    const value = JSON.parse(raw);
+    if (value === null || typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value)) || typeof value === 'string') {
+      return { ok: true, value };
+    }
+    return { ok: false, reason: `invalid constant '${field}'` };
+  } catch {
+    return { ok: false, reason: `invalid constant '${field}'` };
+  }
+};
+
 export const parseRows = (input, families, fallback) => {
   const rows = [], faults = [];
   tablesOf(input).forEach((table, t) => (Array.isArray(table) ? table : []).forEach(raw => {
@@ -27,6 +41,8 @@ export const parseRows = (input, families, fallback) => {
     if (!Array.isArray(raw) || raw.length !== 4 || !raw.every(isStr)) return bad('a row is four strings [key, field, target, property]');
     const [key, field, text, property] = raw;
     if (key === '') return bad('empty key');
+    const cst = parseConstField(field);
+    if (cst && !cst.ok) return bad(cst.reason);
     if (field !== '' && property === '') return bad('a field row needs a property');
     const target = targetOf(text, families, fallback);
     if (target.fault) return bad(target.fault);

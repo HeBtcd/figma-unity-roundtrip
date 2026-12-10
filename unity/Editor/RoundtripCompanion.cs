@@ -52,6 +52,11 @@ namespace F2U
         void CollectLocksWithReason(Object target, IReadOnlyDictionary<string, object> nodeFacts, Dictionary<string, string> lockedWithReason);
     }
 
+    public interface IRoundtripFrameConverter
+    {
+        bool TryConvert(string figmaKind, object figmaValue, Object target, string propertyPath, SerializedProperty prop, Vector2? parentSize, Vector2? selfSize, out string reason);
+    }
+
     public abstract class RoundtripCompanion<T> : IRoundtripCompanion where T : Object
     {
         public bool AppliesTo(Object target) => target is T;
@@ -133,12 +138,28 @@ namespace F2U
             return null;
         }
 
-        public static bool TryConvert(string figmaKind, object figmaValue, Object target, string propertyPath, SerializedProperty prop, out string reason)
+        public static bool TryConvert(string figmaKind, object figmaValue, Object target, string propertyPath, SerializedProperty prop, out string reason) =>
+            TryConvert(figmaKind, figmaValue, target, propertyPath, prop, null, null, out reason);
+
+        public static bool TryConvert(string figmaKind, object figmaValue, Object target, string propertyPath, SerializedProperty prop, Vector2? parentSize, Vector2? selfSize, out string reason)
         {
             reason = null;
             if (target == null || prop == null) return false;
             foreach (var c in For(target))
             {
+                if (c is IRoundtripFrameConverter frameConv)
+                {
+                    if (frameConv.TryConvert(figmaKind, figmaValue, target, propertyPath, prop, parentSize, selfSize, out var frameWhy))
+                    {
+                        reason = frameWhy;
+                        return true;
+                    }
+                    if (frameWhy != null)
+                    {
+                        reason = frameWhy;
+                        return false;
+                    }
+                }
                 if (c.TryConvert(figmaKind, figmaValue, target, propertyPath, prop, out var why))
                 {
                     reason = why;

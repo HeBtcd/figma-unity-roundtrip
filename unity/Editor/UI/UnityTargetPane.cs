@@ -147,19 +147,42 @@ namespace F2U
 
     sealed class UnityTargetPane : IDisposable
     {
+        sealed class TargetRowRefs
+        {
+            public Image Thumb;
+            public Label Name;
+            public Label Group;
+            public VisualElement HoverStrip;
+            public Button JumpBtn;
+            public Button PairBtn;
+            public Button UnbindBtn;
+            public Button AddBtn;
+            public Button RemoveBtn;
+            public VisualElement BindSlot;
+            public bool HasHoverAction;
+        }
+
         public VisualElement Root { get; }
 
         readonly ToolbarToggle hierToggle;
         readonly ToolbarToggle typeToggle;
         readonly ObjectField rootPickerField;
+        readonly Toolbar hierSearchBar;
+        readonly ToolbarSearchField hierSearchField;
         readonly ToolbarSearchField typeSearchField;
         readonly TreeView treeView;
         readonly ListView typeListView;
+        readonly VisualElement emptyStateBox;
+        readonly Label emptyStateLabel;
+        readonly Button emptyResetBtn;
 
         readonly Dictionary<GameObject, int> treeIds = new Dictionary<GameObject, int>();
+        readonly HashSet<GameObject> filteredMatches = new HashSet<GameObject>();
         readonly Dictionary<Object, string> gidByPreviewObj = new Dictionary<Object, string>();
         readonly Dictionary<string, Object> previewObjByGid = new Dictionary<string, Object>(StringComparer.Ordinal);
         readonly Dictionary<string, GameObject> previewGoByGid = new Dictionary<string, GameObject>(StringComparer.Ordinal);
+        readonly System.Runtime.CompilerServices.ConditionalWeakTable<VisualElement, TargetRowRefs> rowRefsTable =
+            new System.Runtime.CompilerServices.ConditionalWeakTable<VisualElement, TargetRowRefs>();
 
         readonly List<TypeEntry> shownTypes = new List<TypeEntry>();
         bool typesLoaded;
@@ -174,12 +197,16 @@ namespace F2U
 
         GameObject selectedGo;
         string selectedTypeAddr;
+        GameObject hoveredGo;
+        string hoveredTypeKey;
         bool suppressing;
 
+        TreeNode activeFigmaNode;
         IReadOnlyDictionary<string, List<TreeNode>> byUnity = new Dictionary<string, List<TreeNode>>();
-        HashSet<Type> activeNodeTypes = new HashSet<Type>();
-        HashSet<string> activeNodeTypeAddrs = new HashSet<string>(StringComparer.Ordinal);
-        Func<List<object>, bool> isRowWritable = _ => false;
+        readonly HashSet<Type> activeNodeTypes = new HashSet<Type>();
+        readonly HashSet<string> activeNodeTypeAddrs = new HashSet<string>(StringComparer.Ordinal);
+        readonly Dictionary<Type, string> activeAddrByType = new Dictionary<Type, string>();
+        readonly Func<List<object>, bool> isRowWritable = _ => false;
 
         public GameObject SelectedGameObject => selectedGo;
         public string HostAssetPath => hostAssetPath;
@@ -189,6 +216,9 @@ namespace F2U
         public event Action<Object, string> TargetSelected;
         public event Action<TreeNode, List<object>> UnpairRequested;
         public event Action<string> JumpToFigmaNodeRequested;
+        public event Action<string> QuickPairRequested;
+        public event Action<string> QuickAddComponentRequested;
+        public event Action<string> QuickRemoveComponentRequested;
 
         public UnityTargetPane(Func<List<object>, bool> isRowWritable)
         {
@@ -200,36 +230,44 @@ namespace F2U
             var bar = new Toolbar();
             bar.AddToClassList("f2u-col-bar");
 
+            var seg = new VisualElement();
+            seg.style.flexDirection = FlexDirection.Row;
+            seg.style.flexShrink = 0f;
+
             hierToggle = new ToolbarToggle
             {
                 name = "f2u-target-mode-hierarchy",
-                tooltip = "Hierarchy",
+                text = "Hierarchy",
+                tooltip = "Unity Prefab Hierarchy",
                 value = true,
             };
-            hierToggle.Add(NativeUi.Icon("UnityEditor.SceneHierarchyWindow"));
+            hierToggle.AddToClassList("f2u-mode-seg");
             hierToggle.RegisterValueChangedCallback(e =>
             {
                 if (e.newValue) SetMode(TargetPaneMode.Hierarchy);
                 else if (mode == TargetPaneMode.Hierarchy) hierToggle.SetValueWithoutNotify(true);
             });
-            bar.Add(hierToggle);
+            seg.Add(hierToggle);
 
             typeToggle = new ToolbarToggle
             {
                 name = "f2u-target-mode-types",
-                tooltip = "Types",
+                text = "Types",
+                tooltip = "Unity Component Types",
                 value = false,
             };
-            typeToggle.Add(NativeUi.Icon("FilterByType"));
+            typeToggle.AddToClassList("f2u-mode-seg");
             typeToggle.RegisterValueChangedCallback(e =>
             {
                 if (e.newValue) SetMode(TargetPaneMode.TypePicker);
                 else if (mode == TargetPaneMode.TypePicker) typeToggle.SetValueWithoutNotify(true);
             });
-            bar.Add(typeToggle);
+            seg.Add(typeToggle);
+            bar.Add(seg);
 
             rootPickerField = new ObjectField
             {
+                name = "f2u-target-root",
                 objectType = typeof(GameObject),
                 allowSceneObjects = false,
                 tooltip = "Prefab",
@@ -261,6 +299,7 @@ namespace F2U
 
             typeSearchField = new ToolbarSearchField
             {
+                name = "f2u-target-type-search",
                 tooltip = "Search Types",
             };
             typeSearchField.AddToClassList("f2u-search");
@@ -269,6 +308,20 @@ namespace F2U
             bar.Add(typeSearchField);
 
             Root.Add(bar);
+
+            hierSearchBar = new Toolbar();
+            hierSearchBar.AddToClassList("f2u-col-bar");
+            hierSearchBar.style.display = DisplayStyle.None;
+
+            hierSearchField = new ToolbarSearchField
+            {
+                name = "f2u-target-hier-search",
+                tooltip = "Search Hierarchy",
+            };
+            hierSearchField.AddToClassList("f2u-search");
+            hierSearchField.RegisterValueChangedCallback(_ => RebuildTree());
+            hierSearchBar.Add(hierSearchField);
+            Root.Add(hierSearchBar);
 
             treeView = new TreeView
             {
@@ -314,7 +367,40 @@ namespace F2U
             };
             Root.Add(typeListView);
 
+            emptyStateBox = new VisualElement { pickingMode = PickingMode.Ignore };
+            emptyStateBox.style.flexGrow = 1f;
+            emptyStateBox.style.flexDirection = FlexDirection.Column;
+            emptyStateBox.style.alignItems = Align.Center;
+            emptyStateBox.style.justifyContent = Justify.Center;
+            emptyStateBox.style.paddingLeft = 12f;
+            emptyStateBox.style.paddingRight = 12f;
+
+            emptyStateLabel = new Label("Pick a Prefab or select a paired Figma node") { pickingMode = PickingMode.Ignore };
+            emptyStateLabel.AddToClassList("f2u-muted");
+            emptyStateLabel.style.unityTextAlign = TextAnchor.MiddleCenter;
+            emptyStateLabel.style.whiteSpace = WhiteSpace.Normal;
+            emptyStateLabel.style.marginLeft = 0f;
+            emptyStateBox.Add(emptyStateLabel);
+
+            emptyResetBtn = new Button(() =>
+            {
+                if (mode == TargetPaneMode.Hierarchy)
+                    hierSearchField.value = "";
+                else
+                    typeSearchField.value = "";
+            })
+            {
+                name = "f2u-target-reset-search",
+                text = "Reset",
+                tooltip = "Clear search filter",
+            };
+            emptyResetBtn.style.marginTop = 6f;
+            emptyResetBtn.style.display = DisplayStyle.None;
+            emptyStateBox.Add(emptyResetBtn);
+            Root.Add(emptyStateBox);
+
             Root.RegisterCallback<DetachFromPanelEvent>(_ => Dispose());
+            UpdateVisibility();
         }
 
         public string CachedGidOf(Object o)
@@ -336,15 +422,77 @@ namespace F2U
 
         public void SetMode(TargetPaneMode next)
         {
-            if (mode != next) targetVersion++;
+            if (mode != next)
+            {
+                targetVersion++;
+                hoveredGo = null;
+                hoveredTypeKey = null;
+            }
             mode = next;
             if (next == TargetPaneMode.TypePicker) EnsureTypesLoaded();
             hierToggle.SetValueWithoutNotify(next == TargetPaneMode.Hierarchy);
             typeToggle.SetValueWithoutNotify(next == TargetPaneMode.TypePicker);
-            rootPickerField.style.display = next == TargetPaneMode.Hierarchy ? DisplayStyle.Flex : DisplayStyle.None;
-            typeSearchField.style.display = next == TargetPaneMode.TypePicker ? DisplayStyle.Flex : DisplayStyle.None;
-            treeView.style.display = next == TargetPaneMode.Hierarchy && previewRoot != null ? DisplayStyle.Flex : DisplayStyle.None;
-            typeListView.style.display = next == TargetPaneMode.TypePicker ? DisplayStyle.Flex : DisplayStyle.None;
+            UpdateVisibility();
+        }
+
+        void UpdateVisibility()
+        {
+            var isHier = mode == TargetPaneMode.Hierarchy;
+            rootPickerField.style.display = isHier ? DisplayStyle.Flex : DisplayStyle.None;
+            hierSearchBar.style.display = isHier && previewRoot != null ? DisplayStyle.Flex : DisplayStyle.None;
+            typeSearchField.style.display = !isHier ? DisplayStyle.Flex : DisplayStyle.None;
+
+            if (isHier)
+            {
+                typeListView.style.display = DisplayStyle.None;
+                if (previewRoot == null)
+                {
+                    treeView.style.display = DisplayStyle.None;
+                    emptyStateLabel.text = "Pick a Prefab or select a paired Figma node";
+                    emptyResetBtn.style.display = DisplayStyle.None;
+                    emptyStateBox.style.display = DisplayStyle.Flex;
+                }
+                else if (treeView.itemsSource == null || treeView.itemsSource.Count == 0)
+                {
+                    treeView.style.display = DisplayStyle.None;
+                    emptyStateLabel.text = "No matching GameObjects";
+                    emptyResetBtn.style.display = DisplayStyle.Flex;
+                    emptyStateBox.style.display = DisplayStyle.Flex;
+                }
+                else
+                {
+                    treeView.style.display = DisplayStyle.Flex;
+                    emptyStateBox.style.display = DisplayStyle.None;
+                }
+            }
+            else
+            {
+                treeView.style.display = DisplayStyle.None;
+                if (shownTypes.Count == 0)
+                {
+                    typeListView.style.display = DisplayStyle.None;
+                    emptyStateLabel.text = "No matching types";
+                    emptyResetBtn.style.display = DisplayStyle.Flex;
+                    emptyStateBox.style.display = DisplayStyle.Flex;
+                }
+                else
+                {
+                    typeListView.style.display = DisplayStyle.Flex;
+                    emptyStateBox.style.display = DisplayStyle.None;
+                }
+            }
+        }
+
+        public void SetActiveFigmaNode(TreeNode node)
+        {
+            var changed = activeFigmaNode?.id != node?.id
+                || !string.Equals(activeFigmaNode?.unity, node?.unity, StringComparison.Ordinal)
+                || !string.Equals(activeFigmaNode?.skip, node?.skip, StringComparison.Ordinal)
+                || (activeFigmaNode?.names?.Count ?? 0) != (node?.names?.Count ?? 0);
+            activeFigmaNode = node;
+            if (!changed) return;
+            if (previewRoot != null) treeView.RefreshItems();
+            if (typesLoaded) typeListView.RefreshItems();
         }
 
         public void SetPairingIndex(IReadOnlyDictionary<string, List<TreeNode>> byUnity, IReadOnlyCollection<string> activeNodeTypesAddrs)
@@ -352,6 +500,7 @@ namespace F2U
             this.byUnity = byUnity ?? new Dictionary<string, List<TreeNode>>();
             activeNodeTypeAddrs.Clear();
             activeNodeTypes.Clear();
+            activeAddrByType.Clear();
             if (activeNodeTypesAddrs != null)
             {
                 foreach (var addr in activeNodeTypesAddrs)
@@ -359,7 +508,11 @@ namespace F2U
                     if (string.IsNullOrEmpty(addr)) continue;
                     activeNodeTypeAddrs.Add(addr);
                     var t = Apply.TypeOf(addr);
-                    if (t != null) activeNodeTypes.Add(t);
+                    if (t != null)
+                    {
+                        activeNodeTypes.Add(t);
+                        if (!activeAddrByType.ContainsKey(t)) activeAddrByType[t] = addr;
+                    }
                 }
             }
             treeView.RefreshItems();
@@ -384,12 +537,14 @@ namespace F2U
             ClearTarget();
             ClosePreviewScene();
             hostAssetPath = null;
+            hoveredGo = null;
             targetVersion++;
             rootPickerField.SetValueWithoutNotify(null);
             rootPickerField.tooltip = "Prefab";
+            hierSearchField.SetValueWithoutNotify("");
             treeView.SetRootItems(new List<TreeViewItemData<GameObject>>());
             treeView.Rebuild();
-            treeView.style.display = DisplayStyle.None;
+            UpdateVisibility();
         }
 
         public Object JumpToObject(string gid)
@@ -599,12 +754,26 @@ namespace F2U
             return id;
         }
 
-        TreeViewItemData<GameObject> BuildItem(GameObject go) =>
-            new TreeViewItemData<GameObject>(IdOf(go), go, go.transform.Cast<Transform>().Select(t => BuildItem(t.gameObject)).ToList());
+        TreeViewItemData<GameObject>? BuildItem(GameObject go, string query)
+        {
+            var selfMatches = string.IsNullOrEmpty(query) || go.name.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0;
+            if (selfMatches) filteredMatches.Add(go);
+
+            var children = new List<TreeViewItemData<GameObject>>();
+            foreach (Transform t in go.transform)
+            {
+                var child = BuildItem(t.gameObject, query);
+                if (child.HasValue) children.Add(child.Value);
+            }
+
+            if (!selfMatches && children.Count == 0) return null;
+            return new TreeViewItemData<GameObject>(IdOf(go), go, children);
+        }
 
         void RebuildTree()
         {
             treeIds.Clear();
+            filteredMatches.Clear();
             suppressing = true;
             try
             {
@@ -612,14 +781,27 @@ namespace F2U
                 {
                     treeView.SetRootItems(new List<TreeViewItemData<GameObject>>());
                     treeView.Rebuild();
-                    treeView.style.display = DisplayStyle.None;
+                    UpdateVisibility();
                     return;
                 }
-                var roots = new List<TreeViewItemData<GameObject>> { BuildItem(previewRoot) };
+
+                var q = hierSearchField.value?.Trim();
+                var rootItem = BuildItem(previewRoot, q);
+                var roots = rootItem.HasValue
+                    ? new List<TreeViewItemData<GameObject>> { rootItem.Value }
+                    : new List<TreeViewItemData<GameObject>>();
+
                 treeView.SetRootItems(roots);
                 treeView.Rebuild();
-                treeView.ExpandItem(IdOf(previewRoot));
-                treeView.style.display = mode == TargetPaneMode.Hierarchy ? DisplayStyle.Flex : DisplayStyle.None;
+                if (!string.IsNullOrEmpty(q))
+                    treeView.ExpandAll();
+                else if (rootItem.HasValue)
+                    treeView.ExpandItem(IdOf(previewRoot));
+
+                if (selectedGo != null && treeIds.TryGetValue(selectedGo, out var selId))
+                    treeView.SetSelectionByIdWithoutNotify(new[] { selId });
+
+                UpdateVisibility();
             }
             finally { suppressing = false; }
         }
@@ -628,6 +810,11 @@ namespace F2U
         {
             selectedGo = go;
             selectedTypeAddr = null;
+            if (go != null && !treeIds.ContainsKey(go) && !string.IsNullOrEmpty(hierSearchField.value))
+            {
+                hierSearchField.SetValueWithoutNotify("");
+                RebuildTree();
+            }
             suppressing = true;
             try
             {
@@ -644,6 +831,31 @@ namespace F2U
             finally { suppressing = false; }
         }
 
+        static bool IsExcludedNode(TreeNode n) =>
+            n != null && (!string.IsNullOrEmpty(n.skip)
+                || (n.pair != null && n.pair.Count >= 3 && string.Equals(n.pair[2] as string, "none", StringComparison.Ordinal)));
+
+        bool CanPairActiveNodeTo(string gid) =>
+            !string.IsNullOrEmpty(gid)
+            && Apply.Named(gid)
+            && activeFigmaNode != null
+            && activeFigmaNode.names != null
+            && activeFigmaNode.names.Count > 0
+            && !IsExcludedNode(activeFigmaNode)
+            && !string.Equals(activeFigmaNode.unity, gid, StringComparison.Ordinal);
+
+        bool IsTypeRuleWritable(string typeAddr)
+        {
+            if (string.IsNullOrEmpty(typeAddr) || activeFigmaNode?.names == null) return false;
+            for (var i = 0; i < activeFigmaNode.names.Count; i++)
+            {
+                var key = activeFigmaNode.names[i];
+                if (!string.IsNullOrEmpty(key) && isRowWritable(new List<object> { key, "", typeAddr, "" }))
+                    return true;
+            }
+            return false;
+        }
+
         VisualElement MakeTreeRow()
         {
             var row = new VisualElement();
@@ -654,13 +866,50 @@ namespace F2U
             thumb.style.marginRight = 4f;
             row.Add(thumb);
 
-            var name = new Label { pickingMode = PickingMode.Ignore };
-            name.AddToClassList("f2u-name");
-            row.Add(name);
+            var nameLabel = new Label { pickingMode = PickingMode.Ignore };
+            nameLabel.AddToClassList("f2u-name");
+            row.Add(nameLabel);
 
-            var bindSlot = NativeUi.CreateBindSlot();
-            NativeUi.WireBindSlotClick(bindSlot);
+            var spacer = new VisualElement { pickingMode = PickingMode.Ignore };
+            spacer.style.flexGrow = 1f;
+            spacer.style.flexShrink = 1f;
+            spacer.style.minWidth = 0f;
+            row.Add(spacer);
+
+            var hoverStrip = NativeUi.CreateHoverStrip();
+            var jumpBtn = NativeUi.CreateHoverIconBtn(EditorIconKind.Jump, "f2u-urow-jump", "Jump to Figma", null);
+            var pairBtn = NativeUi.CreateHoverIconBtn(EditorIconKind.Pair, "f2u-urow-pair", "Pair active Figma node", null);
+            var unbindBtn = NativeUi.CreateHoverIconBtn(EditorIconKind.Unpair, "f2u-urow-unbind", "Unpair", null);
+            hoverStrip.Add(jumpBtn);
+            hoverStrip.Add(pairBtn);
+            hoverStrip.Add(unbindBtn);
+            row.Add(hoverStrip);
+
+            var bindSlot = NativeUi.CreateBindIndicator();
             row.Add(bindSlot);
+
+            var refs = new TargetRowRefs
+            {
+                Thumb = thumb,
+                Name = nameLabel,
+                HoverStrip = hoverStrip,
+                JumpBtn = jumpBtn,
+                PairBtn = pairBtn,
+                UnbindBtn = unbindBtn,
+                BindSlot = bindSlot,
+            };
+            rowRefsTable.Add(row, refs);
+
+            row.RegisterCallback<PointerEnterEvent>(_ =>
+            {
+                if (row.userData is GameObject go) hoveredGo = go;
+                refs.HoverStrip.style.display = refs.HasHoverAction ? DisplayStyle.Flex : DisplayStyle.None;
+            });
+            row.RegisterCallback<PointerLeaveEvent>(_ =>
+            {
+                if (row.userData is GameObject go && ReferenceEquals(hoveredGo, go)) hoveredGo = null;
+                refs.HoverStrip.style.display = DisplayStyle.None;
+            });
 
             return row;
         }
@@ -668,60 +917,119 @@ namespace F2U
         void BindTreeRow(VisualElement row, GameObject go)
         {
             row.userData = go;
-            if (go == null) return;
-            row.Q<Image>().image = AssetPreview.GetMiniThumbnail(go);
-            row.Q<Label>().text = go.name;
-            row.EnableInClassList("f2u-row--dim", !ActiveInTree(go));
-            row.EnableInClassList("f2u-row--component", PrefabUtility.GetPrefabInstanceStatus(go) == PrefabInstanceStatus.Connected);
+            if (!rowRefsTable.TryGetValue(row, out var refs)) return;
+            if (go == null)
+            {
+                row.name = "";
+                refs.HasHoverAction = false;
+                refs.HoverStrip.style.display = DisplayStyle.None;
+                NativeUi.SetBindIndicator(refs.BindSlot, null, 0, null);
+                return;
+            }
+
+            row.name = "f2u-urow-" + go.name;
+            refs.Thumb.image = AssetPreview.GetMiniThumbnail(go);
+            refs.Name.text = go.name;
+            var hidden = !ActiveInTree(go);
+            refs.Thumb.EnableInClassList("f2u-name--hidden", hidden);
+            refs.Name.EnableInClassList("f2u-name--hidden", hidden);
+            var isSearchFiltering = !string.IsNullOrEmpty(hierSearchField.value?.Trim());
+            refs.Name.EnableInClassList("f2u-name--ancestor", isSearchFiltering && !filteredMatches.Contains(go));
+            row.EnableInClassList("f2u-row--component", PrefabUtility.IsAnyPrefabInstanceRoot(go) && go != previewRoot);
 
             var gid = CachedGidOf(go);
-            var bindSlot = row.Q<VisualElement>(className: "f2u-row-bind");
-            if (gid != null && byUnity.TryGetValue(gid, out var hits) && hits.Count > 0)
+            List<TreeNode> hits = null;
+            var hasHits = gid != null && byUnity.TryGetValue(gid, out hits) && hits != null && hits.Count > 0;
+            var directHits = hasHits
+                ? hits.Where(n => n.pair != null && isRowWritable(n.pair)).ToList()
+                : new List<TreeNode>(0);
+
+            if (hasHits)
             {
-                var directHits = hits.Where(n => n.pair != null && isRowWritable(n.pair)).ToList();
                 var tip = string.Join("\n", hits.Select(h => h.name));
-                if (hits.Count == 1 && directHits.Count == 1)
+                NativeUi.SetBindIndicator(refs.BindSlot, directHits.Count > 0 ? "direct" : "inherited", hits.Count, tip);
+
+                var capturedHits = hits;
+                ReplaceClick(refs.JumpBtn, () =>
                 {
-                    var dn = directHits[0];
-                    NativeUi.SetBindSlot(bindSlot, "direct", tip, () => UnpairRequested?.Invoke(dn, dn.pair), hoverUnlink: true);
-                }
-                else if (hits.Count == 1)
-                {
-                    var nodeId = hits[0].id;
-                    NativeUi.SetBindSlot(bindSlot, "inherited", tip, () => JumpToFigmaNodeRequested?.Invoke(nodeId), hoverUnlink: false);
-                }
-                else
-                {
-                    var capturedHits = hits;
-                    var capturedDirect = directHits;
-                    var visualState = capturedDirect.Count > 0 ? "direct" : "inherited";
-                    NativeUi.SetBindSlot(bindSlot, visualState, tip, () =>
+                    if (capturedHits.Count == 1)
                     {
-                        var menu = new GenericMenu();
-                        foreach (var h in capturedHits)
-                        {
-                            var nid = h.id;
-                            menu.AddItem(new GUIContent(NativeUi.SafeMenuText(h.name)), false,
-                                () => JumpToFigmaNodeRequested?.Invoke(nid));
-                        }
-                        if (capturedDirect.Count > 0)
-                        {
-                            menu.AddSeparator("");
-                            foreach (var dn in capturedDirect)
-                            {
-                                var capturedNode = dn;
-                                menu.AddItem(new GUIContent("Unbind " + NativeUi.SafeMenuText(dn.name)), false,
-                                    () => UnpairRequested?.Invoke(capturedNode, capturedNode.pair));
-                            }
-                        }
-                        menu.ShowAsContext();
-                    }, hoverUnlink: false);
-                }
+                        JumpToFigmaNodeRequested?.Invoke(capturedHits[0].id);
+                        return;
+                    }
+                    var menu = new GenericMenu();
+                    foreach (var h in capturedHits)
+                    {
+                        var nid = h.id;
+                        var isW = h.pair != null && isRowWritable(h.pair);
+                        var itemText = NativeUi.SafeMenuText(h.name) + (isW ? "" : " (inherited)");
+                        menu.AddItem(new GUIContent(itemText), false, () => JumpToFigmaNodeRequested?.Invoke(nid));
+                    }
+                    menu.ShowAsContext();
+                });
+                var jumpTip = hits.Count == 1
+                    ? $"Jump to Figma: {hits[0].name}"
+                    : $"Jump to Figma ({hits.Count} bindings)...";
+                NativeUi.UpdateHoverIconBtn(refs.JumpBtn, EditorIconKind.Jump, jumpTip, visible: true);
             }
             else
             {
-                NativeUi.SetBindSlot(bindSlot, null, null);
+                NativeUi.SetBindIndicator(refs.BindSlot, null, 0, null);
+                ReplaceClick(refs.JumpBtn, null);
+                NativeUi.UpdateHoverIconBtn(refs.JumpBtn, EditorIconKind.Jump, "Jump to Figma", visible: false);
             }
+
+            var canPair = CanPairActiveNodeTo(gid);
+            if (canPair)
+            {
+                var capturedGid = gid;
+                ReplaceClick(refs.PairBtn, () => QuickPairRequested?.Invoke(capturedGid));
+                NativeUi.UpdateHoverIconBtn(refs.PairBtn, EditorIconKind.Pair, $"Pair '{activeFigmaNode.name}' → '{go.name}'", visible: true);
+            }
+            else
+            {
+                ReplaceClick(refs.PairBtn, null);
+                NativeUi.UpdateHoverIconBtn(refs.PairBtn, EditorIconKind.Pair, "Pair", visible: false);
+            }
+
+            if (directHits.Count > 0)
+            {
+                var capturedDirect = directHits;
+                ReplaceClick(refs.UnbindBtn, () =>
+                {
+                    if (capturedDirect.Count == 1)
+                    {
+                        UnpairRequested?.Invoke(capturedDirect[0], capturedDirect[0].pair);
+                        return;
+                    }
+                    var menu = new GenericMenu();
+                    menu.AddItem(new GUIContent("Unpair All"), false, () =>
+                    {
+                        foreach (var dn in capturedDirect)
+                            UnpairRequested?.Invoke(dn, dn.pair);
+                    });
+                    menu.AddSeparator("");
+                    foreach (var dn in capturedDirect)
+                    {
+                        var capturedNode = dn;
+                        menu.AddItem(new GUIContent("Unpair " + NativeUi.SafeMenuText(dn.name)), false,
+                            () => UnpairRequested?.Invoke(capturedNode, capturedNode.pair));
+                    }
+                    menu.ShowAsContext();
+                });
+                var unbindTip = directHits.Count == 1
+                    ? $"Unpair '{directHits[0].name}'"
+                    : $"Unpair ({directHits.Count})...";
+                NativeUi.UpdateHoverIconBtn(refs.UnbindBtn, EditorIconKind.Unpair, unbindTip, visible: true);
+            }
+            else
+            {
+                ReplaceClick(refs.UnbindBtn, null);
+                NativeUi.UpdateHoverIconBtn(refs.UnbindBtn, EditorIconKind.Unpair, "Unpair", visible: false);
+            }
+
+            refs.HasHoverAction = hasHits || canPair || directHits.Count > 0;
+            refs.HoverStrip.style.display = (refs.HasHoverAction && ReferenceEquals(hoveredGo, go)) ? DisplayStyle.Flex : DisplayStyle.None;
         }
 
         static bool ActiveInTree(GameObject go)
@@ -744,7 +1052,11 @@ namespace F2U
                 shownTypes.Add(entry);
             }
             typeListView.RefreshItems();
+            if (mode == TargetPaneMode.TypePicker) UpdateVisibility();
         }
+
+        static string TypeKeyOf(TypeEntry entry) =>
+            !string.IsNullOrEmpty(entry.addr) ? entry.addr : (entry.type?.FullName ?? entry.shortName ?? "");
 
         VisualElement MakeTypeRow()
         {
@@ -756,16 +1068,54 @@ namespace F2U
             icon.style.marginRight = 4f;
             row.Add(icon);
 
-            var name = new Label { pickingMode = PickingMode.Ignore };
-            name.AddToClassList("f2u-name");
-            row.Add(name);
+            var nameLabel = new Label { pickingMode = PickingMode.Ignore };
+            nameLabel.AddToClassList("f2u-name");
+            row.Add(nameLabel);
 
-            var group = new Label { pickingMode = PickingMode.Ignore };
-            group.AddToClassList("f2u-muted");
-            row.Add(group);
+            var groupLabel = new Label { pickingMode = PickingMode.Ignore };
+            groupLabel.AddToClassList("f2u-muted");
+            row.Add(groupLabel);
 
-            var bindSlot = NativeUi.CreateBindSlot();
+            var spacer = new VisualElement { pickingMode = PickingMode.Ignore };
+            spacer.style.flexGrow = 1f;
+            spacer.style.flexShrink = 1f;
+            spacer.style.minWidth = 0f;
+            row.Add(spacer);
+
+            var hoverStrip = NativeUi.CreateHoverStrip();
+            var addBtn = NativeUi.CreateHoverIconBtn(EditorIconKind.Add, "f2u-trow-add", "Add Component Rule", null);
+            var removeBtn = NativeUi.CreateHoverIconBtn(EditorIconKind.Remove, "f2u-trow-remove", "Remove Component Rule", null);
+            hoverStrip.Add(addBtn);
+            hoverStrip.Add(removeBtn);
+            row.Add(hoverStrip);
+
+            var bindSlot = NativeUi.CreateBindIndicator();
             row.Add(bindSlot);
+
+            var refs = new TargetRowRefs
+            {
+                Thumb = icon,
+                Name = nameLabel,
+                Group = groupLabel,
+                HoverStrip = hoverStrip,
+                AddBtn = addBtn,
+                RemoveBtn = removeBtn,
+                BindSlot = bindSlot,
+            };
+            rowRefsTable.Add(row, refs);
+
+            row.RegisterCallback<PointerEnterEvent>(_ =>
+            {
+                if (row.userData is TypeEntry e) hoveredTypeKey = TypeKeyOf(e);
+                refs.HoverStrip.style.display = refs.HasHoverAction ? DisplayStyle.Flex : DisplayStyle.None;
+            });
+            row.RegisterCallback<PointerLeaveEvent>(_ =>
+            {
+                if (row.userData is TypeEntry e && string.Equals(hoveredTypeKey, TypeKeyOf(e), StringComparison.Ordinal))
+                    hoveredTypeKey = null;
+                refs.HoverStrip.style.display = DisplayStyle.None;
+            });
+
             return row;
         }
 
@@ -773,16 +1123,81 @@ namespace F2U
         {
             var entry = shownTypes[idx];
             row.userData = entry;
-            row.Q<Image>().image = entry.icon;
-            var labels = row.Query<Label>().ToList();
-            labels[0].text = entry.shortName;
-            labels[1].text = entry.groupName;
+            if (!rowRefsTable.TryGetValue(row, out var refs)) return;
+
+            refs.Thumb.image = entry.icon;
+            refs.Name.text = entry.shortName;
+            refs.Group.text = entry.groupName;
             row.tooltip = string.IsNullOrEmpty(entry.groupName) ? entry.shortName : entry.groupName + "." + entry.shortName;
 
-            var bindSlot = row.Q<VisualElement>(className: "f2u-row-bind");
-            var bound = (entry.type != null && activeNodeTypes.Contains(entry.type))
-                || (!string.IsNullOrEmpty(entry.addr) && activeNodeTypeAddrs.Contains(entry.addr));
-            NativeUi.SetBindSlot(bindSlot, bound ? "inherited" : null, bound ? entry.shortName : null);
+            var resolvedActiveAddr = !string.IsNullOrEmpty(entry.addr) && activeNodeTypeAddrs.Contains(entry.addr)
+                ? entry.addr
+                : (entry.type != null && activeAddrByType.TryGetValue(entry.type, out var byTypeAddr) ? byTypeAddr : null);
+            var bound = resolvedActiveAddr != null;
+            var writable = bound && IsTypeRuleWritable(resolvedActiveAddr);
+
+            NativeUi.SetBindIndicator(
+                refs.BindSlot,
+                bound ? (writable ? "direct" : "inherited") : null,
+                1,
+                bound ? $"{entry.shortName} {(writable ? "(direct)" : "(inherited)")}" : null);
+
+            var canHaveComponentRule = activeFigmaNode != null
+                && activeFigmaNode.names != null
+                && activeFigmaNode.names.Count > 0
+                && !IsExcludedNode(activeFigmaNode)
+                && entry.type != typeof(GameObject)
+                && !string.Equals(entry.addr, "type:1", StringComparison.Ordinal);
+
+            var canAdd = canHaveComponentRule && !(bound && writable);
+            if (canAdd)
+            {
+                var capturedEntry = entry;
+                ReplaceClick(refs.AddBtn, () =>
+                {
+                    var addr = UnityTypeCatalog.ResolveAddr(capturedEntry);
+                    if (!string.IsNullOrEmpty(addr)) QuickAddComponentRequested?.Invoke(addr);
+                });
+                NativeUi.UpdateHoverIconBtn(refs.AddBtn, EditorIconKind.Add, $"Add {entry.shortName} to '{activeFigmaNode.name}'", visible: true);
+            }
+            else
+            {
+                ReplaceClick(refs.AddBtn, null);
+                NativeUi.UpdateHoverIconBtn(refs.AddBtn, EditorIconKind.Add, "Add Component Rule", visible: false);
+            }
+
+            var canRemove = bound && writable;
+            if (canRemove)
+            {
+                var capturedAddr = resolvedActiveAddr;
+                ReplaceClick(refs.RemoveBtn, () => QuickRemoveComponentRequested?.Invoke(capturedAddr));
+                NativeUi.UpdateHoverIconBtn(refs.RemoveBtn, EditorIconKind.Remove, $"Remove {entry.shortName}", visible: true);
+            }
+            else
+            {
+                ReplaceClick(refs.RemoveBtn, null);
+                NativeUi.UpdateHoverIconBtn(refs.RemoveBtn, EditorIconKind.Remove, "Remove Component Rule", visible: false);
+            }
+
+            refs.HasHoverAction = canAdd || canRemove;
+            refs.HoverStrip.style.display = (refs.HasHoverAction && string.Equals(hoveredTypeKey, TypeKeyOf(entry), StringComparison.Ordinal))
+                ? DisplayStyle.Flex
+                : DisplayStyle.None;
+        }
+
+        static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Button, Action> clickMap =
+            new System.Runtime.CompilerServices.ConditionalWeakTable<Button, Action>();
+
+        static void ReplaceClick(Button btn, Action next)
+        {
+            if (clickMap.TryGetValue(btn, out var prev) && prev != null)
+                btn.clicked -= prev;
+            clickMap.Remove(btn);
+            if (next != null)
+            {
+                clickMap.Add(btn, next);
+                btn.clicked += next;
+            }
         }
 
         Object EnsureScratchObjectForType(string addr)

@@ -335,6 +335,15 @@ function oracleReconcile(sourceIR, targetIR, rules, ownership) {
     const img = createdImg.get(tg.seed);
     return !!img && tSteps(img).has(pm);
   };
+  const impliedSeeds = new Set(creates.filter(c => c.implied).map(c => c.seed));
+  const isPrefabMemberTarget = (sid, tg) => {
+    if (!isDerivedTarget(sid, tg)) return false;
+    if (tg.node !== undefined) {
+      const owner = tPartOwner.get(tg.node) ?? tg.node;
+      return isMember(owner);
+    }
+    return tg.seed !== undefined && impliedSeeds.has(tg.seed);
+  };
 
   const slots = new Map();
   const suppressedKinds = [];
@@ -362,7 +371,7 @@ function oracleReconcile(sourceIR, targetIR, rules, ownership) {
       if (tg.node && reach === 'gen' && !owns(tg.node)) { suppressedKinds.push({ kind: 'unowned', source: id, attr: row.attr, tattr: row.tattr }); continue; }
       let intent, fromInh = false;
       if (fact.unset) intent = 'unset';
-      else if (fact.inherited && isDerivedTarget(id, tg)) {
+      else if (reach === 'gen' && fact.inherited === true && isPrefabMemberTarget(id, tg)) {
         if (!(tg.node && written.has(canon([id, tg.node, row.tattr])))) {
           suppressedKinds.push({ kind: 'inherited', source: id, attr: row.attr, tattr: row.tattr });
           continue;

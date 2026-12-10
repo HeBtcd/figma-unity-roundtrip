@@ -1,6 +1,6 @@
 import { cellsOf, kindOf } from '../frontend/figma/figma.mjs';
 import { valueOf } from '../backend/unity/value.mjs';
-import { parseGid, gidOf, GID_FILE, GID_REF, parentOf } from '../backend/unity/unityfile.mjs';
+import { parseGid, gidOf, GID_FILE, GID_REF, parentOf, goOf } from '../backend/unity/unityfile.mjs';
 import { fold } from '../backend/unity/ids.mjs';
 import { rowsAt, whole } from './context.mjs';
 
@@ -132,21 +132,29 @@ export const refOf = (ctx, key) => {
   return undefined;
 };
 
-const frameOf = (ctx, e, target, step = () => null, w = null) => {
+const frameOf = (ctx, e, target, step = () => null, w = null, opts = null) => {
   const g = parseGid(target);
   const held = ctx.held[target];
   const f = !held && g ? ctx.unityFile(g.guid) : null;
-  const p = !held && f ? parentOf(f.model, g, ctx.sourceOf) : null;
+  const go = !held && f ? (goOf(f.model, g, ctx.sourceOf) ?? g) : g;
+  const p = !held && f ? parentOf(f.model, go, ctx.sourceOf) : null;
   const parent = held ? held.parent : !p ? null
-    : g.type === GID_FILE && p.prefab !== '0' ? gidOf(g.type, g.guid, fold([p.prefab, p.object]), '0') : gidOf(g.type, g.guid, p.object, p.prefab);
+    : go.type === GID_FILE && p.prefab !== '0' ? gidOf(go.type, go.guid, fold([p.prefab, p.object]), '0') : gidOf(go.type, go.guid, p.object, p.prefab);
   const keys = new Set(parent ? ctx.objectsOf.get(parent) ?? [] : []);
-  if (!keys.size) return { x: null, w };
-  let x = e.parent;
-  while (x && !x.names.some(n => keys.has(n.key))) { w = step(x.node.transform, w); x = x.parent; }
-  return { x, w };
+  if (keys.size) {
+    let x = e.parent;
+    while (x && !x.names.some(n => keys.has(n.key))) { w = step(x.node.transform, w); x = x.parent; }
+    return { x, w };
+  }
+  if (opts?.parentEntry) {
+    let x = e.parent;
+    while (x && x !== opts.parentEntry) { w = step(x.node.transform, w); x = x.parent; }
+    return { x, w };
+  }
+  return { x: null, w };
 };
 
-const composed = (ctx, e, target, cells) => {
+const composed = (ctx, e, target, cells, opts = null) => {
   const K = ['m00', 'm01', 'm02', 'm10', 'm11', 'm12'];
   const I = { m00: 1, m01: 0, m02: 0, m10: 0, m11: 1, m12: 0 };
   const of = t => Object.fromEntries(K.map(k => [k, typeof t?.[k] === 'number' ? t[k] : I[k]]));
@@ -155,7 +163,7 @@ const composed = (ctx, e, target, cells) => {
     m10: A.m10 * B.m00 + A.m11 * B.m10, m11: A.m10 * B.m01 + A.m11 * B.m11, m12: A.m10 * B.m02 + A.m11 * B.m12 + A.m12,
   });
   const out = new Map(cells);
-  const { x, w } = frameOf(ctx, e, target, (t, w) => mul(of(t), w), I);
+  const { x, w } = frameOf(ctx, e, target, (t, w) => mul(of(t), w), I, opts);
   if (x && w !== I) {
     const t = mul(w, of(Object.fromEntries(K.map(k => [k, out.get(`transform.${k}`)]))));
     for (const k of K) out.set(`transform.${k}`, t[k]);
@@ -169,15 +177,22 @@ const assets = (ctx, e, cells) => ({
   font: k => refOf(ctx, k), image: hash => refOf(ctx, `image:${hash}`),
 });
 
-export const valueAt = (ctx, e, field, target, cells = new Map(cellsOf(e.node).map(x => [x.path, x.v]))) => {
+export const valueAt = (ctx, e, field, target, cells = new Map(cellsOf(e.node).map(x => [x.path, x.v])), opts = null) => {
   if (!cells.has(field)) return {};
   const out = {};
-  const own = field.startsWith('transform.') ? composed(ctx, e, target, cells) : cells;
+  const own = field.startsWith('transform.') ? composed(ctx, e, target, cells, opts) : cells;
   const v = valueOf(kindOf(field), own.get(field), assets(ctx, e, own));
   if (v.missing === undefined) out.value = v.v;
   else out.missing = v.missing;
-  const box = /^(transform|size)\./.test(field) ? frameOf(ctx, e, target).x?.node.size : null;
+  const box = /^(transform|size)\./.test(field) ? frameOf(ctx, e, target, () => null, null, opts).x?.node.size : null;
+  const selfSize = field.startsWith('transform.') && e.node?.size && typeof e.node.size.x === 'number' && typeof e.node.size.y === 'number' ? e.node.size : null;
   if (box) out.box = [box.x, box.y];
+  if (box || selfSize) {
+    out.frame = {
+      ...(box ? { parent: [box.x, box.y] } : {}),
+      ...(selfSize ? { self: [selfSize.x, selfSize.y] } : {}),
+    };
+  }
   return out;
 };
 

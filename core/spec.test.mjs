@@ -130,8 +130,11 @@ test('folded type-1 nested prefab anchor resolves component targets to canonical
     const sx = a.leaves.filter(l => l.declared[1] === 'size.x');
     assert.deepEqual(sx.map(l => l.pair[2]), [`GlobalObjectId_V1-1-${hostGuid}-${expectedRt}-0`]);
     assert.equal(sx[0].value, 42);
-    assert.equal(a.leaves.some(l => l.declared[1] === 'fillPaints'), false, 'inherited fillPaints matching master is suppressed on PrefabInstance root');
-    assert.ok(a.suppressed.some(s => s.kind === 'inherited' && s.attr === 'fillPaints'), 'inherited fillPaints reported in suppressed');
+    const expectedColor = `${(555n ^ 889n) & mask}`;
+    const fp = a.leaves.filter(l => l.declared[1] === 'fillPaints');
+    assert.deepEqual(fp.map(l => l.pair[2]), [`GlobalObjectId_V1-1-${hostGuid}-${expectedColor}-0`]);
+    assert.deepEqual(fp[0].value?.layers?.[0]?.color, { r: 1, g: 0, b: 0, a: 1 });
+    assert.equal(a.suppressed.some(s => s.kind === 'inherited' && s.attr === 'fillPaints'), false, 'PrefabInstance root fillPaints is no longer suppressed by inherited flag');
   } finally { w.done(); }
 });
 

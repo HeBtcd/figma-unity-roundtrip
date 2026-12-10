@@ -37,6 +37,8 @@ namespace F2U.SimulatorBridge
                     var tp = w.TreePane;
                     return new JsonObjectBuilder()
                         .Set("busy", w.state.AnyBusy)
+                        .Set("blockingBusy", w.state.BlockingBusy)
+                        .Set("previewBusy", w.state.IsBusy(BusyDomain.Preview))
                         .Set("busyLabel", w.state.BusyLabel ?? string.Empty)
                         .Set("doc", w.CurrentDocPath ?? string.Empty)
                         .Set("totalCount", tp != null ? tp.TotalCount : 0)
@@ -116,7 +118,7 @@ namespace F2U.SimulatorBridge
 
             var window = Resources.FindObjectsOfTypeAll<RoundtripWindow>().FirstOrDefault()
                 ?? EditorWindow.GetWindow<RoundtripWindow>();
-            window.titleContent = new GUIContent("Roundtrip");
+            window.titleContent = new GUIContent("Figma Unity Roundtrip");
 
             var rectArg = ReadCliArg("-f2uSimRect") ?? Environment.GetEnvironmentVariable("F2U_SIMULATOR_WINDOW_RECT");
             if (TryParseRect(rectArg, out var rect))

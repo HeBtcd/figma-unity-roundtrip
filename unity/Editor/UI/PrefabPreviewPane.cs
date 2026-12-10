@@ -234,7 +234,7 @@ namespace F2U
                     }
                     if (sourceGo == null)
                     {
-                        SetResult(false, selectedNode?.unity);
+                        SetResult(false, "Target object not found");
                         return;
                     }
                     var refW = selectedNode != null && selectedNode.w > 1f ? selectedNode.w : 200f;
@@ -253,7 +253,7 @@ namespace F2U
                     if (!answer.At("ok").Flag())
                     {
                         if (!answer.At("superseded").Flag())
-                            SetResult(false, answer.At("error").Str() ?? "preview failed");
+                            SetResult(false, answer.At("error").Str() ?? "Preview failed");
                         return;
                     }
 
@@ -314,7 +314,7 @@ namespace F2U
                 if (made == null || made.Count == 0)
                 {
                     Object.DestroyImmediate(holder);
-                    error = problem ?? "empty";
+                    error = problem ?? "Nothing to preview";
                     return false;
                 }
 

@@ -22,13 +22,20 @@ namespace F2U
     {
         public VisualElement Root { get; }
 
+        readonly Toolbar pagerBar;
         readonly ToolbarButton prevBtn;
         readonly Label pagerLabel;
         readonly ToolbarButton nextBtn;
         readonly Image propIcon;
         readonly Label propLabel;
+        readonly Label pagerRoPill;
         readonly ToolbarButton unbindBtn;
+
+        readonly Toolbar filterBar;
+        readonly ToolbarSearchField searchField;
+        readonly ToolbarToggle boundOnlyToggle;
         readonly ScrollView scroll;
+        readonly Label emptyFilterLabel;
 
         sealed class CachedPropRow
         {
@@ -36,19 +43,48 @@ namespace F2U
             public VisualElement Row;
             public VisualElement OvBadge;
             public VisualElement BindSlot;
+            public VisualElement HoverStrip;
+            public Button JumpBtn;
+            public Button BindBtn;
+            public Button ConstBtn;
+            public Button UnbindBtn;
             public string Identity;
             public string BindingPath;
+            public SerializedPropertyType PropertyType;
+            public string[] EnumNames;
+            public string SearchText;
+            public string LockReason;
+            public string RowKey;
+            public bool IsBound;
+            public bool IsOverride;
+            public bool HasHoverAction;
+            public List<InspectorMark> Marks;
+            public List<InspectorMark> WritableMarks;
+        }
+
+        sealed class ComponentBoxInfo
+        {
+            public Foldout Box;
+            public string BaseTitle;
+            public readonly List<CachedPropRow> Rows = new List<CachedPropRow>();
+            public int BoundCount;
+            public int OverrideCount;
         }
 
         readonly List<PagerBinding> pagerItems = new List<PagerBinding>();
         readonly List<PropertyField> cachedPropertyFields = new List<PropertyField>();
         readonly List<CachedPropRow> cachedPropRows = new List<CachedPropRow>();
+        readonly List<ComponentBoxInfo> componentBoxes = new List<ComponentBoxInfo>();
         readonly List<SerializedObject> activeSerializedObjects = new List<SerializedObject>();
         readonly Dictionary<string, Dictionary<string, string>> locksByIdentity = new Dictionary<string, Dictionary<string, string>>(StringComparer.Ordinal);
         readonly Dictionary<string, Object> objByIdentity = new Dictionary<string, Object>(StringComparer.Ordinal);
+        readonly System.Runtime.CompilerServices.ConditionalWeakTable<Button, Action> clickMap =
+            new System.Runtime.CompilerServices.ConditionalWeakTable<Button, Action>();
+
         int pagerIndex;
         int inspectorVersion = 1;
         int cachedObjectCount;
+        bool boundOnly;
 
         Object currentTarget;
         string currentHostAssetPath;
@@ -56,11 +92,19 @@ namespace F2U
         VisualElement focusedRow;
         string pendingFocusGid;
         string pendingFocusProp;
+        string hoveredPropKey;
+
+        TreeNode activeFigmaNode;
+        string activeFigmaFieldPath;
 
         public int InspectorVersion => inspectorVersion;
 
         public event Action<PagerBinding> PagerMoved;
         public event Action<List<object>> UnbindRequested;
+        public event Action<string, string> JumpToFigmaBindingRequested;
+        public event Action<string, string> QuickBindRequested;
+        public event Action<string, string, SerializedPropertyType, string[], Vector2> ConstBindPickerRequested;
+        public event Action<string, string, string, Vector2> ConstBindRequested;
 
         static readonly HashSet<string> Plumbing = new HashSet<string>
         {
@@ -74,45 +118,88 @@ namespace F2U
             Root.AddToClassList("f2u-col");
             Root.AddToClassList("f2u-pane");
 
-            var bar = new Toolbar();
-            bar.AddToClassList("f2u-col-bar");
+            pagerBar = new Toolbar { name = "f2u-inspector-pager-bar" };
+            pagerBar.AddToClassList("f2u-col-bar");
+            pagerBar.style.display = DisplayStyle.None;
 
             prevBtn = new ToolbarButton(() => StepPager(-1))
             {
-                text = "‹",
+                name = "f2u-inspector-prev",
                 tooltip = NativeUi.Tip("Previous", "["),
             };
+            prevBtn.AddToClassList("f2u-icon-btn");
+            prevBtn.Add(EditorIcons.Create(EditorIconKind.ChevronLeft, 13f));
             prevBtn.style.display = DisplayStyle.None;
-            bar.Add(prevBtn);
+            pagerBar.Add(prevBtn);
 
             pagerLabel = new Label();
             pagerLabel.AddToClassList("f2u-muted");
             pagerLabel.style.display = DisplayStyle.None;
-            bar.Add(pagerLabel);
+            pagerBar.Add(pagerLabel);
 
             nextBtn = new ToolbarButton(() => StepPager(1))
             {
-                text = "›",
+                name = "f2u-inspector-next",
                 tooltip = NativeUi.Tip("Next", "]"),
             };
+            nextBtn.AddToClassList("f2u-icon-btn");
+            nextBtn.Add(EditorIcons.Create(EditorIconKind.ChevronRight, 13f));
             nextBtn.style.display = DisplayStyle.None;
-            bar.Add(nextBtn);
+            pagerBar.Add(nextBtn);
 
             propIcon = NativeUi.Icon(null);
             propIcon.style.display = DisplayStyle.None;
             propIcon.style.marginLeft = 4f;
-            bar.Add(propIcon);
+            pagerBar.Add(propIcon);
 
             propLabel = new Label();
             propLabel.AddToClassList("f2u-bar-label");
-            bar.Add(propLabel);
+            pagerBar.Add(propLabel);
 
-            unbindBtn = new ToolbarButton(UnbindCurrentPager) { tooltip = "Unbind" };
-            unbindBtn.Add(NativeUi.Icon("Unlinked"));
+            pagerRoPill = NativeUi.CreateStatusPill("f2u-inspector-ro");
+            pagerBar.Add(pagerRoPill);
+
+            unbindBtn = new ToolbarButton(UnbindCurrentPager)
+            {
+                name = "f2u-inspector-unbind",
+                tooltip = "Unbind",
+            };
+            unbindBtn.AddToClassList("f2u-icon-btn");
+            unbindBtn.Add(EditorIcons.Create(EditorIconKind.Unpair, 13f));
             unbindBtn.style.display = DisplayStyle.None;
-            bar.Add(unbindBtn);
+            pagerBar.Add(unbindBtn);
 
-            Root.Add(bar);
+            Root.Add(pagerBar);
+
+            filterBar = new Toolbar { name = "f2u-inspector-filter-bar" };
+            filterBar.AddToClassList("f2u-col-bar");
+            filterBar.style.display = DisplayStyle.None;
+
+            searchField = new ToolbarSearchField
+            {
+                name = "f2u-inspector-search",
+                tooltip = "Search Properties",
+            };
+            searchField.AddToClassList("f2u-search");
+            searchField.RegisterValueChangedCallback(_ => ApplyPropertyFilter());
+            filterBar.Add(searchField);
+
+            boundOnlyToggle = new ToolbarToggle
+            {
+                name = "f2u-inspector-bound-only",
+                text = "Bound",
+                tooltip = "Show Bound Properties Only",
+                value = false,
+            };
+            boundOnlyToggle.AddToClassList("f2u-mode-seg");
+            boundOnlyToggle.RegisterValueChangedCallback(e =>
+            {
+                boundOnly = e.newValue;
+                ApplyPropertyFilter();
+            });
+            filterBar.Add(boundOnlyToggle);
+
+            Root.Add(filterBar);
 
             scroll = new ScrollView();
             scroll.AddToClassList("f2u-scroll");
@@ -120,6 +207,14 @@ namespace F2U
             scroll.RegisterCallback<MouseDownEvent>(OnInspectorMouseDown, TrickleDown.TrickleDown);
             Root.RegisterCallback<DetachFromPanelEvent>(_ => DisposeSerializedObjects());
             Root.Add(scroll);
+
+            emptyFilterLabel = new Label("No matching properties") { pickingMode = PickingMode.Ignore };
+            emptyFilterLabel.AddToClassList("f2u-muted");
+            emptyFilterLabel.style.flexGrow = 1f;
+            emptyFilterLabel.style.unityTextAlign = TextAnchor.MiddleCenter;
+            emptyFilterLabel.style.display = DisplayStyle.None;
+            emptyFilterLabel.style.marginLeft = 0f;
+            Root.Add(emptyFilterLabel);
         }
 
         void DisposeSerializedObjects()
@@ -147,17 +242,34 @@ namespace F2U
             currentTarget = null;
             currentHostAssetPath = null;
             focusedRow = null;
+            hoveredPropKey = null;
             pendingFocusGid = null;
             pendingFocusProp = null;
             cachedObjectCount = 0;
             cachedPropertyFields.Clear();
             cachedPropRows.Clear();
+            componentBoxes.Clear();
             locksByIdentity.Clear();
             objByIdentity.Clear();
             DisposeSerializedObjects();
             inspectorVersion++;
             scroll.Clear();
+            filterBar.style.display = DisplayStyle.None;
+            scroll.style.display = DisplayStyle.Flex;
+            emptyFilterLabel.style.display = DisplayStyle.None;
             ClearPager();
+        }
+
+        public void SetActiveFigmaSelection(TreeNode node, string fieldPath)
+        {
+            var changed = activeFigmaNode?.id != node?.id
+                || !string.Equals(activeFigmaFieldPath, fieldPath, StringComparison.Ordinal)
+                || (activeFigmaNode?.names?.Count ?? 0) != (node?.names?.Count ?? 0);
+            activeFigmaNode = node;
+            activeFigmaFieldPath = fieldPath;
+            if (!changed) return;
+            for (var i = 0; i < cachedPropRows.Count; i++)
+                UpdateRowBindAction(cachedPropRows[i]);
         }
 
         public void ClearPager()
@@ -192,6 +304,7 @@ namespace F2U
 
             if (sameTarget && cachedPropRows.Count > 0 && cachedObjectCount == objects.Count)
             {
+                filterBar.style.display = DisplayStyle.Flex;
                 scroll.schedule.Execute(() =>
                 {
                     if (!string.IsNullOrEmpty(pendingFocusProp))
@@ -205,17 +318,26 @@ namespace F2U
             currentHostAssetPath = hostAssetPath;
             isTypeOnlyTarget = target != null && string.IsNullOrEmpty(hostAssetPath) && !(target is GameObject go && go.scene.IsValid() && !UnityEditor.SceneManagement.EditorSceneManager.IsPreviewScene(go.scene));
             focusedRow = null;
+            hoveredPropKey = null;
             cachedObjectCount = objects.Count;
             cachedPropertyFields.Clear();
             cachedPropRows.Clear();
+            componentBoxes.Clear();
             locksByIdentity.Clear();
             objByIdentity.Clear();
             DisposeSerializedObjects();
             inspectorVersion++;
             scroll.Clear();
 
-            if (target == null) return;
-            if (EditorUtility.IsPersistent(target) && AssetDatabase.GetAssetPath(target).StartsWith("Packages/", StringComparison.Ordinal)) return;
+            if (target == null || (EditorUtility.IsPersistent(target) && AssetDatabase.GetAssetPath(target).StartsWith("Packages/", StringComparison.Ordinal)))
+            {
+                filterBar.style.display = DisplayStyle.None;
+                scroll.style.display = DisplayStyle.Flex;
+                emptyFilterLabel.style.display = DisplayStyle.None;
+                return;
+            }
+
+            filterBar.style.display = DisplayStyle.Flex;
 
             // Count same-type components so #0/#1 ordinals are shown ONLY when >= 2 same-type components exist
             var typeTotals = new Dictionary<Type, int>();
@@ -272,6 +394,8 @@ namespace F2U
                 var box = new Foldout { text = title, viewDataKey = viewKey };
                 box.AddToClassList("f2u-component");
                 box.userData = identity;
+                var compInfo = new ComponentBoxInfo { Box = box, BaseTitle = title };
+                box.RegisterValueChangedCallback(_ => UpdateFoldoutHeader(compInfo));
 
                 var so = new SerializedObject(o);
                 activeSerializedObjects.Add(so);
@@ -280,7 +404,7 @@ namespace F2U
                 {
                     var found = so.FindProperty(name);
                     if (found == null || Plumbing.Contains(name)) continue;
-                    box.Add(BuildPropertyRow(found, identity, o, compLocks));
+                    box.Add(BuildPropertyRow(found, identity, compLocks, compInfo));
                     hoisted.Add(name);
                 }
                 var it = so.GetIterator();
@@ -289,13 +413,17 @@ namespace F2U
                     do
                     {
                         if (Plumbing.Contains(it.name) || hoisted.Contains(it.name)) continue;
-                        box.Add(BuildPropertyRow(it.Copy(), identity, o, compLocks));
+                        box.Add(BuildPropertyRow(it.Copy(), identity, compLocks, compInfo));
                     }
                     while (it.NextVisible(false));
                 }
                 box.Bind(so);
+                componentBoxes.Add(compInfo);
+                UpdateFoldoutHeader(compInfo);
                 scroll.Add(box);
             }
+
+            ApplyPropertyFilter();
 
             scroll.schedule.Execute(() =>
             {
@@ -308,11 +436,10 @@ namespace F2U
 
         public void ApplyMarks(IReadOnlyList<InspectorMark> marks, Func<List<object>, bool> isWritableRow)
         {
-            if (marks == null) return;
             var ws = Workspace.instance;
 
             Dictionary<string, List<InspectorMark>> byTarget = null;
-            if (marks.Count > 0)
+            if (marks != null && marks.Count > 0)
             {
                 byTarget = new Dictionary<string, List<InspectorMark>>(StringComparer.Ordinal);
                 for (var i = 0; i < marks.Count; i++)
@@ -335,6 +462,7 @@ namespace F2U
                 var id = cr.Identity;
                 var path = cr.BindingPath;
 
+                cr.IsOverride = false;
                 if (cr.OvBadge != null && !string.IsNullOrEmpty(id))
                 {
                     var isWritten = ws != null && ws.HasWrittenOverride(id, path);
@@ -361,23 +489,27 @@ namespace F2U
                         }
                     }
 
+                    cr.IsOverride = isWritten || isPrefabOv;
                     if (isWritten)
                     {
-                        cr.OvBadge.style.display = DisplayStyle.Flex;
-                        cr.OvBadge.style.backgroundColor = new Color(0.28f, 0.58f, 0.95f, 1f);
-                        NativeUi.SetBorder(cr.OvBadge, 0f, Color.clear);
-                        cr.OvBadge.tooltip = "Roundtrip-written override (reverts on Figma reset)";
+                        cr.OvBadge.style.visibility = Visibility.Visible;
+                        cr.OvBadge.pickingMode = PickingMode.Position;
+                        cr.OvBadge.style.opacity = 1f;
+                        cr.OvBadge.tooltip = "Synced from Figma (reverts on reset)";
                     }
                     else if (isPrefabOv)
                     {
-                        cr.OvBadge.style.display = DisplayStyle.Flex;
-                        cr.OvBadge.style.backgroundColor = Color.clear;
-                        NativeUi.SetBorder(cr.OvBadge, 1f, new Color(0.65f, 0.65f, 0.65f, 0.9f));
-                        cr.OvBadge.tooltip = "Manual Unity override (preserved by Roundtrip)";
+                        cr.OvBadge.style.visibility = Visibility.Visible;
+                        cr.OvBadge.pickingMode = PickingMode.Position;
+                        cr.OvBadge.style.opacity = 0.45f;
+                        cr.OvBadge.tooltip = "Unity override (preserved on sync)";
                     }
                     else
                     {
-                        cr.OvBadge.style.display = DisplayStyle.None;
+                        cr.OvBadge.style.visibility = Visibility.Hidden;
+                        cr.OvBadge.pickingMode = PickingMode.Ignore;
+                        cr.OvBadge.style.opacity = 1f;
+                        cr.OvBadge.tooltip = null;
                     }
                 }
 
@@ -395,52 +527,256 @@ namespace F2U
                     }
                 }
 
-                if (mine == null || mine.Count == 0)
+                cr.Marks = mine;
+                cr.WritableMarks = mine != null && mine.Count > 0
+                    ? mine.Where(m => isWritableRow != null && isWritableRow(m.declared)).ToList()
+                    : null;
+                cr.IsBound = mine != null && mine.Count > 0;
+
+                if (cr.IsBound)
                 {
-                    NativeUi.SetBindSlot(cr.BindSlot, null, null);
-                    continue;
-                }
-                var writableMarks = mine.Where(m => isWritableRow != null && isWritableRow(m.declared)).ToList();
-                var tip = string.Join("\n", mine.Select(m => m.tooltip));
-                if (mine.Count == 1 && writableMarks.Count == 1)
-                {
-                    var captured = writableMarks[0].declared;
-                    NativeUi.SetBindSlot(cr.BindSlot, "direct", tip, () => UnbindRequested?.Invoke(captured), hoverUnlink: true);
+                    var tip = string.Join("\n", mine.Select(m => m.tooltip));
+                    var state = cr.WritableMarks.Count > 0 ? "direct" : "inherited";
+                    NativeUi.SetBindIndicator(cr.BindSlot, state, mine.Count, tip);
                 }
                 else
                 {
-                    var capturedMine = mine;
-                    var capturedWritable = writableMarks;
-                    var visualState = capturedWritable.Count > 0 ? "direct" : "inherited";
-                    NativeUi.SetBindSlot(cr.BindSlot, visualState, tip, () =>
-                    {
-                        var menu = new GenericMenu();
-                        if (capturedMine.Count == 1)
-                        {
-                            menu.AddDisabledItem(new GUIContent(NativeUi.SafeMenuText(capturedMine[0].tooltip) + " (read-only)"));
-                        }
-                        else
-                        {
-                            foreach (var m in capturedMine)
-                            {
-                                var isW = isWritableRow != null && isWritableRow(m.declared);
-                                var itemLabel = NativeUi.SafeMenuText(m.tooltip) + (isW ? "" : " (read-only)");
-                                menu.AddDisabledItem(new GUIContent(itemLabel));
-                            }
-                            if (capturedWritable.Count > 0)
-                            {
-                                menu.AddSeparator("");
-                                foreach (var wm in capturedWritable)
-                                {
-                                    var decl = wm.declared;
-                                    menu.AddItem(new GUIContent("Unbind " + NativeUi.SafeMenuText(wm.tooltip)), false,
-                                        () => UnbindRequested?.Invoke(decl));
-                                }
-                            }
-                        }
-                        menu.ShowAsContext();
-                    }, hoverUnlink: false);
+                    NativeUi.SetBindIndicator(cr.BindSlot, null, 0, null);
                 }
+
+                UpdateRowHoverActions(cr, isWritableRow);
+            }
+
+            for (var i = 0; i < componentBoxes.Count; i++)
+            {
+                var comp = componentBoxes[i];
+                var boundCount = 0;
+                var ovCount = 0;
+                for (var j = 0; j < comp.Rows.Count; j++)
+                {
+                    if (comp.Rows[j].IsBound) boundCount++;
+                    if (comp.Rows[j].IsOverride) ovCount++;
+                }
+                comp.BoundCount = boundCount;
+                comp.OverrideCount = ovCount;
+                UpdateFoldoutHeader(comp);
+            }
+
+            ApplyPropertyFilter();
+        }
+
+        static string KeyOrNodeOf(InspectorMark m) =>
+            !string.IsNullOrEmpty(m.nodeId) ? m.nodeId : (m.ruleKey ?? (m.declared != null && m.declared.Count > 0 ? m.declared[0] as string : null));
+
+        static string FieldPathOf(InspectorMark m) =>
+            !string.IsNullOrEmpty(m.fieldPath) ? m.fieldPath : (m.declared != null && m.declared.Count > 1 ? m.declared[1] as string : null);
+
+        static bool IsConstBindableType(SerializedPropertyType t) =>
+            t == SerializedPropertyType.Boolean
+            || t == SerializedPropertyType.Float
+            || t == SerializedPropertyType.Integer
+            || t == SerializedPropertyType.Enum
+            || t == SerializedPropertyType.String;
+
+        bool CanQuickBindRow(CachedPropRow cr) =>
+            activeFigmaNode != null
+            && !string.IsNullOrEmpty(activeFigmaFieldPath)
+            && string.IsNullOrEmpty(cr.LockReason)
+            && !string.IsNullOrEmpty(cr.Identity);
+
+        bool CanConstBindRow(CachedPropRow cr) =>
+            activeFigmaNode != null
+            && activeFigmaNode.names != null
+            && activeFigmaNode.names.Count > 0
+            && string.IsNullOrEmpty(cr.LockReason)
+            && !string.IsNullOrEmpty(cr.Identity)
+            && IsConstBindableType(cr.PropertyType);
+
+        void UpdateRowBindAction(CachedPropRow cr)
+        {
+            if (CanQuickBindRow(cr))
+            {
+                var capturedId = cr.Identity;
+                var capturedPath = cr.BindingPath;
+                ReplaceClick(cr.BindBtn, () => QuickBindRequested?.Invoke(capturedId, capturedPath));
+                NativeUi.UpdateHoverIconBtn(cr.BindBtn, EditorIconKind.Pair, $"Bind '{activeFigmaFieldPath}' → {cr.BindingPath}", visible: true);
+            }
+            else
+            {
+                ReplaceClick(cr.BindBtn, null);
+                NativeUi.UpdateHoverIconBtn(cr.BindBtn, EditorIconKind.Pair, "Bind", visible: false);
+            }
+
+            if (CanConstBindRow(cr))
+            {
+                var capturedId = cr.Identity;
+                var capturedPath = cr.BindingPath;
+                var capturedType = cr.PropertyType;
+                var capturedEnums = cr.EnumNames;
+                ReplaceClick(cr.ConstBtn, () =>
+                {
+                    var rect = cr.ConstBtn.worldBound;
+                    ConstBindPickerRequested?.Invoke(capturedId, capturedPath, capturedType, capturedEnums, new Vector2(rect.xMin, rect.yMax));
+                });
+                cr.ConstBtn.style.display = DisplayStyle.Flex;
+                cr.ConstBtn.SetEnabled(true);
+                cr.ConstBtn.tooltip = $"Bind constant value → {cr.BindingPath}";
+            }
+            else
+            {
+                ReplaceClick(cr.ConstBtn, null);
+                cr.ConstBtn.style.display = DisplayStyle.None;
+            }
+
+            var hasMarks = cr.Marks != null && cr.Marks.Count > 0;
+            var hasWritable = cr.WritableMarks != null && cr.WritableMarks.Count > 0;
+            cr.HasHoverAction = hasMarks || CanQuickBindRow(cr) || CanConstBindRow(cr) || hasWritable;
+            cr.HoverStrip.style.display = (cr.HasHoverAction && string.Equals(hoveredPropKey, cr.RowKey, StringComparison.Ordinal))
+                ? DisplayStyle.Flex
+                : DisplayStyle.None;
+        }
+
+        void UpdateRowHoverActions(CachedPropRow cr, Func<List<object>, bool> isWritableRow)
+        {
+            var mine = cr.Marks;
+            var writable = cr.WritableMarks;
+
+            if (mine != null && mine.Count > 0)
+            {
+                var capturedMine = mine;
+                ReplaceClick(cr.JumpBtn, () =>
+                {
+                    if (capturedMine.Count == 1)
+                    {
+                        var m = capturedMine[0];
+                        JumpToFigmaBindingRequested?.Invoke(KeyOrNodeOf(m), FieldPathOf(m));
+                        return;
+                    }
+                    var menu = new GenericMenu();
+                    foreach (var m in capturedMine)
+                    {
+                        var captured = m;
+                        var isW = isWritableRow != null && isWritableRow(m.declared);
+                        var itemLabel = NativeUi.SafeMenuText(m.tooltip) + (isW ? "" : " (read-only)");
+                        menu.AddItem(new GUIContent(itemLabel), false,
+                            () => JumpToFigmaBindingRequested?.Invoke(KeyOrNodeOf(captured), FieldPathOf(captured)));
+                    }
+                    menu.ShowAsContext();
+                });
+                var jumpTip = mine.Count == 1
+                    ? $"Jump to Figma: {mine[0].tooltip}"
+                    : $"Jump to Figma ({mine.Count} bindings)...";
+                NativeUi.UpdateHoverIconBtn(cr.JumpBtn, EditorIconKind.Jump, jumpTip, visible: true);
+            }
+            else
+            {
+                ReplaceClick(cr.JumpBtn, null);
+                NativeUi.UpdateHoverIconBtn(cr.JumpBtn, EditorIconKind.Jump, "Jump to Figma", visible: false);
+            }
+
+            if (writable != null && writable.Count > 0)
+            {
+                var capturedWritable = writable;
+                ReplaceClick(cr.UnbindBtn, () =>
+                {
+                    if (capturedWritable.Count == 1)
+                    {
+                        UnbindRequested?.Invoke(capturedWritable[0].declared);
+                        return;
+                    }
+                    var menu = new GenericMenu();
+                    menu.AddItem(new GUIContent("Unbind All Writable"), false, () =>
+                    {
+                        foreach (var wm in capturedWritable)
+                            UnbindRequested?.Invoke(wm.declared);
+                    });
+                    menu.AddSeparator("");
+                    foreach (var wm in capturedWritable)
+                    {
+                        var decl = wm.declared;
+                        menu.AddItem(new GUIContent("Unbind " + NativeUi.SafeMenuText(wm.tooltip)), false,
+                            () => UnbindRequested?.Invoke(decl));
+                    }
+                    menu.ShowAsContext();
+                });
+                var unbindTip = writable.Count == 1
+                    ? $"Unbind {writable[0].tooltip}"
+                    : $"Unbind ({writable.Count} writable)...";
+                NativeUi.UpdateHoverIconBtn(cr.UnbindBtn, EditorIconKind.Unpair, unbindTip, visible: true);
+            }
+            else
+            {
+                ReplaceClick(cr.UnbindBtn, null);
+                NativeUi.UpdateHoverIconBtn(cr.UnbindBtn, EditorIconKind.Unpair, "Unbind", visible: false);
+            }
+
+            UpdateRowBindAction(cr);
+        }
+
+        static void UpdateFoldoutHeader(ComponentBoxInfo comp)
+        {
+            if (comp?.Box == null) return;
+            var hasStats = comp.BoundCount > 0 || comp.OverrideCount > 0;
+            if (!comp.Box.value && hasStats)
+            {
+                var parts = new List<string>(2);
+                if (comp.BoundCount > 0) parts.Add($"{comp.BoundCount} bound");
+                if (comp.OverrideCount > 0) parts.Add($"{comp.OverrideCount} ov");
+                comp.Box.text = $"{comp.BaseTitle} ({string.Join(", ", parts)})";
+            }
+            else
+            {
+                comp.Box.text = comp.BaseTitle;
+            }
+            comp.Box.tooltip = hasStats
+                ? $"{comp.BaseTitle} — {comp.BoundCount} bound, {comp.OverrideCount} override(s)"
+                : comp.BaseTitle;
+        }
+
+        void ApplyPropertyFilter()
+        {
+            if (currentTarget == null)
+            {
+                emptyFilterLabel.style.display = DisplayStyle.None;
+                scroll.style.display = DisplayStyle.Flex;
+                return;
+            }
+
+            var q = searchField.value?.Trim();
+            var hasQuery = !string.IsNullOrEmpty(q);
+            var filtering = hasQuery || boundOnly;
+            var totalVisible = 0;
+
+            for (var i = 0; i < componentBoxes.Count; i++)
+            {
+                var comp = componentBoxes[i];
+                var compVisible = 0;
+                for (var j = 0; j < comp.Rows.Count; j++)
+                {
+                    var cr = comp.Rows[j];
+                    var show = (!boundOnly || cr.IsBound)
+                        && (!hasQuery || (cr.SearchText != null && cr.SearchText.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0));
+                    cr.Row.style.display = show ? DisplayStyle.Flex : DisplayStyle.None;
+                    if (show) compVisible++;
+                }
+                comp.Box.style.display = filtering && compVisible == 0 ? DisplayStyle.None : DisplayStyle.Flex;
+                totalVisible += compVisible;
+            }
+
+            var showEmpty = filtering && totalVisible == 0 && componentBoxes.Count > 0;
+            scroll.style.display = showEmpty ? DisplayStyle.None : DisplayStyle.Flex;
+            emptyFilterLabel.style.display = showEmpty ? DisplayStyle.Flex : DisplayStyle.None;
+        }
+
+        void ReplaceClick(Button btn, Action next)
+        {
+            if (clickMap.TryGetValue(btn, out var prev) && prev != null)
+                btn.clicked -= prev;
+            clickMap.Remove(btn);
+            if (next != null)
+            {
+                clickMap.Add(btn, next);
+                btn.clicked += next;
             }
         }
 
@@ -470,6 +806,16 @@ namespace F2U
             if (best == null) return;
 
             var row = best.parent;
+            if (row.style.display == DisplayStyle.None)
+            {
+                searchField.SetValueWithoutNotify("");
+                if (boundOnly)
+                {
+                    boundOnly = false;
+                    boundOnlyToggle.SetValueWithoutNotify(false);
+                }
+                ApplyPropertyFilter();
+            }
             var foldout = row.GetFirstAncestorOfType<Foldout>();
             if (foldout != null && !foldout.value) foldout.value = true;
             row.AddToClassList("f2u-row--selected");
@@ -493,23 +839,18 @@ namespace F2U
             return null;
         }
 
-        VisualElement BuildPropertyRow(SerializedProperty prop, string identity, Object targetObj, Dictionary<string, string> compLocks)
+        VisualElement BuildPropertyRow(SerializedProperty prop, string identity, Dictionary<string, string> compLocks, ComponentBoxInfo compInfo)
         {
-            var row = new VisualElement();
+            var propPath = prop.propertyPath;
+            var row = new VisualElement { name = "f2u-prop-" + propPath };
             row.AddToClassList("f2u-prop-row");
             row.style.minHeight = NativeUi.RowHeight;
 
-            var ovBadge = new VisualElement { name = "f2u-ov-badge", pickingMode = PickingMode.Position };
-            ovBadge.style.width = 6f;
-            ovBadge.style.height = 6f;
-            NativeUi.SetRadius(ovBadge, 3f);
-            ovBadge.style.marginLeft = 2f;
-            ovBadge.style.marginRight = 2f;
-            ovBadge.style.flexShrink = 0;
-            ovBadge.style.display = DisplayStyle.None;
+            var ovBadge = new VisualElement { name = "f2u-ov-badge", pickingMode = PickingMode.Ignore };
+            ovBadge.AddToClassList("f2u-ov-marker");
+            ovBadge.style.visibility = Visibility.Hidden;
             row.Add(ovBadge);
 
-            var propPath = prop.propertyPath;
             var pf = new PropertyField(prop) { userData = identity };
             pf.AddToClassList("f2u-prop");
             row.Add(pf);
@@ -518,27 +859,95 @@ namespace F2U
             var lockReason = FindLockReason(compLocks, propPath);
             if (!string.IsNullOrEmpty(lockReason))
             {
-                var lockIcon = NativeUi.Icon("InspectorLock", 0.85f);
+                var lockIcon = EditorIcons.Create(EditorIconKind.Lock, Mathf.Max(11f, Mathf.Round(NativeUi.IconSize * 0.85f)));
                 lockIcon.pickingMode = PickingMode.Position;
-                lockIcon.tooltip = "Driven / Claimed: " + lockReason;
+                lockIcon.tooltip = "Driven by: " + lockReason;
                 lockIcon.style.opacity = 0.8f;
                 lockIcon.style.marginRight = 2f;
                 row.Add(lockIcon);
-                row.tooltip = "Driven / Claimed: " + lockReason;
+                row.tooltip = "Driven by: " + lockReason;
             }
 
-            var slot = NativeUi.CreateBindSlot();
-            NativeUi.WireBindSlotClick(slot);
+            var hoverStrip = NativeUi.CreateHoverStrip();
+            var jumpBtn = NativeUi.CreateHoverIconBtn(EditorIconKind.Jump, "f2u-prop-jump", "Jump to Figma", null);
+            var bindBtn = NativeUi.CreateHoverIconBtn(EditorIconKind.Pair, "f2u-prop-bind", "Bind", null);
+            var constBtn = new Button { name = "f2u-prop-const", text = "=", tooltip = "Bind Constant (=true / =false / ...)" };
+            constBtn.AddToClassList("f2u-icon-btn");
+            constBtn.style.unityFontStyleAndWeight = FontStyle.Bold;
+            constBtn.style.fontSize = 11f;
+            constBtn.style.display = DisplayStyle.None;
+            constBtn.RegisterCallback<PointerDownEvent>(e => e.StopPropagation());
+            constBtn.RegisterCallback<PointerUpEvent>(e => e.StopPropagation());
+            var unbindBtn = NativeUi.CreateHoverIconBtn(EditorIconKind.Unpair, "f2u-prop-unbind", "Unbind", null);
+            hoverStrip.Add(jumpBtn);
+            hoverStrip.Add(bindBtn);
+            hoverStrip.Add(constBtn);
+            hoverStrip.Add(unbindBtn);
+            row.Add(hoverStrip);
+
+            var slot = NativeUi.CreateBindIndicator();
             row.Add(slot);
-            cachedPropRows.Add(new CachedPropRow
+
+            var rowKey = (identity ?? "") + "|" + propPath;
+            var cachedRow = new CachedPropRow
             {
                 Field = pf,
                 Row = row,
                 OvBadge = ovBadge,
                 BindSlot = slot,
+                HoverStrip = hoverStrip,
+                JumpBtn = jumpBtn,
+                BindBtn = bindBtn,
+                ConstBtn = constBtn,
+                UnbindBtn = unbindBtn,
                 Identity = identity,
                 BindingPath = propPath,
+                PropertyType = prop.propertyType,
+                EnumNames = prop.propertyType == SerializedPropertyType.Enum ? prop.enumNames : null,
+                SearchText = $"{prop.displayName} {propPath}",
+                LockReason = lockReason,
+                RowKey = rowKey,
+            };
+            cachedPropRows.Add(cachedRow);
+            compInfo?.Rows.Add(cachedRow);
+
+            row.AddManipulator(new ContextualMenuManipulator(evt =>
+            {
+                if (CanQuickBindRow(cachedRow))
+                {
+                    evt.menu.AppendAction($"Bind '{activeFigmaFieldPath}' → {cachedRow.BindingPath}",
+                        _ => QuickBindRequested?.Invoke(cachedRow.Identity, cachedRow.BindingPath));
+                }
+                if (CanConstBindRow(cachedRow))
+                {
+                    var anchor = new Vector2(row.worldBound.xMin, row.worldBound.yMax);
+                    if (cachedRow.PropertyType == SerializedPropertyType.Boolean)
+                    {
+                        evt.menu.AppendAction("Bind Constant/=true",
+                            _ => ConstBindRequested?.Invoke(cachedRow.Identity, cachedRow.BindingPath, "=true", anchor));
+                        evt.menu.AppendAction("Bind Constant/=false",
+                            _ => ConstBindRequested?.Invoke(cachedRow.Identity, cachedRow.BindingPath, "=false", anchor));
+                    }
+                    else
+                    {
+                        evt.menu.AppendAction("Bind Constant…",
+                            _ => ConstBindPickerRequested?.Invoke(cachedRow.Identity, cachedRow.BindingPath, cachedRow.PropertyType, cachedRow.EnumNames, anchor));
+                    }
+                }
+            }));
+
+            row.RegisterCallback<PointerEnterEvent>(_ =>
+            {
+                hoveredPropKey = cachedRow.RowKey;
+                cachedRow.HoverStrip.style.display = cachedRow.HasHoverAction ? DisplayStyle.Flex : DisplayStyle.None;
             });
+            row.RegisterCallback<PointerLeaveEvent>(_ =>
+            {
+                if (string.Equals(hoveredPropKey, cachedRow.RowKey, StringComparison.Ordinal))
+                    hoveredPropKey = null;
+                cachedRow.HoverStrip.style.display = DisplayStyle.None;
+            });
+
             return row;
         }
 
@@ -582,15 +991,18 @@ namespace F2U
             var count = pagerItems.Count;
             if (count == 0)
             {
+                pagerBar.style.display = DisplayStyle.None;
                 prevBtn.style.display = DisplayStyle.None;
                 pagerLabel.style.display = DisplayStyle.None;
                 nextBtn.style.display = DisplayStyle.None;
                 propIcon.style.display = DisplayStyle.None;
                 propLabel.text = "";
+                NativeUi.SetStatusPill(pagerRoPill, null, null);
                 unbindBtn.style.display = DisplayStyle.None;
                 return;
             }
 
+            pagerBar.style.display = DisplayStyle.Flex;
             var cur = pagerItems[Mathf.Clamp(pagerIndex, 0, count - 1)];
             var multi = count > 1;
             prevBtn.style.display = multi ? DisplayStyle.Flex : DisplayStyle.None;
@@ -600,17 +1012,35 @@ namespace F2U
             nextBtn.SetEnabled(pagerIndex < count - 1);
             pagerLabel.text = $"{pagerIndex + 1}/{count}";
 
+            Texture tex = null;
             var compType = Apply.TypeOf(cur.targetKey);
-            var tex = compType != null ? EditorGUIUtility.ObjectContent(null, compType).image : EditorGUIUtility.IconContent("Prefab Icon").image;
+            if (compType != null)
+            {
+                tex = AssetPreview.GetMiniTypeThumbnail(compType) ?? EditorGUIUtility.ObjectContent(null, compType).image;
+            }
+            else if (!string.IsNullOrEmpty(cur.targetKey))
+            {
+                var resolvedObj = Apply.Resolve(cur.targetKey);
+                if (resolvedObj != null)
+                    tex = AssetPreview.GetMiniTypeThumbnail(resolvedObj.GetType()) ?? EditorGUIUtility.ObjectContent(resolvedObj, resolvedObj.GetType()).image;
+            }
             propIcon.image = tex;
             propIcon.style.display = tex != null ? DisplayStyle.Flex : DisplayStyle.None;
             propLabel.text = cur.displayTitle ?? cur.propertyPath ?? "";
             propLabel.tooltip = cur.propertyPath;
 
-            unbindBtn.style.display = DisplayStyle.Flex;
-            unbindBtn.SetEnabled(cur.writable);
-            unbindBtn.Q<Image>().image = EditorGUIUtility.IconContent(cur.writable ? "Unlinked" : "InspectorLock").image;
-            unbindBtn.tooltip = cur.writable ? "Unbind" : cur.leaf?.Key;
+            if (cur.writable)
+            {
+                NativeUi.SetStatusPill(pagerRoPill, null, null);
+                unbindBtn.style.display = DisplayStyle.Flex;
+                unbindBtn.SetEnabled(true);
+                unbindBtn.tooltip = "Unbind";
+            }
+            else
+            {
+                unbindBtn.style.display = DisplayStyle.None;
+                NativeUi.SetStatusPill(pagerRoPill, "Read-only", "ro", "Read-only rule");
+            }
         }
 
         static void OnInspectorPointerDown(PointerDownEvent e)
@@ -641,6 +1071,8 @@ namespace F2U
         public string targetId;
         public string propPath;
         public string ruleKey;
+        public string nodeId;
+        public string fieldPath;
         public string tooltip;
         public List<object> declared;
     }

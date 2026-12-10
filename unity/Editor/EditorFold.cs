@@ -220,9 +220,10 @@ namespace F2U
                     var sel = s.SelectedNode;
                     if (!s.UserBrowsingTarget && (sel == null || sel.unity == null))
                     {
+                        var compUnity = n.ActiveComponentsInfo.At("unity").Str();
                         n.ActiveTargetKey = n.ActiveComponentTypeAddrs.Count > 0
                             ? (n.ActiveComponentTypeAddrs.FirstOrDefault(t => t != "type:224") ?? n.ActiveComponentTypeAddrs[0])
-                            : null;
+                            : (!string.IsNullOrEmpty(compUnity) ? compUnity : null);
                         n.ActiveHostAssetPath = null;
                     }
                     return n;

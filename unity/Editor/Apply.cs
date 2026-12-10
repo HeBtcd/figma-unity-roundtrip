@@ -896,6 +896,17 @@ namespace F2U
         public static Object GetPartByAddr(GameObject go, string addr)
         {
             if (go == null || string.IsNullOrEmpty(addr)) return null;
+            if (addr.StartsWith("src:", System.StringComparison.Ordinal))
+            {
+                var srcObj = Resolve(addr.Substring(4));
+                if (srcObj == null) return null;
+                foreach (var part in Parts(go))
+                {
+                    if (part == srcObj || SourceChain(part).Contains(srcObj))
+                        return part;
+                }
+                return null;
+            }
             var t = TypeOf(addr);
             if (t == null) return null;
             if (t == typeof(GameObject)) return go;

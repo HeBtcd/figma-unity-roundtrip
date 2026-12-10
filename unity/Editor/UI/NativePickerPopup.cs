@@ -42,7 +42,7 @@ namespace F2U
             veil = null;
         }
 
-        public void Show(Vector2 worldAnchor, IReadOnlyList<Entry> entries, Action<Entry> onPick)
+        public void Show(Vector2 worldAnchor, IReadOnlyList<Entry> entries, Action<Entry> onPick, Func<string, Entry?> customEntryBuilder = null)
         {
             Close();
             if (root == null) return;
@@ -55,12 +55,12 @@ namespace F2U
             });
             veil.RegisterCallback<DetachFromPanelEvent>(_ => { if (veil != null) Close(); });
 
-            var box = new VisualElement();
+            var box = new VisualElement { name = "f2u-picker-box" };
             box.AddToClassList("f2u-popup");
             var minW = Mathf.Max(180f, EditorGUIUtility.singleLineHeight * 12f);
             box.style.minWidth = minW;
 
-            var search = new ToolbarSearchField();
+            var search = new ToolbarSearchField { name = "f2u-picker-search" };
             search.AddToClassList("f2u-search");
             search.style.flexGrow = 0f;
             box.Add(search);
@@ -98,6 +98,7 @@ namespace F2U
                 {
                     var item = filtered[idx];
                     el.userData = item;
+                    el.name = "f2u-pick-" + (item.label ?? "");
                     el.Q<Image>().image = item.icon;
                     var labels = el.Query<Label>().ToList();
                     labels[0].text = item.label ?? "";
@@ -106,8 +107,6 @@ namespace F2U
                 },
             };
             list.AddToClassList("f2u-scroll");
-            var estRows = Mathf.Clamp(entries.Count, 1, 14);
-            list.style.height = estRows * NativeUi.RowHeight + 4f;
             box.Add(list);
 
             void ApplyFilter(string q)
@@ -122,7 +121,14 @@ namespace F2U
                             || (e.detail != null && e.detail.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0))
                             filtered.Add(e);
                     }
+                    if (customEntryBuilder != null && !filtered.Any(x => string.Equals(x.label, q.Trim(), StringComparison.Ordinal)))
+                    {
+                        var custom = customEntryBuilder(q.Trim());
+                        if (custom.HasValue) filtered.Add(custom.Value);
+                    }
                 }
+                var estRows = Mathf.Clamp(filtered.Count, 1, 14);
+                list.style.height = estRows * NativeUi.RowHeight + 4f;
                 list.RefreshItems();
                 if (filtered.Count > 0) list.SetSelectionWithoutNotify(new[] { 0 });
                 else list.ClearSelection();

@@ -90,7 +90,9 @@ export const expandNested = (entry, sourceOf) => {
     viaOriginsByPi.set(via.fid, viaOrigins);
     for (const [fid, o] of source.objects) {
       const targetId = at(fid);
-      objects.set(targetId, { ...o, stripped: false, members: relink(o.members, at) });
+      const directSrc = `GlobalObjectId_V1-1-${via.guid}-${fid}-0`;
+      const srcChain = [directSrc, ...(o.srcChain ?? [])];
+      objects.set(targetId, { ...o, stripped: false, srcChain, members: relink(o.members, at) });
       viaOrigins.set(`${via.guid}:${fid}`, targetId);
       originMap.set(`${via.guid}:${fid}`, targetId);
       const cso = o.members?.m_CorrespondingSourceObject;

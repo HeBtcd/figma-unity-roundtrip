@@ -9,6 +9,8 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { fold } from '../backend/unity/ids.mjs';
+import { reconcile } from './reconcile.mjs';
+import { parseRows } from './rows.mjs';
 import { cellsOf } from '../frontend/figma/figma.mjs';
 import { unzip } from '../frontend/figma/zip.mjs';
 import { parseUnityYaml } from '../backend/unity/yaml.mjs';
@@ -596,5 +598,990 @@ test('REGRESSION P1 JS: figma.mjs defaults, zip.mjs totality/ZIP64, yaml.mjs quo
   } finally {
     if (prevSim === undefined) delete process.env.F2U_SIMULATOR_DIR;
     else process.env.F2U_SIMULATOR_DIR = prevSim;
+  }
+});
+
+test('REGRESSION: sibling container holding local master does not trigger false cyclic-derivation', async () => {
+  const { reconcile } = await import('./reconcile.mjs');
+  const res = reconcile(
+    {
+      nodes: [
+        { id: 'P', parent: null, order: 0, from: null, names: [{ key: 'P', reach: 'spec' }], facts: {} },
+        { id: 'A', parent: 'P', order: 0, from: null, names: [{ key: 'A', reach: 'spec' }], facts: {} },
+        { id: 'M', parent: 'A', order: 0, from: null, names: [{ key: 'M', reach: 'spec' }], facts: {} },
+        { id: 'R', parent: null, order: 1, from: null, names: [{ key: 'R', reach: 'spec' }], facts: {} },
+        { id: 'C', parent: 'A', order: 1, from: 'R', names: [{ key: 'C', reach: 'spec' }], facts: {} },
+        { id: 'B', parent: 'P', order: 1, from: 'M', names: [{ key: 'B', reach: 'spec' }], facts: {} },
+      ],
+    },
+    {
+      nodes: [
+        { id: 'tP', parent: null, order: 0, from: null, parts: {} },
+        { id: 'tA', parent: 'tP', order: 0, from: null, parts: {} },
+        { id: 'tM', parent: null, order: 1, from: null, parts: {} },
+        { id: 'tR', parent: null, order: 2, from: null, parts: {} },
+        { id: 'tC', parent: 'tA', order: 0, from: 'tR', parts: {} },
+      ],
+      complete: true,
+    },
+    [[
+      ['P', '', '=tP', ''],
+      ['A', '', '=tA', ''],
+      ['M', '', '=tM', ''],
+      ['R', '', '=tR', ''],
+    ]],
+    { records: [], claims: [], written: [] },
+  );
+  assert.equal(res.faults.filter(f => f.kind === 'cyclic-derivation').length, 0);
+  assert.deepEqual(res.plan.pairs.find(([s]) => s === 'C'), ['C', 'tC', 'derived']);
+});
+
+test('REGRESSION comp reach: component-level pass flattens wrappers while type-level pass stays suppressed; comp writes diverge from master defaults', async () => {
+  const { reconcile } = await import('./reconcile.mjs');
+  const res = reconcile(
+    {
+      nodes: [
+        { id: 'M', parent: null, order: 0, from: null, names: [{ key: 'kM', reach: 'spec' }], facts: {} },
+        { id: 'I', parent: null, order: 1, from: 'M', names: [{ key: 'kI', reach: 'spec' }], facts: {} },
+        { id: 'I/wrap', parent: 'I', order: 0, from: null, names: [{ key: 'kI/wrap', reach: 'spec' }, { key: 'kComp/w', reach: 'comp' }, { key: 'FRAME', reach: 'gen' }], facts: {} },
+        { id: 'I/wrap/leaf', parent: 'I/wrap', order: 0, from: null, names: [{ key: 'kI/leaf', reach: 'spec' }], facts: {} },
+        { id: 'I/lbl', parent: 'I', order: 1, from: 'M', names: [{ key: 'kI/lbl', reach: 'spec' }, { key: 'kComp/lbl', reach: 'comp' }, { key: 'TEXT', reach: 'gen' }], facts: { text: { set: 'VarB', inherited: true }, size: { set: 14, inherited: true } } },
+        { id: 'Free', parent: null, order: 2, from: null, names: [{ key: 'kFree', reach: 'spec' }, { key: 'FRAME', reach: 'gen' }], facts: {} },
+      ],
+    },
+    {
+      nodes: [
+        { id: 'tM', parent: null, order: 0, from: null, parts: {} },
+        { id: 'tM/lbl', parent: 'tM', order: 0, from: null, parts: { txt: 'tM/lbl#txt' } },
+        { id: 'tI', parent: null, order: 1, from: 'tM', parts: {} },
+        { id: 'tI/lbl', parent: 'tI', order: 0, from: 'tM/lbl', parts: { txt: 'tI/lbl#txt' } },
+      ],
+      complete: true,
+    },
+    [[
+      ['kM', '', '=tM', ''],
+      ['kI', '', '=tI', ''],
+      ['kI/lbl', '', '=tI/lbl', ''],
+      ['kComp/w', '', 'pass', ''],
+      ['FRAME', '', 'pass', ''],
+      ['kComp/lbl', 'text', './txt', 'm_text'],
+      ['TEXT', 'size', './txt', 'm_fontSize'],
+    ]],
+    { records: [['I', 'tI']], claims: [], written: [] },
+  );
+  assert.ok(res.suppressed.some(s => s.kind === 'gen-spec-only' && s.source === 'Free'), 'type-level FRAME pass stays suppressed');
+  assert.ok(!res.suppressed.some(s => s.kind === 'gen-spec-only' && s.source === 'I/wrap' && s.rank[0] === 1), 'component-level pass must be honored');
+  assert.ok(res.plan.creates.some(c => c.seed === 'I/wrap/leaf' && c.parent?.node === 'tI'), 'flattened child places directly under owning instance');
+  assert.deepEqual(res.plan.puts, [{ target: { node: 'tI/lbl#txt' }, attr: 'm_text', v: 'VarB', by: [['I/lbl', 'text']] }]);
+  assert.ok(res.suppressed.some(s => s.kind === 'inherited' && s.source === 'I/lbl' && s.tattr === 'm_fontSize'));
+});
+
+test('REGRESSION lowering: artboard SYMBOL instantiates prefab, descendant src:* writes child, and masterCell divergence overrides inherited flag', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'f2u-sym-src-'));
+  try {
+    const proj = path.join(dir, 'proj');
+    const work = path.join(dir, 'work');
+    fs.mkdirSync(path.join(proj, 'Assets'), { recursive: true });
+    fs.mkdirSync(work, { recursive: true });
+
+    const btnGuid = 'a'.repeat(32);
+    const screenGuid = 'b'.repeat(32);
+    const tmpGuid = 'c'.repeat(32);
+    const at0 = { m00: 1, m01: 0, m02: 0, m10: 0, m11: 1, m12: 0 };
+
+    fs.writeFileSync(path.join(proj, 'Assets', 'Btn.prefab'), [
+      '%YAML 1.1', '%TAG !u! tag:unity3d.com,2011:',
+      '--- !u!1 &100', 'GameObject:', '  m_Name: Btn', '  m_Component:', '  - component: {fileID: 101}',
+      '--- !u!224 &101', 'RectTransform:', '  m_GameObject: {fileID: 100}', '  m_Father: {fileID: 0}', '  m_Children:', '  - {fileID: 201}',
+      '--- !u!1 &200', 'GameObject:', '  m_Name: Lbl', '  m_Component:', '  - component: {fileID: 201}', '  - component: {fileID: 202}',
+      '--- !u!224 &201', 'RectTransform:', '  m_GameObject: {fileID: 200}', '  m_Father: {fileID: 101}', '  m_Children: []',
+      '--- !u!114 &202', 'MonoBehaviour:', '  m_GameObject: {fileID: 200}', `  m_Script: {fileID: 11500000, guid: ${tmpGuid}, type: 3}`, '  m_text: Default',
+    ].join('\n') + '\n');
+    fs.writeFileSync(path.join(proj, 'Assets', 'Btn.prefab.meta'), `fileFormatVersion: 2\nguid: ${btnGuid}\n`);
+
+    const fInst = '555';
+    const instRt = fold([fInst, '101']);
+    fs.writeFileSync(path.join(proj, 'Assets', 'Screen.prefab'), [
+      '%YAML 1.1', '%TAG !u! tag:unity3d.com,2011:',
+      '--- !u!1 &500', 'GameObject:', '  m_Name: Screen', '  m_Component:', '  - component: {fileID: 501}',
+      '--- !u!224 &501', 'RectTransform:', '  m_GameObject: {fileID: 500}', '  m_Father: {fileID: 0}', '  m_Children:', `  - {fileID: ${instRt}}`,
+      `--- !u!1001 &${fInst}`, 'PrefabInstance:', `  m_SourcePrefab: {fileID: 100100000, guid: ${btnGuid}, type: 3}`,
+      '  m_Modification:', '    m_TransformParent: {fileID: 501}', '    m_Modifications: []',
+      `--- !u!224 &${instRt} stripped`, 'RectTransform:', `  m_CorrespondingSourceObject: {fileID: 101, guid: ${btnGuid}, type: 3}`, `  m_PrefabInstance: {fileID: ${fInst}}`,
+    ].join('\n') + '\n');
+    fs.writeFileSync(path.join(proj, 'Assets', 'Screen.prefab.meta'), `fileFormatVersion: 2\nguid: ${screenGuid}\n`);
+
+    const symGid = `GlobalObjectId_V1-1-${btnGuid}-100-0`;
+    const symLblGoGid = `GlobalObjectId_V1-1-${btnGuid}-200-0`;
+    const lblTmpGid = `GlobalObjectId_V1-1-${btnGuid}-202-0`;
+    const screenGoGid = `GlobalObjectId_V1-1-${screenGuid}-500-0`;
+    const instGoGid = `GlobalObjectId_V1-1-${screenGuid}-${fold([fInst, '100'])}-0`;
+    const instLblGoGid = `GlobalObjectId_V1-1-${screenGuid}-${fold([fInst, '200'])}-0`;
+    const instTmpGid = `GlobalObjectId_V1-1-${screenGuid}-${fold([fInst, '202'])}-0`;
+
+    const docPath = path.join(dir, 'design.json');
+    fs.writeFileSync(docPath, JSON.stringify({
+      _origin: { fileKey: 'SYM' },
+      components: {
+        '9:0': { key: 'btnTok', name: 'Btn', remote: false },
+        '10:0': { key: 'outerTok', name: 'Outer', remote: false },
+      },
+      document: {
+        id: '0:0', type: 'DOCUMENT', name: 'Doc', children: [
+          {
+            id: '0:1', type: 'CANVAS', name: 'Page', children: [{
+              id: '1:0', type: 'FRAME', name: 'Screen', visible: true, size: { x: 200, y: 100 }, transform: at0,
+              children: [
+                {
+                  id: '9:0', type: 'COMPONENT', name: 'TitleMaster', componentKey: 'btnTok', visible: true, size: { x: 80, y: 30 }, transform: at0,
+                  children: [{
+                    id: '9:1', type: 'TEXT', name: 'Title', visible: true, size: { x: 80, y: 30 }, transform: at0,
+                    textData: { characters: 'PlacedTitle' }, fontSize: 16,
+                  }],
+                },
+                {
+                  id: '1:2', type: 'INSTANCE', name: 'UseOuter', componentId: '10:0', visible: true, size: { x: 80, y: 30 }, transform: at0,
+                  children: [{
+                    id: 'I1:2;10:1', type: 'TEXT', name: 'Lbl', visible: true, size: { x: 80, y: 30 }, transform: at0,
+                    textData: { characters: 'InMaster' }, fontSize: 16,
+                    provenance: { hasProvenance: true, propFields: [], overriddenFields: [], derivedFields: [] },
+                  }],
+                },
+              ],
+            }],
+          },
+          {
+            id: '0:2', type: 'CANVAS', name: 'Libs', internalOnly: true, children: [{
+              id: '10:0', type: 'COMPONENT', name: 'Outer', componentKey: 'outerTok', visible: true, size: { x: 80, y: 30 }, transform: at0,
+              children: [{
+                id: '10:1', type: 'TEXT', name: 'Lbl', visible: true, size: { x: 80, y: 30 }, transform: at0,
+                textData: { characters: 'MasterTxt' }, fontSize: 16,
+              }],
+            }],
+          },
+        ],
+      },
+    }));
+
+    const pairs = [[
+      ['SYM;1:0', '', screenGoGid, ''],
+      ['SYM;1:2', '', instGoGid, ''],
+      ['btnTok', '', symGid, ''],
+      ['btnTok/9:1', 'textData.characters', lblTmpGid, 'm_text'],
+      ['outerTok', '', symGid, ''],
+      ['outerTok', 'name', symLblGoGid, 'm_Name'],
+      ['outerTok/10:1', '', symLblGoGid, ''],
+      ['outerTok/10:1', 'textData.characters', lblTmpGid, 'm_text'],
+    ]];
+
+    const addAns = dispatch({ command: 'add', project: proj, work, docs: [docPath], pairs, records: [['SYM;1:0', '', screenGoGid, '']], doc: 0, node: '9:0', into: screenGoGid });
+    assert.equal(addAns.ok, true, addAns.error);
+    const placedEntry = addAns.added.find(a => a.key === 'SYM;9:0');
+    assert.equal(placedEntry?.template, btnGuid, 'artboard-placed COMPONENT/SYMBOL instantiates bound Prefab rather than pairing asset directly');
+
+    const syncAns = dispatch({ command: 'sync', project: proj, work, docs: [docPath], pairs, records: [['SYM;1:0', '', screenGoGid, ''], ['SYM;1:2', '', instGoGid, '']], doc: 0 });
+    assert.equal(syncAns.ok, true, syncAns.error);
+    assert.equal(syncAns.faults.filter(f => f.source?.startsWith('SYM;9:')).length, 0, 'placed SYMBOL descendants incur zero unowned/missing faults');
+    assert.ok(syncAns.ops.some(op => op.kind === 'set-mod' && op.target === instLblGoGid && op.property === 'm_Name' && op.value === 'UseOuter'),
+      'descendant src:* rule on root key writes to child GO inside owned prefab instance');
+    assert.ok(syncAns.ops.some(op => op.kind === 'set-mod' && op.target === instTmpGid && op.property === 'm_text' && op.value?.characters === 'InMaster'),
+      'masterCells divergence overrides inherited flag and writes child TMP inside owned prefab instance');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('REGRESSION builtin fixes: nested slot from chain, transitive 2-level prefab src:*, and pass transform composition', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'f2u-builtin3-'));
+  try {
+    const proj = path.join(dir, 'proj');
+    const work = path.join(dir, 'work');
+    fs.mkdirSync(path.join(proj, 'Assets'), { recursive: true });
+    fs.mkdirSync(work, { recursive: true });
+
+    const leafGuid = '1'.repeat(32);
+    const midGuid = '2'.repeat(32);
+    const outerGuid = '3'.repeat(32);
+    const pageGuid = '4'.repeat(32);
+    const tmpGuid = '5'.repeat(32);
+    const at = (x, y) => ({ m00: 1, m01: 0, m02: x, m10: 0, m11: 1, m12: y });
+
+    // Leaf.prefab: root GO 100 (Rect 101, TMP 102)
+    fs.writeFileSync(path.join(proj, 'Assets', 'Leaf.prefab'), [
+      '%YAML 1.1', '%TAG !u! tag:unity3d.com,2011:',
+      '--- !u!1 &100', 'GameObject:', '  m_Name: Leaf', '  m_Component:', '  - component: {fileID: 101}', '  - component: {fileID: 102}',
+      '--- !u!224 &101', 'RectTransform:', '  m_GameObject: {fileID: 100}', '  m_Father: {fileID: 0}', '  m_Children: []',
+      '--- !u!114 &102', 'MonoBehaviour:', '  m_GameObject: {fileID: 100}', `  m_Script: {fileID: 11500000, guid: ${tmpGuid}, type: 3}`, '  m_text: Init',
+    ].join('\n') + '\n');
+    fs.writeFileSync(path.join(proj, 'Assets', 'Leaf.prefab.meta'), `fileFormatVersion: 2\nguid: ${leafGuid}\n`);
+
+    // Mid.prefab: root 200 -> nested PrefabInstance 501 (Leaf.prefab)
+    const fMid = '501';
+    const midLeafGo = fold([fMid, '100']);
+    const midLeafRt = fold([fMid, '101']);
+    const midLeafTmp = fold([fMid, '102']);
+    fs.writeFileSync(path.join(proj, 'Assets', 'Mid.prefab'), [
+      '%YAML 1.1', '%TAG !u! tag:unity3d.com,2011:',
+      '--- !u!1 &200', 'GameObject:', '  m_Name: Mid', '  m_Component:', '  - component: {fileID: 201}',
+      '--- !u!224 &201', 'RectTransform:', '  m_GameObject: {fileID: 200}', '  m_Father: {fileID: 0}', '  m_Children:', `  - {fileID: ${midLeafRt}}`,
+      `--- !u!1001 &${fMid}`, 'PrefabInstance:', `  m_SourcePrefab: {fileID: 100100000, guid: ${leafGuid}, type: 3}`,
+      '  m_Modification:', '    m_TransformParent: {fileID: 201}', '    m_Modifications: []',
+      `--- !u!224 &${midLeafRt} stripped`, 'RectTransform:', `  m_CorrespondingSourceObject: {fileID: 101, guid: ${leafGuid}, type: 3}`, `  m_PrefabInstance: {fileID: ${fMid}}`,
+    ].join('\n') + '\n');
+    fs.writeFileSync(path.join(proj, 'Assets', 'Mid.prefab.meta'), `fileFormatVersion: 2\nguid: ${midGuid}\n`);
+
+    // Outer.prefab: root 300 -> Lbl GO 310 (TMP 312) + Box GO 320
+    fs.writeFileSync(path.join(proj, 'Assets', 'Outer.prefab'), [
+      '%YAML 1.1', '%TAG !u! tag:unity3d.com,2011:',
+      '--- !u!1 &300', 'GameObject:', '  m_Name: Outer', '  m_Component:', '  - component: {fileID: 301}',
+      '--- !u!224 &301', 'RectTransform:', '  m_GameObject: {fileID: 300}', '  m_Father: {fileID: 0}', '  m_Children:', '  - {fileID: 311}', '  - {fileID: 321}',
+      '--- !u!1 &310', 'GameObject:', '  m_Name: SlotLbl', '  m_Component:', '  - component: {fileID: 311}', '  - component: {fileID: 312}',
+      '--- !u!224 &311', 'RectTransform:', '  m_GameObject: {fileID: 310}', '  m_Father: {fileID: 301}', '  m_Children: []',
+      '--- !u!114 &312', 'MonoBehaviour:', '  m_GameObject: {fileID: 310}', `  m_Script: {fileID: 11500000, guid: ${tmpGuid}, type: 3}`, '  m_text: SlotDef',
+      '--- !u!1 &320', 'GameObject:', '  m_Name: SlotBox', '  m_Component:', '  - component: {fileID: 321}',
+      '--- !u!224 &321', 'RectTransform:', '  m_GameObject: {fileID: 320}', '  m_Father: {fileID: 301}', '  m_Children: []',
+    ].join('\n') + '\n');
+    fs.writeFileSync(path.join(proj, 'Assets', 'Outer.prefab.meta'), `fileFormatVersion: 2\nguid: ${outerGuid}\n`);
+
+    // Page.prefab: root 400 -> PrefabInstance 601 (Mid.prefab) + PrefabInstance 701 (Outer.prefab)
+    const fP1 = '601';
+    const fP2 = '701';
+    const pageMidRt = fold([fP1, '201']);
+    const pageLeafGo = fold([fP1, midLeafGo]);
+    const pageLeafTmp = fold([fP1, midLeafTmp]);
+    const pageOuterGo = fold([fP2, '300']);
+    const pageOuterRt = fold([fP2, '301']);
+    const pageSlotTmp = fold([fP2, '312']);
+    const pageBoxGo = fold([fP2, '320']);
+    const pageBoxRt = fold([fP2, '321']);
+    const fLeafInPage = '801';
+    const pageGenLeafGo = fold([fLeafInPage, '100']);
+    const pageGenLeafRt = fold([fLeafInPage, '101']);
+    fs.writeFileSync(path.join(proj, 'Assets', 'Page.prefab'), [
+      '%YAML 1.1', '%TAG !u! tag:unity3d.com,2011:',
+      '--- !u!1 &400', 'GameObject:', '  m_Name: Page', '  m_Component:', '  - component: {fileID: 401}',
+      '--- !u!224 &401', 'RectTransform:', '  m_GameObject: {fileID: 400}', '  m_Father: {fileID: 0}', '  m_Children:', `  - {fileID: ${pageMidRt}}`, `  - {fileID: ${pageOuterRt}}`,
+      `--- !u!1001 &${fP1}`, 'PrefabInstance:', `  m_SourcePrefab: {fileID: 100100000, guid: ${midGuid}, type: 3}`,
+      '  m_Modification:', '    m_TransformParent: {fileID: 401}', '    m_Modifications: []',
+      `--- !u!224 &${pageMidRt} stripped`, 'RectTransform:', `  m_CorrespondingSourceObject: {fileID: 201, guid: ${midGuid}, type: 3}`, `  m_PrefabInstance: {fileID: ${fP1}}`,
+      `--- !u!1001 &${fP2}`, 'PrefabInstance:', `  m_SourcePrefab: {fileID: 100100000, guid: ${outerGuid}, type: 3}`,
+      '  m_Modification:', '    m_TransformParent: {fileID: 401}', '    m_Modifications: []',
+      `--- !u!224 &${pageOuterRt} stripped`, 'RectTransform:', `  m_CorrespondingSourceObject: {fileID: 301, guid: ${outerGuid}, type: 3}`, `  m_PrefabInstance: {fileID: ${fP2}}`,
+      `--- !u!1001 &${fLeafInPage}`, 'PrefabInstance:', `  m_SourcePrefab: {fileID: 100100000, guid: ${leafGuid}, type: 3}`,
+      '  m_Modification:', `    m_TransformParent: {fileID: ${pageBoxRt}}`, '    m_Modifications: []',
+      `--- !u!224 &${pageGenLeafRt} stripped`, 'RectTransform:', `  m_CorrespondingSourceObject: {fileID: 101, guid: ${leafGuid}, type: 3}`, `  m_PrefabInstance: {fileID: ${fLeafInPage}}`,
+      `--- !u!224 &${pageBoxRt} stripped`, 'RectTransform:', `  m_CorrespondingSourceObject: {fileID: 321, guid: ${outerGuid}, type: 3}`, `  m_PrefabInstance: {fileID: ${fP2}}`, '  m_Children:', `  - {fileID: ${pageGenLeafRt}}`,
+    ].join('\n') + '\n');
+    fs.writeFileSync(path.join(proj, 'Assets', 'Page.prefab.meta'), `fileFormatVersion: 2\nguid: ${pageGuid}\n`);
+
+    const docPath = path.join(dir, 'design.json');
+    fs.writeFileSync(docPath, JSON.stringify({
+      _origin: { fileKey: 'B3' },
+      components: {
+        '9:0': { key: 'leafTok', name: 'Leaf', remote: false },
+        '9:10': { key: 'midTok', name: 'Mid', remote: false },
+        '9:20': { key: 'wrapTok', name: 'Wrap', remote: false },
+        '9:30': { key: 'outerTok', name: 'Outer', remote: false },
+      },
+      document: {
+        id: '0:0', type: 'DOCUMENT', name: 'Doc', children: [
+          {
+            id: '0:1', type: 'CANVAS', name: 'Page', children: [{
+              id: '1:0', type: 'FRAME', name: 'Page', visible: true, size: { x: 800, y: 600 }, transform: at(0, 0),
+              children: [
+                {
+                  id: '1:1', type: 'INSTANCE', name: 'MidInst', componentId: '9:10', visible: true, size: { x: 100, y: 40 }, transform: at(0, 0),
+                  children: [{
+                    id: 'I1:1;9:11', type: 'INSTANCE', name: 'RenamedLeaf', componentId: '9:0', visible: true, size: { x: 80, y: 30 }, transform: at(0, 0),
+                    provenance: { hasProvenance: true, propFields: [], overriddenFields: ['name'], derivedFields: [] },
+                  }],
+                },
+                {
+                  id: '1:2', type: 'INSTANCE', name: 'OuterInst', componentId: '9:30', visible: true, size: { x: 300, y: 120 }, transform: at(0, 0),
+                  children: [
+                    {
+                      id: 'I1:2;9:31', type: 'INSTANCE', name: 'InnerSlot', componentId: '9:0', visible: true, size: { x: 120, y: 30 }, transform: at(0, 0),
+                      children: [{
+                        id: 'I1:2;9:31;9:1', type: 'TEXT', name: 'Val', visible: true, size: { x: 120, y: 30 }, transform: at(0, 0),
+                        textData: { characters: 'NestedVal' }, fontSize: 18,
+                        provenance: { hasProvenance: true, propFields: [], overriddenFields: ['textData.characters'], derivedFields: [] },
+                      }],
+                    },
+                    {
+                      id: 'I1:2;9:32', type: 'FRAME', name: 'SlotBox', visible: true, size: { x: 200, y: 80 }, transform: at(0, 0),
+                      children: [{
+                        id: 'I1:2;9:32;9:20', type: 'INSTANCE', name: 'Wrap', componentId: '9:20', visible: true, size: { x: 40, y: 40 }, transform: at(15, 25),
+                        children: [{
+                          id: 'I1:2;9:32;9:20;9:21', type: 'INSTANCE', name: 'LeafInWrap', componentId: '9:0', visible: true, size: { x: 40, y: 40 }, transform: at(5, 7),
+                          provenance: { hasProvenance: true, propFields: [], overriddenFields: [], derivedFields: [] },
+                        }],
+                      }],
+                    },
+                  ],
+                },
+              ],
+            }],
+          },
+          {
+            id: '0:2', type: 'CANVAS', name: 'Libs', internalOnly: true, children: [
+              { id: '9:0', type: 'COMPONENT', name: 'Leaf', componentKey: 'leafTok', visible: true, size: { x: 80, y: 30 }, transform: at(0, 0), children: [{ id: '9:1', type: 'TEXT', name: 'Val', visible: true, size: { x: 80, y: 30 }, transform: at(0, 0), textData: { characters: 'Init' }, fontSize: 16 }] },
+              { id: '9:10', type: 'COMPONENT', name: 'Mid', componentKey: 'midTok', visible: true, size: { x: 100, y: 40 }, transform: at(0, 0), children: [{ id: '9:11', type: 'INSTANCE', name: 'LeafChild', componentId: '9:0', visible: true, size: { x: 80, y: 30 }, transform: at(0, 0) }] },
+              { id: '9:20', type: 'COMPONENT', name: 'Wrap', componentKey: 'wrapTok', visible: true, size: { x: 40, y: 40 }, transform: at(0, 0), children: [{ id: '9:21', type: 'INSTANCE', name: 'LeafInWrap', componentId: '9:0', visible: true, size: { x: 40, y: 40 }, transform: at(0, 0) }] },
+              { id: '9:30', type: 'COMPONENT', name: 'Outer', componentKey: 'outerTok', visible: true, size: { x: 300, y: 120 }, transform: at(0, 0), children: [{ id: '9:31', type: 'INSTANCE', name: 'InnerSlot', componentId: '9:0', visible: true, size: { x: 120, y: 30 }, transform: at(0, 0) }, { id: '9:32', type: 'FRAME', name: 'SlotBox', visible: true, size: { x: 200, y: 80 }, transform: at(0, 0) }] },
+            ],
+          },
+        ],
+      },
+    }));
+
+    const pageGoGid = `GlobalObjectId_V1-1-${pageGuid}-400-0`;
+    const midRootGid = `GlobalObjectId_V1-1-${midGuid}-200-0`;
+    const midSubLeafGid = `GlobalObjectId_V1-1-${midGuid}-${midLeafGo}-0`;
+    const pageMidGid = `GlobalObjectId_V1-1-${pageGuid}-${fold([fP1, '200'])}-0`;
+    const pageGenLeafRtGid = `GlobalObjectId_V1-1-${pageGuid}-${pageGenLeafRt}-0`;
+    const outerGoGid = `GlobalObjectId_V1-1-${outerGuid}-300-0`;
+    const outerSlotGoGid = `GlobalObjectId_V1-1-${outerGuid}-310-0`;
+    const outerSlotTmpGid = `GlobalObjectId_V1-1-${outerGuid}-312-0`;
+    const outerBoxGoGid = `GlobalObjectId_V1-1-${outerGuid}-320-0`;
+    const leafGoGid = `GlobalObjectId_V1-1-${leafGuid}-100-0`;
+    const leafRtGid = `GlobalObjectId_V1-1-${leafGuid}-101-0`;
+    const leafTmpGid = `GlobalObjectId_V1-1-${leafGuid}-102-0`;
+
+    const pairs = [[
+      ['B3;1:0', '', pageGoGid, ''],
+      ['midTok', '', midRootGid, ''],
+      ['midTok/9:11', '', midSubLeafGid, ''],
+      ['leafTok', '', leafGoGid, ''],
+      ['leafTok', 'name', leafGoGid, 'm_Name'],
+      ['leafTok', 'transform.m02', leafRtGid, 'm_AnchoredPosition.x'],
+      ['leafTok', 'transform.m12', leafRtGid, 'm_AnchoredPosition.y'],
+      ['outerTok', '', outerGoGid, ''],
+      ['outerTok/9:31', '', 'pass', ''],
+      ['outerTok/9:31;9:1', '', outerSlotGoGid, ''],
+      ['outerTok/9:31;9:1', 'textData.characters', outerSlotTmpGid, 'm_text'],
+      ['outerTok/9:32', '', outerBoxGoGid, ''],
+      ['wrapTok', '', 'pass', ''],
+      ['outerTok/9:32;9:20', '', 'pass', ''],
+    ]];
+
+    const records = [
+      ['B3;1:0', '', pageGoGid, ''],
+      ['B3;1:1', '', pageMidGid, ''],
+      ['B3;1:1;9:11', '', `GlobalObjectId_V1-1-${pageGuid}-${pageLeafGo}-0`, ''],
+      ['B3;1:2', '', `GlobalObjectId_V1-1-${pageGuid}-${pageOuterGo}-0`, ''],
+      ['B3;1:2;9:32', '', `GlobalObjectId_V1-1-${pageGuid}-${pageBoxGo}-0`, ''],
+      ['B3;1:2;9:32;9:20;9:21', '', `GlobalObjectId_V1-1-${pageGuid}-${pageGenLeafGo}-0`, ''],
+    ];
+
+    const syncAns = dispatch({ command: 'sync', project: proj, work, docs: [docPath], pairs, records, doc: 0 });
+    assert.equal(syncAns.ok, true, syncAns.error);
+    assert.equal(syncAns.faults.filter(f => f.kind === 'missing-part').length, 0, '2-level nested Prefab resolves transitive src:* without missing-part');
+    assert.ok(syncAns.ops.some(op => op.target === `GlobalObjectId_V1-1-${pageGuid}-${pageLeafGo}-0` && op.property === 'm_Name' && op.value === 'RenamedLeaf'),
+      'transitive src:* resolves leaf GO component across 2 nested PrefabInstances');
+    assert.ok(syncAns.ops.some(op => op.target === `GlobalObjectId_V1-1-${pageGuid}-${pageSlotTmp}-0` && op.property === 'm_text' && op.value?.characters === 'NestedVal'),
+      'nested component slot from chain pairs inner text and emits outer slot m_text');
+    const xOp = syncAns.ops.find(op => op.target === pageGenLeafRtGid && op.property === 'm_AnchoredPosition.x');
+    const yOp = syncAns.ops.find(op => op.target === pageGenLeafRtGid && op.property === 'm_AnchoredPosition.y');
+    assert.equal(xOp?.value, 20, 'pass ancestor transform.m02 composes (15 + 5 = 20) on Sync');
+    assert.equal(yOp?.value, 32, 'pass ancestor transform.m12 composes (25 + 7 = 32) on Sync');
+    assert.deepEqual(xOp?.box, [200, 80], 'frameOf resolves effective parent SlotBox box size [200, 80] on folded PrefabInstance RectTransform');
+    assert.deepEqual(xOp?.frame, { parent: [200, 80], self: [40, 40] }, 'm_AnchoredPosition emits unified frame { parent, self }');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('REGRESSION builtin v3: artboard SYMBOL transform is own and derivedSlotMasterOf honors inherited guard', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'f2u-builtin-v3-'));
+  try {
+    const proj = path.join(dir, 'proj');
+    const work = path.join(dir, 'work');
+    fs.mkdirSync(path.join(proj, 'Assets'), { recursive: true });
+    fs.mkdirSync(work, { recursive: true });
+
+    const tmpGuid = '5'.repeat(32);
+    const outerGuid = '6'.repeat(32);
+    const artSymGuid = '7'.repeat(32);
+    const pageGuid = '8'.repeat(32);
+    const at = (x, y) => ({ m00: 1, m01: 0, m02: x, m10: 0, m11: 1, m12: y });
+
+    fs.writeFileSync(path.join(proj, 'Assets', 'ArtSym.prefab'), [
+      '%YAML 1.1', '%TAG !u! tag:unity3d.com,2011:',
+      '--- !u!1 &100', 'GameObject:', '  m_Name: ArtSym', '  m_Component:', '  - component: {fileID: 101}',
+      '--- !u!224 &101', 'RectTransform:', '  m_GameObject: {fileID: 100}', '  m_Father: {fileID: 0}', '  m_Children: []',
+    ].join('\n') + '\n');
+    fs.writeFileSync(path.join(proj, 'Assets', 'ArtSym.prefab.meta'), `fileFormatVersion: 2\nguid: ${artSymGuid}\n`);
+
+    fs.writeFileSync(path.join(proj, 'Assets', 'Outer.prefab'), [
+      '%YAML 1.1', '%TAG !u! tag:unity3d.com,2011:',
+      '--- !u!1 &300', 'GameObject:', '  m_Name: Outer', '  m_Component:', '  - component: {fileID: 301}',
+      '--- !u!224 &301', 'RectTransform:', '  m_GameObject: {fileID: 300}', '  m_Father: {fileID: 0}', '  m_Children:', '  - {fileID: 311}',
+      '--- !u!1 &310', 'GameObject:', '  m_Name: SlotLbl', '  m_Component:', '  - component: {fileID: 311}', '  - component: {fileID: 312}',
+      '--- !u!224 &311', 'RectTransform:', '  m_GameObject: {fileID: 310}', '  m_Father: {fileID: 301}', '  m_Children: []',
+      '--- !u!114 &312', 'MonoBehaviour:', '  m_GameObject: {fileID: 310}', `  m_Script: {fileID: 11500000, guid: ${tmpGuid}, type: 3}`, '  m_text: SlotDef',
+    ].join('\n') + '\n');
+    fs.writeFileSync(path.join(proj, 'Assets', 'Outer.prefab.meta'), `fileFormatVersion: 2\nguid: ${outerGuid}\n`);
+
+    const fSym = '601';
+    const fOuter = '701';
+    const pSymGo = fold([fSym, '100']);
+    const pSymRt = fold([fSym, '101']);
+    const pOuterGo = fold([fOuter, '300']);
+    const pOuterRt = fold([fOuter, '301']);
+    const pSlotGo = fold([fOuter, '310']);
+    const pSlotRt = fold([fOuter, '311']);
+    const pSlotTmp = fold([fOuter, '312']);
+
+    fs.writeFileSync(path.join(proj, 'Assets', 'Page.prefab'), [
+      '%YAML 1.1', '%TAG !u! tag:unity3d.com,2011:',
+      '--- !u!1 &400', 'GameObject:', '  m_Name: Page', '  m_Component:', '  - component: {fileID: 401}',
+      '--- !u!224 &401', 'RectTransform:', '  m_GameObject: {fileID: 400}', '  m_Father: {fileID: 0}', '  m_Children:', `  - {fileID: ${pSymRt}}`, `  - {fileID: ${pOuterRt}}`,
+      `--- !u!1001 &${fSym}`, 'PrefabInstance:', `  m_SourcePrefab: {fileID: 100100000, guid: ${artSymGuid}, type: 3}`,
+      '  m_Modification:', '    m_TransformParent: {fileID: 401}', '    m_Modifications: []',
+      `--- !u!224 &${pSymRt} stripped`, 'RectTransform:', `  m_CorrespondingSourceObject: {fileID: 101, guid: ${artSymGuid}, type: 3}`, `  m_PrefabInstance: {fileID: ${fSym}}`,
+      `--- !u!1001 &${fOuter}`, 'PrefabInstance:', `  m_SourcePrefab: {fileID: 100100000, guid: ${outerGuid}, type: 3}`,
+      '  m_Modification:', '    m_TransformParent: {fileID: 401}', '    m_Modifications: []',
+      `--- !u!224 &${pOuterRt} stripped`, 'RectTransform:', `  m_CorrespondingSourceObject: {fileID: 301, guid: ${outerGuid}, type: 3}`, `  m_PrefabInstance: {fileID: ${fOuter}}`,
+    ].join('\n') + '\n');
+    fs.writeFileSync(path.join(proj, 'Assets', 'Page.prefab.meta'), `fileFormatVersion: 2\nguid: ${pageGuid}\n`);
+
+    const docPath = path.join(dir, 'design.json');
+    fs.writeFileSync(docPath, JSON.stringify({
+      _origin: { fileKey: 'B4' },
+      components: {
+        '9:0': { key: 'leafTok', name: 'Leaf', remote: false },
+        '9:30': { key: 'outerTok', name: 'Outer', remote: false },
+        '9:40': { key: 'artSymTok', name: 'ArtSym', remote: false },
+      },
+      document: {
+        id: '0:0', type: 'DOCUMENT', name: 'Doc', children: [
+          {
+            id: '0:1', type: 'CANVAS', name: 'Page', children: [{
+              id: '1:0', type: 'FRAME', name: 'Page', visible: true, size: { x: 800, y: 600 }, transform: at(0, 0),
+              children: [
+                { id: '9:40', type: 'SYMBOL', name: 'ArtSym', componentKey: 'artSymTok', visible: true, size: { x: 120, y: 40 }, transform: at(64, 94) },
+                {
+                  id: '1:2', type: 'INSTANCE', name: 'OuterInst', componentId: '9:30', visible: true, size: { x: 300, y: 120 }, transform: at(0, 0),
+                  children: [{
+                    id: 'I1:2;9:31', type: 'INSTANCE', name: 'InnerSlot', componentId: '9:0', visible: true, size: { x: 120, y: 30 }, transform: at(0, 0),
+                    children: [{
+                      id: 'I1:2;9:31;9:1', type: 'TEXT', name: 'Val', visible: true, size: { x: 120, y: 30 }, transform: at(10, 20),
+                      textData: { characters: 'NestedVal' }, fontSize: 18,
+                      provenance: { hasProvenance: true, propFields: [], overriddenFields: ['textData.characters'], derivedFields: [] },
+                    }],
+                  }],
+                },
+              ],
+            }],
+          },
+          {
+            id: '0:2', type: 'CANVAS', name: 'Libs', internalOnly: true, children: [
+              { id: '9:0', type: 'COMPONENT', name: 'Leaf', componentKey: 'leafTok', visible: true, size: { x: 80, y: 30 }, transform: at(0, 0), children: [{ id: '9:1', type: 'TEXT', name: 'Val', visible: true, size: { x: 80, y: 30 }, transform: at(10, 20), textData: { characters: 'Init' }, fontSize: 16 }] },
+              { id: '9:30', type: 'COMPONENT', name: 'Outer', componentKey: 'outerTok', visible: true, size: { x: 300, y: 120 }, transform: at(0, 0), children: [{ id: '9:31', type: 'INSTANCE', name: 'InnerSlot', componentId: '9:0', visible: true, size: { x: 120, y: 30 }, transform: at(0, 0) }] },
+            ],
+          },
+        ],
+      },
+    }));
+
+    const pairs = [
+      [
+        ['B4;1:0', '', `GlobalObjectId_V1-1-${pageGuid}-400-0`, ''],
+        ['artSymTok', '', `GlobalObjectId_V1-1-${artSymGuid}-100-0`, ''],
+        ['outerTok', '', `GlobalObjectId_V1-1-${outerGuid}-300-0`, ''],
+        ['outerTok/9:31', '', 'pass', ''],
+        ['outerTok/9:31;9:1', '', `GlobalObjectId_V1-1-${outerGuid}-310-0`, ''],
+        ['outerTok/9:31;9:1', 'textData.characters', `GlobalObjectId_V1-1-${outerGuid}-312-0`, 'm_text'],
+      ],
+      [
+        ['SYMBOL', 'transform.m02', 'type:224', 'm_AnchoredPosition.x'],
+        ['SYMBOL', 'transform.m12', 'type:224', 'm_AnchoredPosition.y'],
+        ['TEXT', 'transform.m02', 'type:224', 'm_AnchoredPosition.x'],
+        ['TEXT', 'name', 'type:1', 'm_Name'],
+      ],
+    ];
+    const records = [
+      ['B4;1:0', '', `GlobalObjectId_V1-1-${pageGuid}-400-0`, ''],
+      ['B4;9:40', '', `GlobalObjectId_V1-1-${pageGuid}-${pSymGo}-0`, ''],
+      ['B4;1:2', '', `GlobalObjectId_V1-1-${pageGuid}-${pOuterGo}-0`, ''],
+    ];
+
+    const syncAns = dispatch({ command: 'sync', project: proj, work, docs: [docPath], pairs, records, doc: 0 });
+    assert.equal(syncAns.ok, true, syncAns.error);
+
+    const symX = syncAns.ops.find(o => o.target === `GlobalObjectId_V1-1-${pageGuid}-${pSymRt}-0` && o.property === 'm_AnchoredPosition.x');
+    const symY = syncAns.ops.find(o => o.target === `GlobalObjectId_V1-1-${pageGuid}-${pSymRt}-0` && o.property === 'm_AnchoredPosition.y');
+    assert.equal(symX?.value, 64, 'artboard-placed SYMBOL emits own m_AnchoredPosition.x');
+    assert.equal(symY?.value, 94, 'artboard-placed SYMBOL emits own m_AnchoredPosition.y');
+    assert.deepEqual(symX?.frame?.self, [120, 40], 'artboard-placed SYMBOL emits Figma frame.self');
+
+    const slotText = syncAns.ops.find(o => o.target === `GlobalObjectId_V1-1-${pageGuid}-${pSlotTmp}-0` && o.property === 'm_text');
+    assert.equal(slotText?.value?.characters, 'NestedVal', 'overridden text on derivedSlotMasterOf still emits');
+    assert.equal(
+      syncAns.ops.some(o => o.target === `GlobalObjectId_V1-1-${pageGuid}-${pSlotRt}-0` && o.property === 'm_AnchoredPosition.x'),
+      false,
+      'inherited type:224 transform does not overwrite derivedSlotMasterOf prefab internal',
+    );
+    assert.equal(
+      syncAns.ops.some(o => o.target === `GlobalObjectId_V1-1-${pageGuid}-${pSlotGo}-0` && o.property === 'm_Name'),
+      false,
+      'inherited type:1 m_Name does not overwrite derivedSlotMasterOf prefab internal',
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('REGRESSION totality: 0-ary constant fields (=true/=false), derived preservation, and pre-part I-K1/unowned', () => {
+  // 1. parseRows validates =primitive and rejects invalid constant =nope
+  const good = parseRows([[['k', '=true', 'type:1', 'm_IsActive'], ['k', '=false', 'type:1', 'm_IsActive']]], { type: () => true });
+  assert.equal(good.faults.length, 0);
+  const bad = parseRows([[['k', '=nope', 'type:1', 'm_IsActive']]], { type: () => true });
+  assert.equal(bad.faults.length, 1);
+  assert.equal(bad.faults[0].kind, 'bad-row');
+
+  // 2. Derived preserved when unclaimed + pre-part inherited/unowned without missing-part + const rule
+  const sourceIR = {
+    nodes: [
+      { id: 'M', parent: null, order: 0, names: [{ key: 'm', reach: 'spec' }], facts: {} },
+      { id: 'MC', parent: 'M', order: 0, anchor: true, names: [{ key: 'mc', reach: 'spec' }, { key: 't', reach: 'gen' }], facts: {} },
+      { id: 'I', parent: null, from: 'M', order: 0, names: [{ key: 'i', reach: 'spec' }, { key: 't', reach: 'gen' }], facts: { sz: { set: 44, derived: true } } },
+      { id: 'IC', parent: 'I', from: 'MC', order: 0, names: [{ key: 'mc', reach: 'comp' }, { key: 't', reach: 'gen' }], facts: { sz: { set: 20, derived: true }, vis: { set: true, inherited: true } } },
+      { id: 'B', parent: null, order: 1, names: [{ key: 'b', reach: 'spec' }, { key: 't', reach: 'gen' }], facts: { vis: { set: true, inherited: true } } },
+    ],
+  };
+  const targetIR = {
+    nodes: [
+      { id: 'uM', parent: null, order: 0, parts: {} },
+      { id: 'uMC', parent: 'uM', from: null, order: 0, parts: { rt: 'uMC_rt' } },
+      { id: 'uI', parent: null, from: 'uM', order: 0, parts: { rt: 'uI_rt' } },
+      { id: 'uIC', parent: 'uI', from: 'uMC', order: 0, parts: { rt: 'uIC_rt' } },
+      { id: 'uB', parent: null, order: 0, parts: {} },
+    ],
+  };
+  const rules = [[
+    ['m', '', '=uM', ''],
+    ['mc', '', '=uMC', ''],
+    ['i', '', '=uI', ''],
+    ['b', '', '=uB', ''],
+    ['mc', '=true', '.', 'm_IsActive'],
+    ['mc', '=false', './rt', 'm_RaycastTarget'],
+    ['t', 'sz', './rt', 'm_Size'],
+    ['t', 'vis', './missingPart', 'm_Enabled'],
+  ]];
+  const res = reconcile(sourceIR, targetIR, rules, { records: [['I', 'uI']], written: [] });
+  assert.equal(res.faults.filter(f => f.kind === 'missing-part').length, 0, 'inherited/unowned ./missingPart filtered pre-part');
+  assert.ok(res.suppressed.some(s => s.kind === 'inherited' && s.source === 'IC' && s.tattr === 'm_Enabled'), 'inherited missing part suppressed as inherited');
+  assert.ok(res.suppressed.some(s => s.kind === 'unowned' && s.source === 'B' && s.tattr === 'm_Enabled'), 'unowned missing part suppressed as unowned');
+  assert.ok(res.plan.puts.some(p => p.target.node === 'uI_rt' && p.attr === 'm_Size' && p.v === 44), 'derived on Prefab root kept');
+  assert.ok(res.plan.puts.some(p => p.target.node === 'uIC_rt' && p.attr === 'm_Size' && p.v === 20), 'unclaimed derived on internal member preserved');
+  assert.ok(res.plan.puts.some(p => p.target.node === 'uIC' && p.attr === 'm_IsActive' && p.v === true), 'const =true rule emitted');
+  assert.ok(res.plan.puts.some(p => p.target.node === 'uIC_rt' && p.attr === 'm_RaycastTarget' && p.v === false), 'const =false rule emitted');
+  assert.equal(res.plan.puts.some(p => p.target.node === 'uMC' || p.target.node === 'uMC_rt'), false, 'anchor master emits no const puts');
+});
+
+test('REGRESSION axioms 1 & 2: nested INSTANCE transform compares against slotMaster and zero-delta derivedFields stay inherited', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'f2u-axioms12-'));
+  try {
+    const proj = path.join(dir, 'proj');
+    const work = path.join(dir, 'work');
+    fs.mkdirSync(path.join(proj, 'Assets'), { recursive: true });
+    fs.mkdirSync(work, { recursive: true });
+
+    const leafGuid = '1'.repeat(32);
+    const outerGuid = '2'.repeat(32);
+    const pageGuid = '3'.repeat(32);
+    const at = (x, y) => ({ m00: 1, m01: 0, m02: x, m10: 0, m11: 1, m12: y });
+    const mirrorFlip = x => ({ m00: -1, m01: 0, m02: x, m10: 0, m11: 1, m12: 48 });
+
+    fs.writeFileSync(path.join(proj, 'Assets', 'Leaf.prefab'), [
+      '%YAML 1.1', '%TAG !u! tag:unity3d.com,2011:',
+      '--- !u!1 &100', 'GameObject:', '  m_Name: Leaf', '  m_Component:', '  - component: {fileID: 101}',
+      '--- !u!224 &101', 'RectTransform:', '  m_GameObject: {fileID: 100}', '  m_Father: {fileID: 0}', '  m_Children: []',
+    ].join('\n') + '\n');
+    fs.writeFileSync(path.join(proj, 'Assets', 'Leaf.prefab.meta'), `fileFormatVersion: 2\nguid: ${leafGuid}\n`);
+
+    const slotGo = fold(['150', '100']);
+    const slotRt = fold(['150', '101']);
+    fs.writeFileSync(path.join(proj, 'Assets', 'Outer.prefab'), [
+      '%YAML 1.1', '%TAG !u! tag:unity3d.com,2011:',
+      '--- !u!1 &200', 'GameObject:', '  m_Name: Outer', '  m_Component:', '  - component: {fileID: 201}',
+      '--- !u!224 &201', 'RectTransform:', '  m_GameObject: {fileID: 200}', '  m_Father: {fileID: 0}', '  m_Children:', `  - {fileID: ${slotRt}}`, '  - {fileID: 211}', '  - {fileID: 216}',
+      `--- !u!1001 &150`, 'PrefabInstance:', `  m_SourcePrefab: {fileID: 100100000, guid: ${leafGuid}, type: 3}`,
+      '  m_Modification:', '    m_TransformParent: {fileID: 201}', '    m_Modifications: []',
+      `--- !u!224 &${slotRt} stripped`, 'RectTransform:', `  m_CorrespondingSourceObject: {fileID: 101, guid: ${leafGuid}, type: 3}`, '  m_PrefabInstance: {fileID: 150}',
+      '--- !u!1 &210', 'GameObject:', '  m_Name: Arrow', '  m_Component:', '  - component: {fileID: 211}',
+      '--- !u!224 &211', 'RectTransform:', '  m_GameObject: {fileID: 210}', '  m_Father: {fileID: 201}', '  m_Children: []',
+      '--- !u!1 &215', 'GameObject:', '  m_Name: LayoutWrapper', '  m_Component:', '  - component: {fileID: 216}',
+      '--- !u!224 &216', 'RectTransform:', '  m_GameObject: {fileID: 215}', '  m_Father: {fileID: 201}', '  m_Children:', '  - {fileID: 221}',
+      '--- !u!1 &220', 'GameObject:', '  m_Name: WrappedChild', '  m_Component:', '  - component: {fileID: 221}',
+      '--- !u!224 &221', 'RectTransform:', '  m_GameObject: {fileID: 220}', '  m_Father: {fileID: 216}', '  m_Children: []',
+    ].join('\n') + '\n');
+    fs.writeFileSync(path.join(proj, 'Assets', 'Outer.prefab.meta'), `fileFormatVersion: 2\nguid: ${outerGuid}\n`);
+
+    const fOuter = '501';
+    const pOuterGo = fold([fOuter, '200']);
+    const pOuterRt = fold([fOuter, '201']);
+    const pSlotGo = fold([fOuter, slotGo]);
+    const pSlotRt = fold([fOuter, slotRt]);
+    const pArrowGo = fold([fOuter, '210']);
+    const pArrowRt = fold([fOuter, '211']);
+    const pWrappedGo = fold([fOuter, '220']);
+    const pWrappedRt = fold([fOuter, '221']);
+    const fIndep = '502';
+    const pIndepGo = fold([fIndep, '100']);
+    const pIndepRt = fold([fIndep, '101']);
+
+    fs.writeFileSync(path.join(proj, 'Assets', 'Page.prefab'), [
+      '%YAML 1.1', '%TAG !u! tag:unity3d.com,2011:',
+      '--- !u!1 &300', 'GameObject:', '  m_Name: Page', '  m_Component:', '  - component: {fileID: 301}',
+      '--- !u!224 &301', 'RectTransform:', '  m_GameObject: {fileID: 300}', '  m_Father: {fileID: 0}', '  m_Children:', `  - {fileID: ${pOuterRt}}`, '  - {fileID: 311}',
+      `--- !u!1001 &${fOuter}`, 'PrefabInstance:', `  m_SourcePrefab: {fileID: 100100000, guid: ${outerGuid}, type: 3}`,
+      '  m_Modification:', '    m_TransformParent: {fileID: 301}', '    m_Modifications: []',
+      `--- !u!224 &${pOuterRt} stripped`, 'RectTransform:', `  m_CorrespondingSourceObject: {fileID: 201, guid: ${outerGuid}, type: 3}`, `  m_PrefabInstance: {fileID: ${fOuter}}`,
+      '--- !u!1 &310', 'GameObject:', '  m_Name: PlainHolder', '  m_Component:', '  - component: {fileID: 311}',
+      '--- !u!224 &311', 'RectTransform:', '  m_GameObject: {fileID: 310}', '  m_Father: {fileID: 301}', '  m_Children:', `  - {fileID: ${pIndepRt}}`,
+      `--- !u!1001 &${fIndep}`, 'PrefabInstance:', `  m_SourcePrefab: {fileID: 100100000, guid: ${leafGuid}, type: 3}`,
+      '  m_Modification:', '    m_TransformParent: {fileID: 311}', '    m_Modifications: []',
+      `--- !u!224 &${pIndepRt} stripped`, 'RectTransform:', `  m_CorrespondingSourceObject: {fileID: 101, guid: ${leafGuid}, type: 3}`, `  m_PrefabInstance: {fileID: ${fIndep}}`,
+    ].join('\n') + '\n');
+    fs.writeFileSync(path.join(proj, 'Assets', 'Page.prefab.meta'), `fileFormatVersion: 2\nguid: ${pageGuid}\n`);
+
+    const docPath = path.join(dir, 'design.json');
+    fs.writeFileSync(docPath, JSON.stringify({
+      _origin: { fileKey: 'AX12' },
+      components: {
+        '9:0': { key: 'leafTok', name: 'Leaf', remote: false },
+        '9:10': { key: 'outerTok', name: 'Outer', remote: false },
+        '9:20': { key: 'holderTok', name: 'Holder', remote: false },
+      },
+      document: {
+        id: '0:0', type: 'DOCUMENT', name: 'Doc', children: [
+          {
+            id: '0:1', type: 'CANVAS', name: 'Page', children: [{
+              id: '1:0', type: 'FRAME', name: 'Page', visible: true, size: { x: 800, y: 600 }, transform: at(0, 0),
+              children: [
+                {
+                  id: '1:1', type: 'INSTANCE', name: 'OuterInst', componentId: '9:10', visible: true, size: { x: 500, y: 120 }, transform: at(10, 20),
+                  children: [
+                    {
+                      id: 'I1:1;9:11', type: 'INSTANCE', name: 'NestedSlot', componentId: '9:0', visible: true, size: { x: 80, y: 30 }, transform: at(12, 34),
+                      provenance: { hasProvenance: true, propFields: [], overriddenFields: [], derivedFields: [] },
+                    },
+                    {
+                      id: 'I1:1;9:12', type: 'FRAME', name: 'Arrow', visible: true, size: { x: 24, y: 24 }, transform: mirrorFlip(425),
+                      provenance: { hasProvenance: true, propFields: [], overriddenFields: [], derivedFields: ['transform'] },
+                    },
+                    {
+                      id: 'I1:1;9:13', type: 'FRAME', name: 'WrappedChild', visible: true, size: { x: 24, y: 20 }, transform: at(707, 10),
+                      provenance: { hasProvenance: true, propFields: [], overriddenFields: [], derivedFields: ['transform'] },
+                    },
+                  ],
+                },
+                {
+                  id: '1:2', type: 'INSTANCE', name: 'PlainHolder', componentId: '9:20', visible: true, size: { x: 400, y: 200 }, transform: at(50, 60),
+                  children: [
+                    {
+                      id: 'I1:2;9:21', type: 'INSTANCE', name: 'IndepChild', componentId: '9:0', visible: false, size: { x: 80, y: 30 }, transform: at(77, 88),
+                      provenance: { hasProvenance: true, propFields: [], overriddenFields: [], derivedFields: [] },
+                    },
+                  ],
+                },
+              ],
+            }],
+          },
+          {
+            id: '0:2', type: 'CANVAS', name: 'Libs', internalOnly: true, children: [
+              { id: '9:0', type: 'COMPONENT', name: 'Leaf', componentKey: 'leafTok', visible: true, size: { x: 80, y: 30 }, transform: at(0, 0) },
+              {
+                id: '9:10', type: 'COMPONENT', name: 'Outer', componentKey: 'outerTok', visible: true, size: { x: 400, y: 120 }, transform: at(0, 0),
+                children: [
+                  { id: '9:11', type: 'INSTANCE', name: 'NestedSlot', componentId: '9:0', visible: true, size: { x: 80, y: 30 }, transform: at(12, 34) },
+                  { id: '9:12', type: 'FRAME', name: 'Arrow', visible: true, size: { x: 24, y: 24 }, transform: mirrorFlip(325) },
+                  { id: '9:13', type: 'FRAME', name: 'WrappedChild', visible: true, size: { x: 24, y: 20 }, transform: at(10, 10) },
+                ],
+              },
+              {
+                id: '9:20', type: 'COMPONENT', name: 'Holder', componentKey: 'holderTok', visible: true, size: { x: 400, y: 200 }, transform: at(0, 0),
+                children: [
+                  { id: '9:21', type: 'INSTANCE', name: 'IndepChild', componentId: '9:0', visible: false, size: { x: 80, y: 30 }, transform: at(77, 88) },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    }));
+
+    const pairs = [
+      [
+        ['AX12;1:0', '', `GlobalObjectId_V1-1-${pageGuid}-300-0`, ''],
+        ['leafTok', '', `GlobalObjectId_V1-1-${leafGuid}-100-0`, ''],
+        ['outerTok', '', `GlobalObjectId_V1-1-${outerGuid}-200-0`, ''],
+        ['outerTok/9:11', '', `GlobalObjectId_V1-1-${outerGuid}-${slotGo}-0`, ''],
+        ['outerTok/9:12', '', `GlobalObjectId_V1-1-${outerGuid}-210-0`, ''],
+        ['outerTok/9:13', '', `GlobalObjectId_V1-1-${outerGuid}-220-0`, ''],
+      ],
+      [
+        ['INSTANCE', 'transform.m02', 'type:224', 'm_AnchoredPosition.x'],
+        ['INSTANCE', 'transform.m12', 'type:224', 'm_AnchoredPosition.y'],
+        ['INSTANCE', 'visible', 'type:1', 'm_IsActive'],
+        ['FRAME', 'transform.m02', 'type:224', 'm_AnchoredPosition.x'],
+        ['FRAME', 'transform.m12', 'type:224', 'm_AnchoredPosition.y'],
+        ['FRAME', 'transform', 'type:224', 'm_LocalRotation'],
+        ['FRAME', 'transform', 'type:224', 'm_LocalScale.x'],
+      ],
+    ];
+    const records = [
+      ['AX12;1:0', '', `GlobalObjectId_V1-1-${pageGuid}-300-0`, ''],
+      ['AX12;1:1', '', `GlobalObjectId_V1-1-${pageGuid}-${pOuterGo}-0`, ''],
+      ['AX12;1:1;9:11', '', `GlobalObjectId_V1-1-${pageGuid}-${pSlotGo}-0`, ''],
+      ['AX12;1:1;9:12', '', `GlobalObjectId_V1-1-${pageGuid}-${pArrowGo}-0`, ''],
+      ['AX12;1:1;9:13', '', `GlobalObjectId_V1-1-${pageGuid}-${pWrappedGo}-0`, ''],
+      ['AX12;1:2', '', `GlobalObjectId_V1-1-${pageGuid}-310-0`, ''],
+      ['AX12;1:2;9:21', '', `GlobalObjectId_V1-1-${pageGuid}-${pIndepGo}-0`, ''],
+    ];
+
+    const writtenOverrides = [
+      ['AX12;1:1;9:13', `GlobalObjectId_V1-1-${pageGuid}-${pWrappedRt}-0`, 'm_AnchoredPosition.x'],
+    ];
+    const syncAns = dispatch({ command: 'sync', project: proj, work, docs: [docPath], pairs, records, writtenOverrides, doc: 0 });
+    assert.equal(syncAns.ok, true, syncAns.error);
+
+    assert.equal(
+      syncAns.ops.some(o => o.target === `GlobalObjectId_V1-1-${pageGuid}-${pOuterRt}-0` && o.property === 'm_AnchoredPosition.x' && o.value === 10),
+      true,
+      'frame-placed OuterInst keeps own m_AnchoredPosition.x',
+    );
+    assert.equal(
+      syncAns.ops.some(o => o.target === `GlobalObjectId_V1-1-${pageGuid}-${pSlotRt}-0` && o.property?.startsWith('m_AnchoredPosition')),
+      false,
+      'nested INSTANCE NestedSlot matching slotMaster inside PrefabInstance emits 0 m_AnchoredPosition writes',
+    );
+    assert.equal(
+      syncAns.ops.some(o => o.target === `GlobalObjectId_V1-1-${pageGuid}-${pIndepRt}-0` && o.property === 'm_AnchoredPosition.x' && o.value === 77),
+      true,
+      'nested INSTANCE under plain GameObject container (isMember=false) still emits m_AnchoredPosition.x',
+    );
+    assert.equal(
+      syncAns.ops.some(o => o.target === `GlobalObjectId_V1-1-${pageGuid}-${pIndepGo}-0` && o.property === 'm_IsActive' && o.value === false),
+      true,
+      'slot-overridden visible=false under plain GameObject container emits m_IsActive=false',
+    );
+    assert.equal(
+      syncAns.ops.some(o => o.target === `GlobalObjectId_V1-1-${pageGuid}-${pWrappedRt}-0` && o.kind === 'set-mod' && o.property === 'm_AnchoredPosition.x'),
+      false,
+      'wrapped Prefab member suppresses cross-frame gen transform.m02 write',
+    );
+    assert.equal(
+      syncAns.ops.some(o => o.target === `GlobalObjectId_V1-1-${pageGuid}-${pWrappedRt}-0` && o.kind === 'revert-mod' && o.property === 'm_AnchoredPosition.x'),
+      true,
+      'wrapped Prefab member reverts stale writtenOverride on m_AnchoredPosition.x',
+    );
+    assert.equal(
+      syncAns.ops.some(o => o.target === `GlobalObjectId_V1-1-${pageGuid}-${pArrowRt}-0` && o.property === 'm_AnchoredPosition.x' && o.value === 425),
+      true,
+      'changed derived transform.m02 still emits m_AnchoredPosition.x',
+    );
+    assert.equal(
+      syncAns.ops.some(o => o.target === `GlobalObjectId_V1-1-${pageGuid}-${pArrowRt}-0` && (o.property === 'm_AnchoredPosition.y' || o.property === 'm_LocalRotation' || o.property === 'm_LocalScale.x')),
+      false,
+      'unchanged coarse derivedFields transform cells (m00..m12) stay inherited and emit 0 writes',
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('REGRESSION placement-box edge unification: N-to-1 prefab root size syncs alongside pos, slot member suppresses size, and single-axis claim locks only claimed axis', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'f2u-edge-size-'));
+  try {
+    const proj = path.join(dir, 'proj');
+    const work = path.join(dir, 'work');
+    fs.mkdirSync(path.join(proj, 'Assets'), { recursive: true });
+    fs.mkdirSync(work, { recursive: true });
+
+    const btnGuid = '4'.repeat(32);
+    const outerGuid = '5'.repeat(32);
+    const pageGuid = '6'.repeat(32);
+    const at = (x, y) => ({ m00: 1, m01: 0, m02: x, m10: 0, m11: 1, m12: y });
+
+    const imgScript = 'fe87c0e1cc204ed48ad3b37840f39efc';
+    const redFill = [{ type: 'SOLID', color: { r: 1, g: 0, b: 0, a: 1 } }];
+
+    // Shared 64x64 Unity Prefab (many-to-one target for both 32x32 Tips_icon and 84x84 IconBtn)
+    fs.writeFileSync(path.join(proj, 'Assets', 'BtnIcon.prefab'), [
+      '%YAML 1.1', '%TAG !u! tag:unity3d.com,2011:',
+      '--- !u!1 &100', 'GameObject:', '  m_Name: Btn_Icon', '  m_Component:', '  - component: {fileID: 101}', '  - component: {fileID: 102}',
+      '--- !u!224 &101', 'RectTransform:', '  m_GameObject: {fileID: 100}', '  m_Father: {fileID: 0}', '  m_Children: []',
+      '  m_SizeDelta: {x: 64, y: 64}',
+      '--- !u!114 &102', 'MonoBehaviour:', '  m_GameObject: {fileID: 100}', `  m_Script: {fileID: 11500000, guid: ${imgScript}, type: 3}`,
+      '  m_Color: {r: 0, g: 0, b: 1, a: 1}',
+    ].join('\n') + '\n');
+    fs.writeFileSync(path.join(proj, 'Assets', 'BtnIcon.prefab.meta'), `fileFormatVersion: 2\nguid: ${btnGuid}\n`);
+
+    const slotGo = fold(['150', '100']);
+    const slotRt = fold(['150', '101']);
+    const slotImg = fold(['150', '102']);
+    fs.writeFileSync(path.join(proj, 'Assets', 'Outer.prefab'), [
+      '%YAML 1.1', '%TAG !u! tag:unity3d.com,2011:',
+      '--- !u!1 &200', 'GameObject:', '  m_Name: Outer', '  m_Component:', '  - component: {fileID: 201}',
+      '--- !u!224 &201', 'RectTransform:', '  m_GameObject: {fileID: 200}', '  m_Father: {fileID: 0}', '  m_Children:', `  - {fileID: ${slotRt}}`,
+      `--- !u!1001 &150`, 'PrefabInstance:', `  m_SourcePrefab: {fileID: 100100000, guid: ${btnGuid}, type: 3}`,
+      '  m_Modification:', '    m_TransformParent: {fileID: 201}', '    m_Modifications: []',
+      `--- !u!224 &${slotRt} stripped`, 'RectTransform:', `  m_CorrespondingSourceObject: {fileID: 101, guid: ${btnGuid}, type: 3}`, `  m_PrefabInstance: {fileID: 150}`,
+      `--- !u!114 &${slotImg} stripped`, 'MonoBehaviour:', `  m_CorrespondingSourceObject: {fileID: 102, guid: ${btnGuid}, type: 3}`, `  m_PrefabInstance: {fileID: 150}`,
+    ].join('\n') + '\n');
+    fs.writeFileSync(path.join(proj, 'Assets', 'Outer.prefab.meta'), `fileFormatVersion: 2\nguid: ${outerGuid}\n`);
+
+    const fOuter = '501';
+    const pOuterGo = fold([fOuter, '200']);
+    const pOuterRt = fold([fOuter, '201']);
+    const pSlotGo = fold([fOuter, slotGo]);
+    const pSlotRt = fold([fOuter, slotRt]);
+    const pSlotImg = fold([fOuter, slotImg]);
+    const fTop = '601';
+    const pTopGo = fold([fTop, '100']);
+    const pTopRt = fold([fTop, '101']);
+    const pTopImg = fold([fTop, '102']);
+    const fTips = '701';
+    const pTipsGo = fold([fTips, '100']);
+    const pTipsRt = fold([fTips, '101']);
+    const pTipsImg = fold([fTips, '102']);
+    const fLock = '801';
+    const pLockGo = fold([fLock, '100']);
+    const pLockRt = fold([fLock, '101']);
+
+    fs.writeFileSync(path.join(proj, 'Assets', 'Page.prefab'), [
+      '%YAML 1.1', '%TAG !u! tag:unity3d.com,2011:',
+      '--- !u!1 &300', 'GameObject:', '  m_Name: Page', '  m_Component:', '  - component: {fileID: 301}',
+      '--- !u!224 &301', 'RectTransform:', '  m_GameObject: {fileID: 300}', '  m_Father: {fileID: 0}', '  m_Children:',
+      `  - {fileID: ${pOuterRt}}`, `  - {fileID: ${pTopRt}}`, '  - {fileID: 311}', `  - {fileID: ${pLockRt}}`,
+      `--- !u!1001 &${fOuter}`, 'PrefabInstance:', `  m_SourcePrefab: {fileID: 100100000, guid: ${outerGuid}, type: 3}`,
+      '  m_Modification:', '    m_TransformParent: {fileID: 301}', '    m_Modifications: []',
+      `--- !u!224 &${pOuterRt} stripped`, 'RectTransform:', `  m_CorrespondingSourceObject: {fileID: 201, guid: ${outerGuid}, type: 3}`, `  m_PrefabInstance: {fileID: ${fOuter}}`,
+      `--- !u!1001 &${fTop}`, 'PrefabInstance:', `  m_SourcePrefab: {fileID: 100100000, guid: ${btnGuid}, type: 3}`,
+      '  m_Modification:', '    m_TransformParent: {fileID: 301}', '    m_Modifications: []',
+      `--- !u!224 &${pTopRt} stripped`, 'RectTransform:', `  m_CorrespondingSourceObject: {fileID: 101, guid: ${btnGuid}, type: 3}`, `  m_PrefabInstance: {fileID: ${fTop}}`,
+      `--- !u!114 &${pTopImg} stripped`, 'MonoBehaviour:', `  m_CorrespondingSourceObject: {fileID: 102, guid: ${btnGuid}, type: 3}`, `  m_PrefabInstance: {fileID: ${fTop}}`,
+      '--- !u!1 &310', 'GameObject:', '  m_Name: PlainHolder', '  m_Component:', '  - component: {fileID: 311}',
+      '--- !u!224 &311', 'RectTransform:', '  m_GameObject: {fileID: 310}', '  m_Father: {fileID: 301}', '  m_Children:', `  - {fileID: ${pTipsRt}}`,
+      `--- !u!1001 &${fTips}`, 'PrefabInstance:', `  m_SourcePrefab: {fileID: 100100000, guid: ${btnGuid}, type: 3}`,
+      '  m_Modification:', '    m_TransformParent: {fileID: 311}', '    m_Modifications: []',
+      `--- !u!224 &${pTipsRt} stripped`, 'RectTransform:', `  m_CorrespondingSourceObject: {fileID: 101, guid: ${btnGuid}, type: 3}`, `  m_PrefabInstance: {fileID: ${fTips}}`,
+      `--- !u!114 &${pTipsImg} stripped`, 'MonoBehaviour:', `  m_CorrespondingSourceObject: {fileID: 102, guid: ${btnGuid}, type: 3}`, `  m_PrefabInstance: {fileID: ${fTips}}`,
+      `--- !u!1001 &${fLock}`, 'PrefabInstance:', `  m_SourcePrefab: {fileID: 100100000, guid: ${btnGuid}, type: 3}`,
+      '  m_Modification:', '    m_TransformParent: {fileID: 301}', '    m_Modifications: []',
+      `--- !u!224 &${pLockRt} stripped`, 'RectTransform:', `  m_CorrespondingSourceObject: {fileID: 101, guid: ${btnGuid}, type: 3}`, `  m_PrefabInstance: {fileID: ${fLock}}`,
+    ].join('\n') + '\n');
+    fs.writeFileSync(path.join(proj, 'Assets', 'Page.prefab.meta'), `fileFormatVersion: 2\nguid: ${pageGuid}\n`);
+
+    const docPath = path.join(dir, 'design.json');
+    fs.writeFileSync(docPath, JSON.stringify({
+      _origin: { fileKey: 'ESZ' },
+      components: {
+        '9:1': { key: 'tipsTok', name: 'TipsIcon', remote: false },
+        '9:2': { key: 'iconBtnTok', name: 'IconBtn', remote: false },
+        '9:10': { key: 'outerTok', name: 'Outer', remote: false },
+        '9:20': { key: 'holderTok', name: 'Holder', remote: false },
+      },
+      document: {
+        id: '0:0', type: 'DOCUMENT', name: 'Doc', children: [
+          {
+            id: '0:1', type: 'CANVAS', name: 'Page', children: [{
+              id: '1:0', type: 'FRAME', name: 'Page', visible: true, size: { x: 800, y: 600 }, transform: at(0, 0),
+              children: [
+                {
+                  id: '1:1', type: 'INSTANCE', name: 'OuterInst', componentId: '9:10', visible: true, size: { x: 300, y: 120 }, transform: at(10, 20),
+                  children: [
+                    { id: 'I1:1;9:11', type: 'INSTANCE', name: 'NestedSlot', componentId: '9:1', visible: true, size: { x: 32, y: 32 }, transform: at(12, 34), fillPaints: redFill,
+                      provenance: { hasProvenance: true, propFields: [], overriddenFields: [], derivedFields: [] } },
+                  ],
+                },
+                // Top-level instance matching 84x84 Figma master, mapped N-to-1 to 64x64 BtnIcon.prefab
+                { id: '1:2', type: 'INSTANCE', name: 'IconBtn84', componentId: '9:2', visible: true, size: { x: 84, y: 84 }, transform: at(100, 20),
+                  provenance: { hasProvenance: true, propFields: [], overriddenFields: [], derivedFields: [] } },
+                // Nested Figma instance under plain GO holder (Tips_icon topology: matches 32x32 + red fill of Figma master, mapped to 64x64 blue BtnIcon.prefab)
+                {
+                  id: '1:3', type: 'INSTANCE', name: 'PlainHolder', componentId: '9:20', visible: true, size: { x: 181, y: 50 }, transform: at(50, 60),
+                  children: [
+                    { id: 'I1:3;9:21', type: 'INSTANCE', name: 'Tips_icon', componentId: '9:1', visible: true, size: { x: 32, y: 32 }, transform: at(149, 9), fillPaints: redFill,
+                      provenance: { hasProvenance: true, propFields: [], overriddenFields: [], derivedFields: [] } },
+                  ],
+                },
+                // Top-level instance with single-axis claim on m_SizeDelta.x (HorizontalLayoutGroup)
+                { id: '1:4', type: 'INSTANCE', name: 'LockedXBtn', componentId: '9:2', visible: true, size: { x: 84, y: 50 }, transform: at(220, 20),
+                  provenance: { hasProvenance: true, propFields: [], overriddenFields: [], derivedFields: [] } },
+              ],
+            }],
+          },
+          {
+            id: '0:2', type: 'CANVAS', name: 'Libs', internalOnly: true, children: [
+              { id: '9:1', type: 'COMPONENT', name: 'TipsIcon', componentKey: 'tipsTok', visible: true, size: { x: 32, y: 32 }, transform: at(0, 0), fillPaints: redFill },
+              { id: '9:2', type: 'COMPONENT', name: 'IconBtn', componentKey: 'iconBtnTok', visible: true, size: { x: 84, y: 84 }, transform: at(0, 0) },
+              {
+                id: '9:10', type: 'COMPONENT', name: 'Outer', componentKey: 'outerTok', visible: true, size: { x: 300, y: 120 }, transform: at(0, 0),
+                children: [{ id: '9:11', type: 'INSTANCE', name: 'NestedSlot', componentId: '9:1', visible: true, size: { x: 32, y: 32 }, transform: at(12, 34), fillPaints: redFill }],
+              },
+              {
+                id: '9:20', type: 'COMPONENT', name: 'Holder', componentKey: 'holderTok', visible: true, size: { x: 181, y: 50 }, transform: at(0, 0),
+                children: [{ id: '9:21', type: 'INSTANCE', name: 'Tips_icon', componentId: '9:1', visible: true, size: { x: 32, y: 32 }, transform: at(149, 9), fillPaints: redFill }],
+              },
+            ],
+          },
+        ],
+      },
+    }));
+
+    const pairs = [[
+      ['ESZ;1:0', '', `GlobalObjectId_V1-1-${pageGuid}-300-0`, ''],
+      ['tipsTok', '', `GlobalObjectId_V1-1-${btnGuid}-100-0`, ''],
+      ['iconBtnTok', '', `GlobalObjectId_V1-1-${btnGuid}-100-0`, ''],
+      ['outerTok', '', `GlobalObjectId_V1-1-${outerGuid}-200-0`, ''],
+      ['outerTok/9:11', '', `GlobalObjectId_V1-1-${outerGuid}-${slotGo}-0`, ''],
+      ['INSTANCE', 'transform.m02', 'type:224', 'm_AnchoredPosition.x'],
+      ['INSTANCE', 'transform.m12', 'type:224', 'm_AnchoredPosition.y'],
+      ['INSTANCE', 'size.x', 'type:224', 'm_SizeDelta.x'],
+      ['INSTANCE', 'size.y', 'type:224', 'm_SizeDelta.y'],
+      ['INSTANCE', 'fillPaints', `type:114:${imgScript}`, 'm_Color'],
+    ]];
+    const records = [
+      ['ESZ;1:0', '', `GlobalObjectId_V1-1-${pageGuid}-300-0`, ''],
+      ['ESZ;1:1', '', `GlobalObjectId_V1-1-${pageGuid}-${pOuterGo}-0`, ''],
+      ['ESZ;1:1;9:11', '', `GlobalObjectId_V1-1-${pageGuid}-${pSlotGo}-0`, ''],
+      ['ESZ;1:2', '', `GlobalObjectId_V1-1-${pageGuid}-${pTopGo}-0`, ''],
+      ['ESZ;1:3', '', `GlobalObjectId_V1-1-${pageGuid}-310-0`, ''],
+      ['ESZ;1:3;9:21', '', `GlobalObjectId_V1-1-${pageGuid}-${pTipsGo}-0`, ''],
+      ['ESZ;1:4', '', `GlobalObjectId_V1-1-${pageGuid}-${pLockGo}-0`, ''],
+    ];
+    const lockRtGid = `GlobalObjectId_V1-1-${pageGuid}-${pLockRt}-0`;
+    const claims = [{ target: lockRtGid, prop: 'm_SizeDelta.x', reason: 'HorizontalLayoutGroup' }];
+
+    const syncAns = dispatch({ command: 'sync', project: proj, work, docs: [docPath], pairs, records, claims, doc: 0 });
+    assert.equal(syncAns.ok, true, syncAns.error);
+
+    const topRtGid = `GlobalObjectId_V1-1-${pageGuid}-${pTopRt}-0`;
+    assert.equal(syncAns.ops.find(o => o.target === topRtGid && o.property === 'm_SizeDelta.x')?.value, 84, 'top-level N-to-1 instance emits m_SizeDelta.x=84');
+    assert.equal(syncAns.ops.find(o => o.target === topRtGid && o.property === 'm_SizeDelta.y')?.value, 84, 'top-level N-to-1 instance emits m_SizeDelta.y=84');
+
+    const tipsRtGid = `GlobalObjectId_V1-1-${pageGuid}-${pTipsRt}-0`;
+    const tipsImgGid = `GlobalObjectId_V1-1-${pageGuid}-${pTipsImg}-0`;
+    assert.equal(syncAns.ops.find(o => o.target === tipsRtGid && o.property === 'm_AnchoredPosition.x')?.value, 149, 'standalone Tips_icon under plain GO emits m_AnchoredPosition.x=149');
+    assert.equal(syncAns.ops.find(o => o.target === tipsRtGid && o.property === 'm_SizeDelta.x')?.value, 32, 'standalone Tips_icon under plain GO emits m_SizeDelta.x=32');
+    assert.equal(syncAns.ops.find(o => o.target === tipsRtGid && o.property === 'm_SizeDelta.y')?.value, 32, 'standalone Tips_icon under plain GO emits m_SizeDelta.y=32');
+    assert.deepEqual(syncAns.ops.find(o => o.target === tipsImgGid && o.property === 'm_Color')?.value?.layers?.[0]?.color, { r: 1, g: 0, b: 0, a: 1 },
+      'non-geometry inherited field (m_Color) ALSO emits on N-to-1 Prefab root');
+
+    const slotRtGid = `GlobalObjectId_V1-1-${pageGuid}-${pSlotRt}-0`;
+    const slotImgGid = `GlobalObjectId_V1-1-${pageGuid}-${pSlotImg}-0`;
+    assert.equal(syncAns.ops.some(o => o.target === slotRtGid && (o.property === 'm_SizeDelta.x' || o.property === 'm_SizeDelta.y')), false,
+      'internal Prefab slot member still suppresses generic m_SizeDelta');
+    assert.equal(syncAns.ops.some(o => o.target === slotImgGid && o.property === 'm_Color'), false,
+      'internal Prefab slot member still suppresses generic m_Color');
+
+    assert.equal(syncAns.ops.some(o => o.target === lockRtGid && o.property === 'm_SizeDelta.x'), false, 'single-axis claimed m_SizeDelta.x stays suppressed');
+    assert.equal(syncAns.ops.find(o => o.target === lockRtGid && o.property === 'm_SizeDelta.y')?.value, 50, 'unclaimed m_SizeDelta.y still syncs under single-axis lock');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

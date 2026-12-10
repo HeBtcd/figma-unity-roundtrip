@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
+using System.Text;
 using UnityEditor;
 using UnityEngine;
 using UnityEngine.UIElements;
@@ -139,6 +141,12 @@ namespace F2U
             });
         }
 
+        public static void SetWriteTarget(string path)
+        {
+            var next = string.IsNullOrWhiteSpace(path) ? "" : (ToProjectPath(path) ?? "");
+            Apply("Set Write Target", t => { t.edit = next; });
+        }
+
         public static void SetPaths(string bindings, string generated, string records, string defaultPairs)
         {
             Apply("Set Paths", t =>
@@ -252,18 +260,270 @@ namespace F2U
             }
         }
 
+        static readonly Dictionary<string, string> docIdentityCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        static readonly Dictionary<string, string> registeredDocKeys = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        static string SanitizeFileToken(string raw, string fallback)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return fallback;
+            var token = raw.Trim();
+            foreach (var c in Path.GetInvalidFileNameChars()) token = token.Replace(c, '_');
+            return string.IsNullOrEmpty(token) ? fallback : token;
+        }
+
+        static string CanonicalDocPath(string docPath)
+        {
+            if (string.IsNullOrEmpty(docPath)) return null;
+            try { return Path.GetFullPath(docPath).Replace('\\', '/'); }
+            catch { return docPath.Replace('\\', '/'); }
+        }
+
+        public static void RegisterDocFileKey(string docPath, string fileKey)
+        {
+            var fullPath = CanonicalDocPath(docPath);
+            var sanitized = SanitizeFileToken(fileKey, null);
+            if (string.IsNullOrEmpty(fullPath) || string.IsNullOrEmpty(sanitized)) return;
+            registeredDocKeys[fullPath] = sanitized;
+            if (File.Exists(fullPath))
+            {
+                var ticks = File.GetLastWriteTimeUtc(fullPath).Ticks;
+                docIdentityCache[fullPath + "\v" + ticks] = sanitized;
+            }
+        }
+
+        public static string DocIdentityKey(string docPath)
+        {
+            var fallback = SanitizedBaseName(docPath);
+            var fullPath = CanonicalDocPath(docPath);
+            if (string.IsNullOrEmpty(fullPath)) return fallback;
+
+            if (File.Exists(fullPath))
+            {
+                var ticks = File.GetLastWriteTimeUtc(fullPath).Ticks;
+                var cacheKey = fullPath + "\v" + ticks;
+                if (docIdentityCache.TryGetValue(cacheKey, out var cached))
+                    return cached;
+
+                var extracted = ReadDocFileKey(fullPath);
+                var resolved = !string.IsNullOrEmpty(extracted)
+                    ? extracted
+                    : (registeredDocKeys.TryGetValue(fullPath, out var reg) && !string.IsNullOrEmpty(reg) ? reg : fallback);
+                docIdentityCache[cacheKey] = resolved;
+                return resolved;
+            }
+
+            if (registeredDocKeys.TryGetValue(fullPath, out var registered) && !string.IsNullOrEmpty(registered))
+                return registered;
+            return fallback;
+        }
+
+        static string ReadDocFileKey(string fullPath)
+        {
+            try
+            {
+                var ext = Path.GetExtension(fullPath);
+                string text = null;
+                if (string.Equals(ext, ".zip", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(ext, ".fig", StringComparison.OrdinalIgnoreCase))
+                {
+                    using (var zip = ZipFile.OpenRead(fullPath))
+                    {
+                        var entry = zip.GetEntry("design.json")
+                            ?? zip.Entries.FirstOrDefault(e => string.Equals(e.FullName.Replace('\\', '/'), "design.json", StringComparison.OrdinalIgnoreCase));
+                        if (entry != null)
+                        {
+                            using (var stream = entry.Open())
+                            using (var reader = new StreamReader(stream, Encoding.UTF8))
+                                text = reader.ReadToEnd();
+                        }
+                    }
+                }
+                else if (string.Equals(ext, ".json", StringComparison.OrdinalIgnoreCase))
+                {
+                    text = File.ReadAllText(fullPath, Encoding.UTF8);
+                }
+                return SanitizeFileToken(ExtractOriginFileKey(text), null);
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"F2U RoundtripSettings.DocIdentityKey failed reading '{fullPath}': {ex.Message}");
+                return null;
+            }
+        }
+
+        static string ExtractOriginFileKey(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return null;
+            var i = 0;
+            var n = text.Length;
+            while (i < n && char.IsWhiteSpace(text[i])) i++;
+            if (i >= n || text[i] != '{') return null;
+            i++;
+
+            while (i < n)
+            {
+                while (i < n && (char.IsWhiteSpace(text[i]) || text[i] == ',')) i++;
+                if (i >= n || text[i] == '}') return null;
+                if (text[i] != '"') return null;
+                var key = ReadJsonKey(text, ref i);
+                while (i < n && char.IsWhiteSpace(text[i])) i++;
+                if (i >= n || text[i] != ':') return null;
+                i++;
+                while (i < n && char.IsWhiteSpace(text[i])) i++;
+                if (i >= n) return null;
+
+                if (string.Equals(key, "_origin", StringComparison.Ordinal))
+                {
+                    if (text[i] != '{') return null;
+                    var start = i;
+                    SkipJsonValue(text, ref i);
+                    try
+                    {
+                        var origin = Json.Parse(text.Substring(start, i - start));
+                        var fk = origin.At("fileKey").Str();
+                        return string.IsNullOrWhiteSpace(fk) ? null : fk;
+                    }
+                    catch
+                    {
+                        return null;
+                    }
+                }
+                SkipJsonValue(text, ref i);
+            }
+            return null;
+        }
+
+        static string ReadJsonKey(string s, ref int i)
+        {
+            if (i >= s.Length || s[i] != '"') return null;
+            i++;
+            var start = i;
+            var hasEscape = false;
+            while (i < s.Length)
+            {
+                var c = s[i++];
+                if (c == '"')
+                    return hasEscape ? Json.Parse(s.Substring(start - 1, i - start + 1)).Str() : s.Substring(start, i - start - 1);
+                if (c == '\\')
+                {
+                    hasEscape = true;
+                    if (i < s.Length) i++;
+                }
+            }
+            return null;
+        }
+
+        static void SkipJsonValue(string s, ref int i)
+        {
+            var n = s.Length;
+            if (i >= n) return;
+            var c = s[i];
+            if (c == '"')
+            {
+                i++;
+                while (i < n)
+                {
+                    var ch = s[i++];
+                    if (ch == '"') return;
+                    if (ch == '\\' && i < n) i++;
+                }
+                return;
+            }
+            if (c == '{' || c == '[')
+            {
+                var depth = 0;
+                while (i < n)
+                {
+                    var ch = s[i++];
+                    if (ch == '"')
+                    {
+                        while (i < n)
+                        {
+                            var sc = s[i++];
+                            if (sc == '"') break;
+                            if (sc == '\\' && i < n) i++;
+                        }
+                    }
+                    else if (ch == '{' || ch == '[') depth++;
+                    else if (ch == '}' || ch == ']') { depth--; if (depth <= 0) return; }
+                }
+                return;
+            }
+            while (i < n && s[i] != ',' && s[i] != '}' && s[i] != ']' && !char.IsWhiteSpace(s[i])) i++;
+        }
+
         public static string SanitizedBaseName(string docPath)
         {
             var name = docPath != null ? Path.GetFileNameWithoutExtension(docPath) : "figma";
-            foreach (var c in Path.GetInvalidFileNameChars()) name = name.Replace(c, '_');
-            return name;
+            return SanitizeFileToken(name, "figma");
         }
 
         public static string WriteTargetOf(string docPath)
         {
             if (string.IsNullOrEmpty(docPath)) return null;
             if (SamePath(docPath, DefaultDocPath) && !string.IsNullOrEmpty(instance.defaultPairs)) return instance.defaultPairs;
-            return instance.bindings + "/" + SanitizedBaseName(docPath) + ".json";
+            if (!string.IsNullOrEmpty(instance.edit)
+                && !IsBuiltinDefault(instance.edit)
+                && On(instance.edit)
+                && instance.edit.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase)
+                && instance.rules.Any(r => SamePath(r, instance.edit)))
+                return instance.edit;
+            return instance.bindings + "/" + DocIdentityKey(docPath) + ".json";
+        }
+
+        public static void MigrateLegacyDocFilesIfNeeded(string docPath)
+        {
+            if (string.IsNullOrEmpty(docPath)) return;
+            var identity = DocIdentityKey(docPath);
+            var legacy = SanitizedBaseName(docPath);
+            if (string.IsNullOrEmpty(identity) || string.IsNullOrEmpty(legacy) || string.Equals(identity, legacy, StringComparison.Ordinal))
+                return;
+
+            var legacyRule = instance.bindings + "/" + legacy + ".json";
+            var newWriteTarget = WriteTargetOf(docPath);
+            CopyIfMissing(legacyRule, newWriteTarget);
+            CopyIfMissing(instance.records + "/" + legacy + ".json", RecordsFile(docPath));
+
+            if (!string.IsNullOrEmpty(newWriteTarget)
+                && !SamePath(legacyRule, newWriteTarget)
+                && File.Exists(newWriteTarget))
+            {
+                var changed = ReplaceRulePath(instance.rules, legacyRule, newWriteTarget);
+                changed |= ReplaceRulePath(instance.off, legacyRule, newWriteTarget);
+                if (changed) instance.Save(true);
+            }
+        }
+
+        static bool ReplaceRulePath(List<string> list, string legacyPath, string newPath)
+        {
+            if (list == null || list.Count == 0) return false;
+            var hasNew = list.Any(x => SamePath(x, newPath));
+            var changed = false;
+            for (var i = list.Count - 1; i >= 0; i--)
+            {
+                if (!SamePath(list[i], legacyPath)) continue;
+                if (hasNew)
+                {
+                    list.RemoveAt(i);
+                }
+                else
+                {
+                    list[i] = newPath;
+                    hasNew = true;
+                }
+                changed = true;
+            }
+            return changed;
+        }
+
+        static void CopyIfMissing(string srcPath, string dstPath)
+        {
+            if (string.IsNullOrEmpty(srcPath) || string.IsNullOrEmpty(dstPath)) return;
+            if (SamePath(srcPath, dstPath)) return;
+            if (File.Exists(dstPath) || !File.Exists(srcPath)) return;
+            var dir = Path.GetDirectoryName(dstPath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            File.Copy(srcPath, dstPath, overwrite: false);
         }
 
         public static List<string> InheritedRulesFor(string docPath)
@@ -280,6 +540,8 @@ namespace F2U
             }
             if (!SamePath(docPath, DefaultDocPath))
             {
+                var docRule = instance.bindings + "/" + DocIdentityKey(docPath) + ".json";
+                if (File.Exists(docRule)) AddIf(docRule);
                 for (var i = instance.rules.Count - 1; i >= 0; i--)
                 {
                     var r = instance.rules[i];
@@ -324,7 +586,7 @@ namespace F2U
 
         public static string RecordsFile(string docPath)
         {
-            return instance.records + "/" + SanitizedBaseName(docPath) + ".json";
+            return instance.records + "/" + DocIdentityKey(docPath) + ".json";
         }
 
         public static void Set(string bindings, string generated, string records, string defaultPairs, List<string> rules)
@@ -399,7 +661,7 @@ namespace F2U
         }
 
         [SettingsProvider]
-        static SettingsProvider Provider() => new SettingsProvider("Project/Roundtrip", SettingsScope.Project)
+        static SettingsProvider Provider() => new SettingsProvider("Project/Figma Unity Roundtrip", SettingsScope.Project)
         {
             activateHandler = (_, root) =>
             {

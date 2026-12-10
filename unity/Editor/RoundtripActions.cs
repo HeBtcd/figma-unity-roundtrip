@@ -57,11 +57,18 @@ namespace F2U
         static bool WholeSentinel(string u) =>
             string.Equals(u, "none", StringComparison.Ordinal) || string.Equals(u, "pass", StringComparison.Ordinal);
 
+        static bool IsConstField(string f) => !string.IsNullOrEmpty(f) && f[0] == '=';
+
         static bool SameSlot(List<object> r, List<object> pair)
         {
-            if (r[0] as string != pair[0] as string || r[1] as string != pair[1] as string || r[3] as string != pair[3] as string)
+            if (r[0] as string != pair[0] as string || r[3] as string != pair[3] as string)
                 return false;
-            if (pair[1] as string != "" || pair[3] as string != "") return true;
+            var rf = r[1] as string;
+            var pf = pair[1] as string;
+            if (IsConstField(rf) && IsConstField(pf))
+                return string.Equals(r[2] as string, pair[2] as string, StringComparison.Ordinal);
+            if (rf != pf) return false;
+            if (pf != "" || pair[3] as string != "") return true;
             if (ComponentRow(r) || ComponentRow(pair))
                 return ComponentRow(r) && ComponentRow(pair) && string.Equals(r[2] as string, pair[2] as string, StringComparison.Ordinal);
             return (ObjectTarget(r[2] as string) || WholeSentinel(r[2] as string))
@@ -123,6 +130,91 @@ namespace F2U
             return on ? SetRows(label, rows, null) : SetRows(label, null, rows);
         }
 
+        static void AddScopeRow(List<List<object>> list, HashSet<string> seen, string key, string sentinel)
+        {
+            if (string.IsNullOrEmpty(key) || string.IsNullOrEmpty(sentinel)) return;
+            if (!seen.Add(key + "\v" + sentinel)) return;
+            list.Add(new List<object> { key, "", sentinel, "" });
+        }
+
+        public Task<bool> SetNodeScope(TreeNode n, string targetScope) =>
+            n == null ? Task.FromResult(false) : SetBulkScope(new[] { n }, targetScope, null);
+
+        public Task<bool> SetBulkScope(IReadOnlyList<TreeNode> nodes, string targetScope, Func<string, TreeNode> findNode)
+        {
+            if (nodes == null || nodes.Count == 0 || string.IsNullOrEmpty(targetScope))
+                return Task.FromResult(false);
+
+            var add = new List<List<object>>();
+            var remove = new List<List<object>>();
+            var seenAdd = new HashSet<string>(StringComparer.Ordinal);
+            var seenRemove = new HashSet<string>(StringComparer.Ordinal);
+
+            if (string.Equals(targetScope, "pass", StringComparison.Ordinal))
+            {
+                foreach (var n in nodes)
+                {
+                    if (n == null) continue;
+                    var ownKey = n.names != null && n.names.Count > 0 ? n.names[0] : null;
+                    var isContainer = n.children != null && n.children.Count > 0;
+                    if (isContainer)
+                    {
+                        if (FigmaTreePane.IsExcluded(n))
+                            AddScopeRow(remove, seenRemove, FigmaTreePane.ResolveExcludeKey(n), "none");
+                        if (!FigmaTreePane.IsPassThrough(n))
+                            AddScopeRow(add, seenAdd, ownKey, "pass");
+                    }
+                    else
+                    {
+                        if (FigmaTreePane.IsPassThrough(n))
+                            AddScopeRow(remove, seenRemove, FigmaTreePane.ResolvePassKey(n), "pass");
+                        if (!FigmaTreePane.IsExcluded(n))
+                            AddScopeRow(add, seenAdd, ownKey, "none");
+                    }
+                }
+            }
+            else if (string.Equals(targetScope, "none", StringComparison.Ordinal))
+            {
+                foreach (var n in nodes)
+                {
+                    if (n == null) continue;
+                    if (FigmaTreePane.IsPassThrough(n))
+                        AddScopeRow(remove, seenRemove, FigmaTreePane.ResolvePassKey(n), "pass");
+                }
+                var roots = findNode != null ? TopMostNodes(nodes, findNode) : nodes;
+                foreach (var n in roots)
+                {
+                    if (n == null) continue;
+                    var ownKey = n.names != null && n.names.Count > 0 ? n.names[0] : null;
+                    if (!FigmaTreePane.IsExcluded(n))
+                        AddScopeRow(add, seenAdd, ownKey, "none");
+                }
+            }
+            else if (string.Equals(targetScope, "normal", StringComparison.Ordinal))
+            {
+                foreach (var n in nodes)
+                {
+                    if (n == null) continue;
+                    if (FigmaTreePane.IsExcluded(n))
+                        AddScopeRow(remove, seenRemove, FigmaTreePane.ResolveExcludeKey(n), "none");
+                    if (FigmaTreePane.IsPassThrough(n))
+                        AddScopeRow(remove, seenRemove, FigmaTreePane.ResolvePassKey(n), "pass");
+                }
+            }
+            else
+            {
+                return Task.FromResult(false);
+            }
+
+            if (add.Count == 0 && remove.Count == 0) return Task.FromResult(false);
+
+            var label = targetScope == "pass" ? "Pass-through"
+                : targetScope == "none" ? "Exclude"
+                : "Include";
+            RoundtripWindow.LogGesture(nodes.Count > 1 ? "bulk-scope-" + targetScope : "scope-" + targetScope, add.Count + remove.Count);
+            return SetRows(label, add, remove);
+        }
+
         public Task<bool> UnpairBulk(IReadOnlyList<TreeNode> nodes, Func<List<object>, bool> isWritable)
         {
             if (nodes == null || nodes.Count == 0) return Task.FromResult(false);
@@ -164,6 +256,7 @@ namespace F2U
             await EnsureTmp();
             Undo.IncrementCurrentGroup();
             var group = Undo.GetCurrentGroup();
+            w.SweepDead();
             var made = new List<Object>(eligible.Count);
             var seen = new HashSet<string>();
             var failed = new List<string>();
@@ -190,7 +283,6 @@ namespace F2U
             if (made.Count > 0)
             {
                 RoundtripWindow.LogGesture("bulk-generate", made.Count);
-                w.SweepDead();
                 busy.SetLabel("Syncing");
                 await YieldFrame();
                 await Sync(group, true, label => busy.SetLabel(label));
@@ -319,11 +411,11 @@ namespace F2U
             await EnsureTmp();
             Undo.IncrementCurrentGroup();
             var group = Undo.GetCurrentGroup();
+            w.SweepDead();
             var made = new List<Object>();
             if (into != null) await GenerateInto(0, n.id, n.name, into, made);
             else await GenerateOne(0, n.id, n.name, made, new HashSet<string>(), folder ?? RoundtripSettings.Generated);
             if (made.Count == 0) return null;
-            w.SweepDead();
             busy.SetLabel("Syncing");
             await YieldFrame();
             var usedUndo = await Sync(group, true, label => busy.SetLabel(label));
@@ -378,7 +470,7 @@ namespace F2U
         static string UnrenderedReport(List<(string why, Leaf leaf)> unrendered)
         {
             if (unrendered.Count == 0) return null;
-            return "Roundtrip sync: " + unrendered.Count + " value(s) written but not rendered\n"
+            return "Figma Unity Roundtrip sync: " + unrendered.Count + " value(s) written but not rendered\n"
                 + string.Join("\n", unrendered.Select(u => "  " + u.leaf.Unity + ": " + u.why));
         }
 
@@ -387,7 +479,7 @@ namespace F2U
             if (dropped.Count == 0) return null;
             var lines = dropped.GroupBy(d => d.why).OrderByDescending(g => g.Count()).Select(g =>
                 "  " + g.Key + " x" + g.Count() + " (" + string.Join(", ", g.Take(3).Select(d => d.leaf.Unity + " " + d.leaf.Property)) + (g.Count() > 3 ? ", ..." : "") + ")");
-            return "Roundtrip sync: " + dropped.Count + " planned write(s) not made in Unity\n" + string.Join("\n", lines);
+            return "Figma Unity Roundtrip sync: " + dropped.Count + " planned write(s) not made in Unity\n" + string.Join("\n", lines);
         }
 
         Dictionary<string, object> Checked(Dictionary<string, object> answer)
@@ -494,7 +586,7 @@ namespace F2U
                 var passUndo = true;
                 var passGroup = group;
                 if (passGroup < 0) { Undo.IncrementCurrentGroup(); passGroup = Undo.GetCurrentGroup(); }
-                Undo.SetCurrentGroupName("Roundtrip Sync");
+                Undo.SetCurrentGroupName("Figma Unity Roundtrip Sync");
 
                 var overrideWrites = new List<(Object target, List<(string key, string val, Object obj)> entries, List<string> arrayPrefixes)>();
                 var preWrite = new Dictionary<Leaf, object>();
@@ -545,7 +637,7 @@ namespace F2U
                                             if (t == null || t == typeof(RectTransform) || t == typeof(Transform) || t == typeof(GameObject)) continue;
                                             try { Apply.AddComponentSafe(go, t); } catch (Exception ex) { Debug.LogWarning($"create-go {op.name}: component {addr}: {ex.Message}"); }
                                         }
-                                        if (passUndo) Undo.RegisterCreatedObjectUndo(go, "Roundtrip Sync");
+                                        if (passUndo) Undo.RegisterCreatedObjectUndo(go, "Figma Unity Roundtrip Sync");
                                         if (!string.IsNullOrEmpty(op.unity)) { bySeed[op.unity] = go; resolved[op.unity] = go; }
                                         if (!string.IsNullOrEmpty(op.seed)) bySeed[op.seed] = go;
                                         structuralChanges++;
@@ -562,7 +654,7 @@ namespace F2U
                                             break;
                                         }
                                         var go = (GameObject)PrefabUtility.InstantiatePrefab(asset, parentGo.transform);
-                                        if (passUndo) Undo.RegisterCreatedObjectUndo(go, "Roundtrip Sync");
+                                        if (passUndo) Undo.RegisterCreatedObjectUndo(go, "Figma Unity Roundtrip Sync");
                                         if (!string.IsNullOrEmpty(op.unity)) { bySeed[op.unity] = go; resolved[op.unity] = go; }
                                         if (!string.IsNullOrEmpty(op.seed)) bySeed[op.seed] = go;
                                         if (op.places != null)
@@ -598,7 +690,7 @@ namespace F2U
                                         }
                                         else if (!string.IsNullOrEmpty(swapErr))
                                         {
-                                            Debug.LogWarning("Roundtrip swap-prefab: " + swapErr);
+                                            Debug.LogWarning("Figma Unity Roundtrip swap-prefab: " + swapErr);
                                         }
                                         break;
                                     }
@@ -621,7 +713,7 @@ namespace F2U
                                             var newParent = ResolveGo(op.parent, bySeed, resolved);
                                             if (newParent != null && targetGo.transform.parent != newParent.transform)
                                             {
-                                                if (passUndo) Undo.SetTransformParent(targetGo.transform, newParent.transform, "Roundtrip Reorder");
+                                                if (passUndo) Undo.SetTransformParent(targetGo.transform, newParent.transform, "Figma Unity Roundtrip Reorder");
                                                 else targetGo.transform.SetParent(newParent.transform, false);
                                             }
                                         }
@@ -651,6 +743,7 @@ namespace F2U
                                     at = op.source,
                                     value = op.value,
                                     box = op.box,
+                                    frame = op.frame,
                                     clear = op.kind == "revert-mod",
                                 };
                                 opLeaves.Add(l);
@@ -938,12 +1031,12 @@ namespace F2U
             newGo.name = oldGo.name;
 
             var remapWarn = Apply.RemapSwapOverrides(oldGo, newGo, op.keepOverrides, out _);
-            if (!string.IsNullOrEmpty(remapWarn)) Debug.LogWarning("Roundtrip swap-prefab: " + remapWarn);
+            if (!string.IsNullOrEmpty(remapWarn)) Debug.LogWarning("Figma Unity Roundtrip swap-prefab: " + remapWarn);
 
             var newGid = Apply.Gid(newGo);
             if (passUndo)
             {
-                Undo.RegisterCreatedObjectUndo(newGo, "Roundtrip Swap Prefab");
+                Undo.RegisterCreatedObjectUndo(newGo, "Figma Unity Roundtrip Swap Prefab");
                 Undo.DestroyObjectImmediate(oldGo);
             }
             else
@@ -961,7 +1054,7 @@ namespace F2U
                 {
                     var movedText = Apply.Move(oldText, op.target, newGid, newGo);
                     if (movedText != oldText)
-                        w.WriteRecordsAtomic(recordsFile, movedText, useUndo: passUndo, label: "Roundtrip Swap Prefab");
+                        w.WriteRecordsAtomic(recordsFile, movedText, useUndo: passUndo, label: "Figma Unity Roundtrip Swap Prefab");
                 }
             }
             return true;
@@ -1026,7 +1119,7 @@ namespace F2U
             var rows = w.RowsAt(recordsFile);
             var table = Workspace.TableOf(w.TextOf(recordsFile));
             var nextText = Workspace.RecordsText(rows, nextWritten, table);
-            w.WriteRecordsAtomic(recordsFile, nextText, useUndo: passUndo, label: "Roundtrip Sync");
+            w.WriteRecordsAtomic(recordsFile, nextText, useUndo: passUndo, label: "Figma Unity Roundtrip Sync");
         }
 
         async Task<Dictionary<string, object>> GenerateInto(int doc, string id, string name, string into, List<Object> made)
@@ -1042,10 +1135,10 @@ namespace F2U
                 if (objects.Count == 0) throw new InvalidOperationException(problem ?? "add failed");
                 if (problem != null) Debug.LogWarning($"add {name}:\n{problem}");
                 foreach (var o in objects.Where(o => o.transform.parent == null || !objects.Contains(o.transform.parent.gameObject)))
-                    Undo.RegisterCreatedObjectUndo(o, "Roundtrip Generate");
+                    Undo.RegisterCreatedObjectUndo(o, "Figma Unity Roundtrip Generate");
                 UnityEditor.SceneManagement.EditorSceneManager.MarkSceneDirty(target.scene);
                 var places = Apply.Placeholders(objects, kernels);
-                w.Change("Roundtrip Generate", recordsFile, Apply.ToScene(content, places), made: places.Select(p => (GameObject)p.part).ToList());
+                w.Change("Figma Unity Roundtrip Generate", recordsFile, Apply.ToScene(content, places), made: places.Select(p => (GameObject)p.part).ToList());
                 made.Add(objects[0]);
                 return answer;
             }
@@ -1075,8 +1168,8 @@ namespace F2U
                 var o = Walk(assetRoot.transform, at[i]);
                 if (o != null && ids[i] != null) text = text.Replace("\"" + ids[i] + "\"", "\"" + Apply.Gid(o.gameObject) + "\"");
             }
-            w.Change("Roundtrip Generate", path, File.ReadAllText(path), before: before);
-            w.Change("Roundtrip Generate", recordsFile, text);
+            w.Change("Figma Unity Roundtrip Generate", path, File.ReadAllText(path), before: before);
+            w.Change("Figma Unity Roundtrip Generate", recordsFile, text);
             made.Add(assetRoot);
             return answer;
         }
@@ -1155,7 +1248,7 @@ namespace F2U
                 asset = PrefabUtility.SaveAsPrefabAssetAndConnect(root, path, InteractionMode.AutomatedAction);
                 if (asset == null)
                     throw new InvalidOperationException("Failed to save prefab asset at " + path);
-                Undo.RegisterCreatedObjectUndo(asset, "Roundtrip Generate");
+                Undo.RegisterCreatedObjectUndo(asset, "Figma Unity Roundtrip Generate");
                 content = Apply.ToAsset(content, places, path);
             }
             finally
@@ -1167,7 +1260,7 @@ namespace F2U
             var files = new List<string>();
             files.AddRange(newFolders);
             files.Add(path);
-            w.Change("Roundtrip Generate", recordsFile, content, assets: files);
+            w.Change("Figma Unity Roundtrip Generate", recordsFile, content, assets: files);
             made.Add(asset);
             return answer;
         }

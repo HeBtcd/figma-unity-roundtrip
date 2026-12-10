@@ -43,9 +43,18 @@ namespace F2U
                 case SerializedPropertyType.Boolean: return kind == "bool" || kind == "any";
                 case SerializedPropertyType.Float:
                 case SerializedPropertyType.Integer: return Numbers.Contains(kind);
+                case SerializedPropertyType.Enum: return kind == "string" || kind == "any" || Numbers.Contains(kind);
                 case SerializedPropertyType.String: return kind == "string" || kind == "text.figma" || kind == "any";
                 case SerializedPropertyType.Color: return kind == "paints";
                 case SerializedPropertyType.ObjectReference: return kind == "font.name" || kind == "ref.component";
+                case SerializedPropertyType.Vector2:
+                case SerializedPropertyType.Vector3:
+                case SerializedPropertyType.Vector4:
+                case SerializedPropertyType.Rect:
+                case SerializedPropertyType.Vector2Int:
+                case SerializedPropertyType.Vector3Int:
+                case SerializedPropertyType.RectInt:
+                    return kind == "any";
             }
             return false;
         }
@@ -114,7 +123,7 @@ namespace F2U
             else
             {
                 p = scratch.WorkProperty(o, l.Property);
-                var why = Into(o, l.Property, p, kind, l.value);
+                var why = Into(o, l.Property, p, kind, l.value, l.frame);
                 if (why != null)
                     return new LandedResolution { fault = LeafFault.Value, detail = ValueDetail(why) };
             }
@@ -140,9 +149,11 @@ namespace F2U
         public static bool IsTemplateRow(Leaf l) =>
             ((l.declared ?? l.pair)?[2] as string)?.StartsWith("type:", StringComparison.Ordinal) == true;
 
-        static string Into(Object target, string path, SerializedProperty p, string kind, object v)
+        static string Into(Object target, string path, SerializedProperty p, string kind, object v, FrameBox frame = null)
         {
-            if (RoundtripCompanions.TryConvert(kind, v, target, path, p, out var companionReason))
+            Vector2? parentSize = frame?.parent != null && frame.parent.Count == 2 ? new Vector2(F(frame.parent[0]), F(frame.parent[1])) : (Vector2?)null;
+            Vector2? selfSize = frame?.self != null && frame.self.Count == 2 ? new Vector2(F(frame.self[0]), F(frame.self[1])) : (Vector2?)null;
+            if (RoundtripCompanions.TryConvert(kind, v, target, path, p, parentSize, selfSize, out var companionReason))
                 return null;
             if (companionReason != null)
                 return companionReason;
@@ -152,9 +163,12 @@ namespace F2U
 
             if (kind == "string" || kind == "text.figma")
             {
-                if (p.propertyType != SerializedPropertyType.String) return "unity";
-                p.stringValue = v as string ?? v.At("characters").Str() ?? v.At("text").Str() ?? "";
-                return null;
+                if (p.propertyType != SerializedPropertyType.String && p.propertyType != SerializedPropertyType.Enum) return "unity";
+                if (p.propertyType == SerializedPropertyType.String)
+                {
+                    p.stringValue = v as string ?? v.At("characters").Str() ?? v.At("text").Str() ?? "";
+                    return null;
+                }
             }
 
             if (kind == "paints" && p.propertyType == SerializedPropertyType.Color)
@@ -175,14 +189,77 @@ namespace F2U
                 case SerializedPropertyType.Integer:
                     if (!(v is double) && !(v is bool)) return "figma";
                     return Apply.Write(p, v) ? null : "unity";
+                case SerializedPropertyType.Enum:
+                {
+                    if (v is string es)
+                    {
+                        var names = p.enumNames;
+                        var idx = Array.IndexOf(names, es);
+                        if (idx < 0)
+                        {
+                            for (var i = 0; i < names.Length; i++)
+                                if (string.Equals(names[i], es, StringComparison.OrdinalIgnoreCase)) { idx = i; break; }
+                        }
+                        if (idx >= 0) { p.enumValueIndex = idx; return null; }
+                        if (int.TryParse(es, NumberStyles.Integer, CultureInfo.InvariantCulture, out var iv)) { p.intValue = iv; return null; }
+                        return "figma";
+                    }
+                    if (v is double ed && !double.IsNaN(ed) && !double.IsInfinity(ed))
+                    {
+                        p.intValue = (int)Math.Round(ed);
+                        return null;
+                    }
+                    return "figma";
+                }
                 case SerializedPropertyType.String:
                     if (!(v is string)) return "figma";
                     p.stringValue = (string)v;
                     return null;
+                case SerializedPropertyType.Vector2:
+                    if (v is Dictionary<string, object>) return Apply.Write(p, v) ? null : "unity";
+                    if (v is List<object> a2 && TryArr(a2, 2, out var f2)) { p.vector2Value = new Vector2(f2[0], f2[1]); return null; }
+                    return "figma";
+                case SerializedPropertyType.Vector3:
+                    if (v is Dictionary<string, object>) return Apply.Write(p, v) ? null : "unity";
+                    if (v is List<object> a3 && TryArr(a3, 3, out var f3)) { p.vector3Value = new Vector3(f3[0], f3[1], f3[2]); return null; }
+                    return "figma";
+                case SerializedPropertyType.Vector4:
+                    if (v is Dictionary<string, object>) return Apply.Write(p, v) ? null : "unity";
+                    if (v is List<object> a4 && TryArr(a4, 4, out var f4)) { p.vector4Value = new Vector4(f4[0], f4[1], f4[2], f4[3]); return null; }
+                    return "figma";
+                case SerializedPropertyType.Rect:
+                    if (v is Dictionary<string, object>) return Apply.Write(p, v) ? null : "unity";
+                    if (v is List<object> r4 && TryArr(r4, 4, out var rf4)) { p.rectValue = new Rect(rf4[0], rf4[1], rf4[2], rf4[3]); return null; }
+                    return "figma";
+                case SerializedPropertyType.Vector2Int:
+                    if (v is Dictionary<string, object>) return Apply.Write(p, v) ? null : "unity";
+                    if (v is List<object> ia2 && TryArr(ia2, 2, out var if2)) { p.vector2IntValue = new Vector2Int(Mathf.RoundToInt(if2[0]), Mathf.RoundToInt(if2[1])); return null; }
+                    return "figma";
+                case SerializedPropertyType.Vector3Int:
+                    if (v is Dictionary<string, object>) return Apply.Write(p, v) ? null : "unity";
+                    if (v is List<object> ia3 && TryArr(ia3, 3, out var if3)) { p.vector3IntValue = new Vector3Int(Mathf.RoundToInt(if3[0]), Mathf.RoundToInt(if3[1]), Mathf.RoundToInt(if3[2])); return null; }
+                    return "figma";
+                case SerializedPropertyType.RectInt:
+                    if (v is Dictionary<string, object>) return Apply.Write(p, v) ? null : "unity";
+                    if (v is List<object> ir4 && TryArr(ir4, 4, out var irf4)) { p.rectIntValue = new RectInt(Mathf.RoundToInt(irf4[0]), Mathf.RoundToInt(irf4[1]), Mathf.RoundToInt(irf4[2]), Mathf.RoundToInt(irf4[3])); return null; }
+                    return "figma";
                 case SerializedPropertyType.ObjectReference:
                     return v.At("$ref") != null && Apply.Write(p, v) ? null : "unity";
             }
             return "unity";
+        }
+
+        static bool TryArr(List<object> arr, int count, out float[] vals)
+        {
+            vals = null;
+            if (arr == null || arr.Count != count) return false;
+            vals = new float[count];
+            for (var i = 0; i < count; i++)
+            {
+                if (!(arr[i] is double d) || double.IsNaN(d) || double.IsInfinity(d)) return false;
+                vals[i] = (float)d;
+            }
+            return true;
         }
 
         static float F(object v) => v is double d ? (float)d : 0;
@@ -202,7 +279,8 @@ namespace F2U
                 new Dictionary<Object, (SerializedObject, HashSet<string>)>();
             readonly List<SerializedObject> extraWork = new List<SerializedObject>();
 
-            readonly Dictionary<Transform, Vector2> boxes = new Dictionary<Transform, Vector2>();
+            readonly Dictionary<Transform, (Vector2? parent, Vector2? self)> frames =
+                new Dictionary<Transform, (Vector2? parent, Vector2? self)>();
 
             static void RegisterHooks()
             {
@@ -252,12 +330,20 @@ namespace F2U
                 return extra.FindProperty(path);
             }
 
-            public void Fact(Transform t, string property, object value, List<object> box)
+            public void Fact(Transform t, string property, object value, List<object> box, FrameBox frame = null)
             {
                 if (!facts.TryGetValue(t, out var f)) facts[t] = f = new Dictionary<string, object>();
                 f[property] = value;
-                if (box != null && box.Count == 2) boxes[t] = new Vector2(F(box[0]), F(box[1]));
+                var p = Vec2(frame?.parent) ?? Vec2(box);
+                var s = Vec2(frame?.self);
+                if (p != null || s != null)
+                {
+                    frames.TryGetValue(t, out var cur);
+                    frames[t] = (p ?? cur.parent, s ?? cur.self);
+                }
             }
+
+            static Vector2? Vec2(List<object> v) => v != null && v.Count == 2 ? new Vector2(F(v[0]), F(v[1])) : (Vector2?)null;
 
             public IEnumerable<Transform> Objects => facts.Keys.OrderBy(Depth);
             static int Depth(Transform t) { var d = 0; for (var x = t.parent; x != null; x = x.parent) d++; return d; }
@@ -279,8 +365,9 @@ namespace F2U
                 f = f ?? new Dictionary<string, object>();
                 var rt = real as RectTransform;
                 var t = rt != null ? (Transform)sharedRect : sharedPlain;
+                frames.TryGetValue(real, out var fr);
                 var pr = real.parent is RectTransform prt ? prt.rect : new Rect(0, 0, 0, 0);
-                if (boxes.TryGetValue(real, out var b))
+                if (fr.parent is Vector2 b)
                 {
                     var pv = real.parent is RectTransform pp ? pp.pivot : new Vector2(0.5f, 0.5f);
                     pr = new Rect(-pv.x * b.x, -pv.y * b.y, b.x, b.y);
@@ -295,6 +382,7 @@ namespace F2U
                 else sharedPlain.localPosition = real.localPosition;
                 t.localRotation = real.localRotation;
                 t.localScale = real.localScale;
+                var origSizeDelta = rt != null ? rt.sizeDelta : Vector2.zero;
                 if (rt != null)
                 {
                     if (f.TryGetValue("m_SizeDelta.x", out var w) && w is double wd) { sharedRect.SetSizeWithCurrentAnchors(RectTransform.Axis.Horizontal, (float)wd); sharedRect.sizeDelta = new Vector2(R(sharedRect.sizeDelta.x), sharedRect.sizeDelta.y); }
@@ -312,10 +400,22 @@ namespace F2U
                 }
                 if (rt != null)
                 {
+                    if (fr.self is Vector2 sb)
+                    {
+                        if (!f.ContainsKey("m_SizeDelta.x") && sb.x > 0) sharedRect.SetSizeWithCurrentAnchors(RectTransform.Axis.Horizontal, sb.x);
+                        if (!f.ContainsKey("m_SizeDelta.y") && sb.y > 0) sharedRect.SetSizeWithCurrentAnchors(RectTransform.Axis.Vertical, sb.y);
+                    }
                     var ap = sharedRect.anchoredPosition;
-                    var rootless = real.parent == null && !boxes.ContainsKey(real);
+                    var rootless = real.parent == null && fr.parent == null;
                     if (f.TryGetValue("m_AnchoredPosition.x", out var x) && x is double xd) { ap.x = 0; sharedRect.anchoredPosition = ap; ap.x = rootless ? R((float)xd) : R(pr.xMin + (float)xd - Corner().x); sharedRect.anchoredPosition = ap; }
                     if (f.TryGetValue("m_AnchoredPosition.y", out var y) && y is double yd) { ap.y = 0; sharedRect.anchoredPosition = ap; ap.y = rootless ? R(-(float)yd) : R(pr.yMax - (float)yd - Corner().y); sharedRect.anchoredPosition = ap; }
+                    if (!f.ContainsKey("m_SizeDelta.x") || !f.ContainsKey("m_SizeDelta.y"))
+                    {
+                        sharedRect.sizeDelta = new Vector2(
+                            f.ContainsKey("m_SizeDelta.x") ? sharedRect.sizeDelta.x : origSizeDelta.x,
+                            f.ContainsKey("m_SizeDelta.y") ? sharedRect.sizeDelta.y : origSizeDelta.y
+                        );
+                    }
                 }
                 if (m != null && f.ContainsKey("m_LocalEulerAnglesHint.z"))
                 {
@@ -379,7 +479,7 @@ namespace F2U
                 if (!l.clear && l.Unity != null && resolved.TryGetValue(l.Unity, out var o) && o is Transform t
                     && Placed.TryGetValue(l.Property ?? "", out var k) && kindOf(l.FieldPath) == k)
                 {
-                    scratch.Fact(t, l.Property, l.value, l.box);
+                    scratch.Fact(t, l.Property, l.value, l.box, l.frame);
                     out_.Add(l);
                 }
             return out_;

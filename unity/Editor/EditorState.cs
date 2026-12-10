@@ -58,6 +58,8 @@ namespace F2U
 
         public bool IsBusy(BusyDomain domain) => busyCounts.TryGetValue(domain, out var c) && c > 0;
         public bool AnyBusy => busyCounts.Values.Any(c => c > 0);
+        public bool BlockingBusy =>
+            IsBusy(BusyDomain.Doc) || IsBusy(BusyDomain.Tree) || IsBusy(BusyDomain.Rule) || IsBusy(BusyDomain.Unity);
         public string BusyLabel
         {
             get

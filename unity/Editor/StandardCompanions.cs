@@ -161,7 +161,7 @@ namespace F2U
             wanted.All(n => Array.IndexOf(prop.enumNames, n) >= 0);
     }
 
-    sealed class GraphicPaintCompanion : IRoundtripCompanion
+    sealed class GraphicPaintCompanion : IRoundtripCompanion, IRoundtripFrameConverter
     {
         public bool AppliesTo(Object target)
         {
@@ -183,9 +183,40 @@ namespace F2U
                     return figmaKind == "paints" ? true : (bool?)null;
                 case "m_Enabled":
                     return figmaKind == "paints" || figmaKind == "bool" || figmaKind == "any" ? true : (bool?)null;
+                case "m_FillAmount":
+                    return figmaKind == "px.width" || figmaKind == "px.height" || figmaKind == "unit01" || figmaKind == "any" ? true : (bool?)null;
                 default:
                     return null;
             }
+        }
+
+        public bool TryConvert(string figmaKind, object figmaValue, Object target, string propertyPath, SerializedProperty prop, Vector2? parentSize, Vector2? selfSize, out string reason)
+        {
+            reason = null;
+            if (propertyPath != "m_FillAmount" || prop.propertyType != SerializedPropertyType.Float)
+                return false;
+            if (figmaKind != "px.width" && figmaKind != "px.height")
+                return false;
+            if (!(figmaValue is double d) || double.IsNaN(d) || double.IsInfinity(d))
+            {
+                reason = "figma";
+                return false;
+            }
+            var denom = 0f;
+            if (target is Component comp && comp.transform is RectTransform rt)
+            {
+                var r = rt.rect;
+                denom = figmaKind == "px.width" ? r.width : r.height;
+            }
+            if (denom <= 0f && parentSize is Vector2 ps)
+                denom = figmaKind == "px.width" ? ps.x : ps.y;
+            if (denom <= 0f)
+            {
+                reason = "figma";
+                return false;
+            }
+            prop.floatValue = Mathf.Clamp01((float)d / denom);
+            return true;
         }
 
         public bool TryConvert(string figmaKind, object figmaValue, Object target, string propertyPath, SerializedProperty prop, out string reason)
@@ -311,24 +342,30 @@ namespace F2U
         static string FindLayoutDriverName(GameObject go, bool selfOnly)
         {
             if (go == null) return null;
+            string fallback = null;
             foreach (var c in go.GetComponents<Component>())
             {
                 if (c == null) continue;
                 if (c is Behaviour b && !b.enabled) continue;
-                var typeName = c.GetType().Name;
+                var t = c.GetType();
                 if (selfOnly)
                 {
-                    if (typeName == "ContentSizeFitter" || typeName == "AspectRatioFitter")
-                        return typeName;
+                    if (ImplementsInterface(t, "UnityEngine.UI.ILayoutSelfController"))
+                        return t.Name;
                 }
                 else
                 {
-                    if (typeName.EndsWith("LayoutGroup", StringComparison.Ordinal))
-                        return typeName;
+                    if (ImplementsInterface(t, "UnityEngine.UI.ILayoutGroup"))
+                        return t.Name;
+                    if (fallback == null && ImplementsInterface(t, "UnityEngine.UI.ILayoutController"))
+                        fallback = t.Name;
                 }
             }
-            return null;
+            return fallback;
         }
+
+        static bool ImplementsInterface(Type t, string fullName) =>
+            t.GetInterfaces().Any(i => i.FullName == fullName);
 
         public void CollectWrites(RoundtripNodeContext ctx, List<RoundtripWrite> writes) { }
     }

@@ -191,6 +191,21 @@ namespace F2U
         }
     }
 
+    class FrameBox
+    {
+        public List<object> parent, self;
+
+        public static FrameBox Read(object v)
+        {
+            if (!(v is Dictionary<string, object>)) return null;
+            return new FrameBox
+            {
+                parent = v.At("parent") as List<object>,
+                self = v.At("self") as List<object>,
+            };
+        }
+    }
+
     class TargetOp
     {
         public string kind;
@@ -199,6 +214,7 @@ namespace F2U
         public int siblingIndex;
         public string property, source, field;
         public object value;
+        public FrameBox frame;
         public List<object> box, declared, components, places;
         public List<object> keepOverrides, dropOverrides;
         public WrittenOverride recordWritten, consumeWritten;
@@ -226,6 +242,7 @@ namespace F2U
                 field = v.At("field").Str(),
                 value = v.At("value"),
                 box = v.At("box") as List<object>,
+                frame = FrameBox.Read(v.At("frame")),
                 declared = v.At("declared") as List<object>,
                 components = v.At("components") as List<object>,
                 places = v.At("places") as List<object>,
@@ -411,6 +428,7 @@ namespace F2U
         public List<object> pair, declared;
         public string at;
         public object value;
+        public FrameBox frame;
         public List<object> box;
         public bool clear;
         public LeafResolution resolution { get; set; }
@@ -426,6 +444,7 @@ namespace F2U
             at = v.At("at").Str(),
             value = v.At("value"),
             box = v.At("box") as List<object>,
+            frame = FrameBox.Read(v.At("frame")),
             clear = v.At("clear") is bool c && c,
         };
     }
@@ -435,6 +454,7 @@ namespace F2U
         public int index;
         public string type, field, property;
         public object value;
+        public FrameBox frame;
         public List<object> box;
         public bool clear;
 
@@ -446,6 +466,7 @@ namespace F2U
             property = v.At("property").Str(),
             value = v.At("value"),
             box = v.At("box") as List<object>,
+            frame = FrameBox.Read(v.At("frame")),
             clear = v.At("clear").Flag(),
         };
     }
@@ -529,7 +550,7 @@ namespace F2U
                 var meaning = Meaning.TryGetValue(g.Key, out var m) ? " - " + m : "";
                 return "  " + g.Key + " x" + g.Count() + meaning + (where.Count > 0 ? " (" + string.Join(", ", where) + more + ")" : "");
             });
-            return "Roundtrip " + command + ": " + faults.Count + " fault(s)\n" + string.Join("\n", lines);
+            return "Figma Unity Roundtrip " + command + ": " + faults.Count + " fault(s)\n" + string.Join("\n", lines);
         }
 
         public static string SuppressedSummary(IReadOnlyList<SuppressedEntry> suppressed, string command)
@@ -544,7 +565,7 @@ namespace F2U
                 var meaning = Meaning.TryGetValue(g.Key, out var m) ? " - " + m : "";
                 return "  " + g.Key + " x" + g.Count() + meaning + (where.Count > 0 ? " (" + string.Join(", ", where) + more + ")" : "");
             });
-            return "Roundtrip " + command + ": " + suppressed.Count + " suppressed\n" + string.Join("\n", lines);
+            return "Figma Unity Roundtrip " + command + ": " + suppressed.Count + " suppressed\n" + string.Join("\n", lines);
         }
     }
 }

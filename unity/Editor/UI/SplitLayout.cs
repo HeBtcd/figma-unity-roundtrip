@@ -41,11 +41,177 @@ namespace F2U
             return img;
         }
 
-        sealed class BindSlotMeta
+        sealed class BindIndicatorRefs
         {
-            public Action OnClick;
-            public bool HoverUnlink;
-            public string BaseIcon;
+            public VisualElement Icon;
+            public Label Count;
+        }
+
+        static readonly string[] StatusPillKindClasses =
+        {
+            "f2u-status-pill--excl",
+            "f2u-status-pill--pass",
+            "f2u-status-pill--swap",
+            "f2u-status-pill--ro",
+        };
+
+        public static Label CreateStatusPill(string name = null)
+        {
+            var pill = new Label { pickingMode = PickingMode.Ignore };
+            if (!string.IsNullOrEmpty(name)) pill.name = name;
+            pill.AddToClassList("f2u-status-pill");
+            pill.style.display = DisplayStyle.None;
+            return pill;
+        }
+
+        public static void SetStatusPill(Label pill, string text, string kind, string tooltip = null)
+        {
+            if (pill == null) return;
+            foreach (var cls in StatusPillKindClasses) pill.RemoveFromClassList(cls);
+            if (string.IsNullOrEmpty(kind))
+            {
+                pill.text = string.Empty;
+                pill.tooltip = null;
+                pill.pickingMode = PickingMode.Ignore;
+                pill.style.display = DisplayStyle.None;
+                return;
+            }
+            pill.text = text ?? string.Empty;
+            pill.tooltip = string.IsNullOrEmpty(tooltip) ? null : tooltip;
+            pill.pickingMode = string.IsNullOrEmpty(tooltip) ? PickingMode.Ignore : PickingMode.Position;
+            pill.AddToClassList("f2u-status-pill--" + kind);
+            pill.style.display = DisplayStyle.Flex;
+        }
+
+        public static VisualElement CreateBindIndicator(string name = null)
+        {
+            var slot = new VisualElement { pickingMode = PickingMode.Ignore };
+            if (!string.IsNullOrEmpty(name)) slot.name = name;
+            slot.AddToClassList("f2u-row-bind");
+            slot.AddToClassList("f2u-bind-indicator");
+            slot.style.display = DisplayStyle.None;
+
+            var icon = EditorIcons.Create(EditorIconKind.Linked, Mathf.Max(11f, Mathf.Round(IconSize * 0.85f)));
+            slot.Add(icon);
+
+            var countLabel = new Label { pickingMode = PickingMode.Ignore };
+            countLabel.AddToClassList("f2u-bind-count");
+            countLabel.style.display = DisplayStyle.None;
+            slot.Add(countLabel);
+
+            slot.userData = new BindIndicatorRefs { Icon = icon, Count = countLabel };
+            return slot;
+        }
+
+        public static void SetBindIndicator(VisualElement slot, string state, int count, string tooltip)
+        {
+            if (slot == null) return;
+            slot.RemoveFromClassList("f2u-bind-indicator--inherited");
+            slot.RemoveFromClassList("f2u-row-bind--inherited");
+
+            var refs = slot.userData as BindIndicatorRefs;
+            var countLabel = refs != null ? refs.Count : slot.Q<Label>(className: "f2u-bind-count");
+
+            if (state != "direct" && state != "inherited")
+            {
+                slot.tooltip = null;
+                slot.pickingMode = PickingMode.Ignore;
+                slot.style.display = DisplayStyle.None;
+                if (countLabel != null)
+                {
+                    countLabel.text = string.Empty;
+                    countLabel.style.display = DisplayStyle.None;
+                }
+                return;
+            }
+
+            if (state == "inherited")
+            {
+                slot.AddToClassList("f2u-bind-indicator--inherited");
+                slot.AddToClassList("f2u-row-bind--inherited");
+            }
+            if (refs?.Icon != null) EditorIcons.SetKind(refs.Icon, EditorIconKind.Linked);
+
+            if (countLabel != null)
+            {
+                if (count > 1)
+                {
+                    countLabel.text = $"×{count}";
+                    countLabel.style.display = DisplayStyle.Flex;
+                }
+                else
+                {
+                    countLabel.text = string.Empty;
+                    countLabel.style.display = DisplayStyle.None;
+                }
+            }
+
+            slot.tooltip = string.IsNullOrEmpty(tooltip) ? null : tooltip;
+            slot.pickingMode = PickingMode.Position;
+            slot.style.display = DisplayStyle.Flex;
+        }
+
+        public static Button CreateHoverIconBtn(EditorIconKind kind, string name, string tooltip, Action onClick)
+        {
+            var btn = new Button(onClick) { tooltip = tooltip };
+            if (!string.IsNullOrEmpty(name)) btn.name = name;
+            btn.AddToClassList("f2u-icon-btn");
+            var icon = EditorIcons.Create(kind, Mathf.Max(11f, Mathf.Round(IconSize * 0.8f)));
+            btn.Add(icon);
+            btn.userData = icon;
+            btn.RegisterCallback<PointerDownEvent>(e => e.StopPropagation());
+            btn.RegisterCallback<PointerUpEvent>(e => e.StopPropagation());
+            return btn;
+        }
+
+        public static void UpdateHoverIconBtn(Button btn, EditorIconKind kind, string tooltip, bool visible = true, bool active = false, bool enabled = true)
+        {
+            if (btn == null) return;
+            btn.style.display = visible ? DisplayStyle.Flex : DisplayStyle.None;
+            btn.tooltip = tooltip;
+            btn.EnableInClassList("f2u-icon-btn--active", active);
+            btn.SetEnabled(enabled);
+            var icon = btn.userData as VisualElement ?? btn.Q<VisualElement>(className: "f2u-vec-icon");
+            EditorIcons.SetKind(icon, kind);
+        }
+
+        public static VisualElement CreateHoverStrip(string name = null)
+        {
+            var strip = new VisualElement { pickingMode = PickingMode.Ignore };
+            if (!string.IsNullOrEmpty(name)) strip.name = name;
+            strip.AddToClassList("f2u-hover-actions");
+            strip.AddToClassList("f2u-hover-strip");
+            strip.style.display = DisplayStyle.None;
+
+            var badge = new Label { pickingMode = PickingMode.Ignore };
+            badge.AddToClassList("f2u-hover-bulk-badge");
+            badge.style.display = DisplayStyle.None;
+            strip.Add(badge);
+            strip.userData = badge;
+            return strip;
+        }
+
+        public static void SetHoverStripBulkCount(VisualElement strip, int bulkCount)
+        {
+            if (strip == null) return;
+            var badge = strip.userData as Label ?? strip.Q<Label>(className: "f2u-hover-bulk-badge");
+            if (badge == null)
+            {
+                badge = new Label { pickingMode = PickingMode.Ignore };
+                badge.AddToClassList("f2u-hover-bulk-badge");
+                strip.Insert(0, badge);
+                strip.userData = badge;
+            }
+            if (bulkCount > 1)
+            {
+                badge.text = $"×{bulkCount}";
+                badge.style.display = DisplayStyle.Flex;
+            }
+            else
+            {
+                badge.text = string.Empty;
+                badge.style.display = DisplayStyle.None;
+            }
         }
 
         static readonly Dictionary<string, string> TargetLabelCache = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -110,97 +276,6 @@ namespace F2U
             var st = el.style;
             st.marginLeft = st.marginRight = st.marginTop = st.marginBottom = 0;
             st.paddingLeft = st.paddingRight = st.paddingTop = st.paddingBottom = 0;
-        }
-
-        public static VisualElement CreateBindSlot()
-        {
-            var slot = new VisualElement();
-            slot.AddToClassList("f2u-row-bind");
-            var size = IconSize + 2f;
-            slot.style.width = size;
-            slot.style.height = size;
-            var icon = Icon(null);
-            slot.Add(icon);
-            return slot;
-        }
-
-        public static void SetBindSlot(VisualElement slot, string state, string tooltip, Action onClick = null, bool hoverUnlink = false)
-        {
-            if (slot == null) return;
-            var icon = slot.Q<Image>();
-            slot.RemoveFromClassList("f2u-row-bind--inherited");
-            slot.RemoveFromClassList("f2u-row-bind--act");
-            slot.tooltip = tooltip;
-
-            if (icon == null) return;
-
-            string baseIcon = null;
-            switch (state)
-            {
-                case "direct":
-                    baseIcon = "Linked";
-                    icon.image = EditorGUIUtility.IconContent(baseIcon).image;
-                    icon.style.display = DisplayStyle.Flex;
-                    if (onClick != null) slot.AddToClassList("f2u-row-bind--act");
-                    break;
-                case "inherited":
-                    baseIcon = "Linked";
-                    icon.image = EditorGUIUtility.IconContent(baseIcon).image;
-                    icon.style.display = DisplayStyle.Flex;
-                    slot.AddToClassList("f2u-row-bind--inherited");
-                    if (onClick != null) slot.AddToClassList("f2u-row-bind--act");
-                    break;
-                case "error":
-                    baseIcon = "console.erroricon.sml";
-                    icon.image = EditorGUIUtility.IconContent(baseIcon).image;
-                    icon.style.display = DisplayStyle.Flex;
-                    if (onClick != null) slot.AddToClassList("f2u-row-bind--act");
-                    break;
-                default:
-                    icon.image = null;
-                    icon.style.display = DisplayStyle.None;
-                    slot.tooltip = null;
-                    break;
-            }
-
-            slot.userData = new BindSlotMeta
-            {
-                OnClick = onClick,
-                HoverUnlink = hoverUnlink,
-                BaseIcon = baseIcon,
-            };
-        }
-
-        public static void WireBindSlotClick(VisualElement slot)
-        {
-            slot.RegisterCallback<PointerEnterEvent>(_ =>
-            {
-                if (slot.userData is BindSlotMeta m && m.HoverUnlink && m.OnClick != null)
-                {
-                    var icon = slot.Q<Image>();
-                    if (icon != null) icon.image = EditorGUIUtility.IconContent("Unlinked").image;
-                }
-            });
-            slot.RegisterCallback<PointerLeaveEvent>(_ =>
-            {
-                if (slot.userData is BindSlotMeta m)
-                {
-                    var icon = slot.Q<Image>();
-                    if (icon != null) icon.image = string.IsNullOrEmpty(m.BaseIcon) ? null : EditorGUIUtility.IconContent(m.BaseIcon).image;
-                }
-            });
-            slot.RegisterCallback<PointerDownEvent>(e =>
-            {
-                if (e.button == 0 && slot.userData is BindSlotMeta m && m.OnClick != null) e.StopPropagation();
-            });
-            slot.RegisterCallback<PointerUpEvent>(e =>
-            {
-                if (e.button == 0 && slot.userData is BindSlotMeta m && m.OnClick != null)
-                {
-                    m.OnClick();
-                    e.StopPropagation();
-                }
-            });
         }
     }
 
@@ -289,12 +364,32 @@ namespace F2U
         public void SetPaneVisible(int index, bool visible)
         {
             if (index < 0 || index >= panes.Length) return;
-            var disp = visible ? DisplayStyle.Flex : DisplayStyle.None;
-            panes[index].style.display = disp;
-            if (splitters.Length > 0)
+            panes[index].style.display = visible ? DisplayStyle.Flex : DisplayStyle.None;
+            for (var i = 0; i < splitters.Length; i++)
             {
-                var sp = index > 0 ? splitters[index - 1] : splitters[0];
-                if (sp != null) sp.style.display = disp;
+                var hasLeft = false;
+                for (var l = 0; l <= i; l++)
+                {
+                    if (panes[l].style.display != DisplayStyle.None)
+                    {
+                        hasLeft = true;
+                        break;
+                    }
+                }
+                var hasRight = false;
+                if (hasLeft)
+                {
+                    for (var r = i + 1; r < panes.Length; r++)
+                    {
+                        if (panes[r].style.display != DisplayStyle.None)
+                        {
+                            hasRight = true;
+                            break;
+                        }
+                    }
+                }
+                if (splitters[i] != null)
+                    splitters[i].style.display = (hasLeft && hasRight) ? DisplayStyle.Flex : DisplayStyle.None;
             }
         }
 

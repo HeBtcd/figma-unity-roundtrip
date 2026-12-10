@@ -124,7 +124,7 @@ namespace F2U
                 if (string.IsNullOrEmpty(picked)) return;
                 RoundtripSettings.AddRule(picked);
                 RefreshAll();
-            });
+            }, "Add Rule Table...");
 
             var rules = RoundtripSettings.Rules;
             for (var i = 0; i < rules.Count; i++)
@@ -133,15 +133,12 @@ namespace F2U
                 var path = rules[i];
                 if (RoundtripSettings.IsBuiltinDefault(path)) continue;
                 var exists = File.Exists(path);
-                var isLegacy = !exists && RoundtripSettings.IsLegacyTemplatePath(path);
                 var enabled = RoundtripSettings.On(path);
 
                 var row = new VisualElement();
                 row.AddToClassList("f2u-row");
                 row.style.minHeight = NativeUi.RowHeight;
-                row.tooltip = !exists
-                    ? path + (isLegacy ? "\nMissing legacy template (superseded by Built-in Default — safe to remove)" : "\nMissing rule file")
-                    : path;
+                row.tooltip = !exists ? path + "\nMissing rule file" : path;
                 if (!enabled) row.AddToClassList("f2u-row--dim");
 
                 var toggle = new Toggle { value = enabled, tooltip = row.tooltip };
@@ -152,33 +149,65 @@ namespace F2U
                 });
                 row.Add(toggle);
 
-                var labelText = Path.GetFileNameWithoutExtension(path) + (exists ? "" : " [Missing]");
+                var labelText = Path.GetFileNameWithoutExtension(path) + (exists ? "" : " (Missing)");
                 var nameLbl = new Label(labelText) { pickingMode = PickingMode.Ignore };
                 nameLbl.AddToClassList("f2u-name");
                 nameLbl.style.flexGrow = 1f;
-                if (!exists) nameLbl.style.color = new Color(0.95f, 0.45f, 0.35f);
+                nameLbl.style.flexShrink = 1f;
+                nameLbl.style.overflow = Overflow.Hidden;
+                if (!exists) nameLbl.AddToClassList("f2u-error-text");
                 row.Add(nameLbl);
 
-                var upBtn = MakeIconTextButton("▲", idx > 0, () =>
+                var actions = new VisualElement { pickingMode = PickingMode.Ignore };
+                actions.AddToClassList("f2u-hover-strip");
+                actions.style.display = DisplayStyle.None;
+
+                var upBtn = MakeIconButton(EditorIconKind.ChevronUp, "Move Up", idx > 0, () =>
                 {
                     RoundtripSettings.MoveRule(idx, -1);
                     RefreshAll();
                 });
-                row.Add(upBtn);
+                actions.Add(upBtn);
 
-                var downBtn = MakeIconTextButton("▼", idx < rules.Count - 1, () =>
+                var downBtn = MakeIconButton(EditorIconKind.ChevronDown, "Move Down", idx < rules.Count - 1, () =>
                 {
                     RoundtripSettings.MoveRule(idx, +1);
                     RefreshAll();
                 });
-                row.Add(downBtn);
+                actions.Add(downBtn);
 
-                var rmBtn = MakeIconButton("winbtn_win_close", true, () =>
+                var rmBtn = MakeIconButton(EditorIconKind.Remove, "Remove Rule", true, () =>
                 {
                     RoundtripSettings.RemoveRule(path);
                     RefreshAll();
                 });
-                row.Add(rmBtn);
+                actions.Add(rmBtn);
+                row.Add(actions);
+
+                var canWriteTarget = exists && enabled && path.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase);
+                if (canWriteTarget)
+                {
+                    var isWriteTarget = RoundtripSettings.SamePath(RoundtripSettings.Edit, path);
+                    var writeBtn = new Button(() =>
+                    {
+                        RoundtripSettings.SetWriteTarget(isWriteTarget ? "" : path);
+                        RefreshAll();
+                    })
+                    {
+                        name = "f2u-rules-write-" + Path.GetFileNameWithoutExtension(path),
+                        text = isWriteTarget ? "Writing" : "Write",
+                        tooltip = isWriteTarget
+                            ? "Active write target (click to reset to Doc Rule)"
+                            : "Set as active write target",
+                    };
+                    writeBtn.AddToClassList("f2u-mode-seg");
+                    writeBtn.style.flexShrink = 0f;
+                    writeBtn.EnableInClassList("f2u-icon-btn--active", isWriteTarget);
+                    row.Add(writeBtn);
+                }
+
+                row.RegisterCallback<PointerEnterEvent>(_ => actions.style.display = DisplayStyle.Flex);
+                row.RegisterCallback<PointerLeaveEvent>(_ => actions.style.display = DisplayStyle.None);
 
                 body.Add(row);
             }
@@ -244,7 +273,7 @@ namespace F2U
             onChanged?.Invoke();
         }
 
-        void AddSectionHeader(string title, Action onAdd)
+        void AddSectionHeader(string title, Action onAdd, string addTooltip = null)
         {
             var head = new VisualElement();
             head.AddToClassList("f2u-config-head");
@@ -255,26 +284,18 @@ namespace F2U
 
             if (onAdd != null)
             {
-                var addBtn = new ToolbarButton(onAdd) { tooltip = title };
+                var addBtn = new ToolbarButton(onAdd) { tooltip = addTooltip ?? title };
                 addBtn.Add(NativeUi.Icon("Toolbar Plus"));
                 head.Add(addBtn);
             }
             body.Add(head);
         }
 
-        static Button MakeIconTextButton(string text, bool enabled, Action onClick)
+        static Button MakeIconButton(EditorIconKind kind, string tooltip, bool enabled, Action onClick)
         {
-            var btn = new Button(onClick) { text = text };
+            var btn = new Button(onClick) { tooltip = tooltip };
             btn.AddToClassList("f2u-config-btn");
-            btn.SetEnabled(enabled);
-            return btn;
-        }
-
-        static Button MakeIconButton(string iconName, bool enabled, Action onClick)
-        {
-            var btn = new Button(onClick);
-            btn.AddToClassList("f2u-config-btn");
-            btn.Add(NativeUi.Icon(iconName, 0.85f));
+            btn.Add(EditorIcons.Create(kind, Mathf.Max(11f, Mathf.Round(NativeUi.IconSize * 0.85f))));
             btn.SetEnabled(enabled);
             return btn;
         }

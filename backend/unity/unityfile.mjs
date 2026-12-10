@@ -85,10 +85,21 @@ const instanceMembers = (model, prefab, object, sourceOf) => {
     members,
     guid,
     source: src,
+    srcChain: base.srcChain,
     mods: [...(base.mods ?? []), ...appliedMods],
     removed: [...removed],
     addedInPrefab: base.addedInPrefab === true,
   };
+};
+
+export const sourceChain = (model, g, sourceOf) => {
+  const o = objectOf(model, g, sourceOf);
+  if (!o) return [];
+  if (o.g?.prefab && o.g.prefab !== '0' && o.guid) {
+    const first = gidOf(GID_FILE, o.guid, `${o.g.object}`, '0');
+    return o.srcChain?.[0] === first ? o.srcChain : [first, ...(o.srcChain ?? [])];
+  }
+  return o.srcChain ?? [];
 };
 
 export const objectOf = (model, g, sourceOf) => {
@@ -113,7 +124,7 @@ export const goOf = (model, g, sourceOf) => {
   if (!o) return null;
   if (o.classId === 1) return o.g ?? g;
   const go = o.members?.m_GameObject?.$ref;
-  return go ? { ...g, object: `${go}` } : null;
+  return go ? { ...(o.g ?? g), object: `${go}` } : null;
 };
 const transformOf = (model, goG, sourceOf) => {
   const go = objectOf(model, goG, sourceOf);

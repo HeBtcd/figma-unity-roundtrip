@@ -143,6 +143,7 @@ export const PRINTED_UNLESS = [
   ['rectangleCornerRadiiIndependent', false, 'cornerRadius'],
   ['mixedFields', [], 'name'],
   ['symbolData', { symbolOverrides: [] }, 'componentId'],
+  ['derivedSymbolData', [], 'componentId'],
 ];
 
 const STRUCTURE = new Set(['id', 'type', 'children']);

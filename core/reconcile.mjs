@@ -1,4 +1,6 @@
 
+import { parseConstField } from './rows.mjs';
+
 const isStr = x => typeof x === 'string';
 const isObj = x => x != null && typeof x === 'object' && !Array.isArray(x);
 const arr = x => (Array.isArray(x) ? x : []);
@@ -54,12 +56,7 @@ const derivationOf = (nodes, side, faults, siblingsToo) => {
       n.proto = null;
     }
   }
-  const deps = n => [...new Set([
-    ...(siblingsToo && n.parent ? [n.parent, ...nodes.get(n.parent).kids.flatMap(k => [nodes.get(k).from, nodes.get(k).proto]).filter(f => f && f !== n.id)] : []),
-    ...(n.from ? [n.from] : []),
-    ...(n.proto ? [n.proto] : []),
-  ])];
-  for (;;) {
+  const kahn = deps => {
     const order = [];
     const waiting = new Map([...nodes.values()].map(n => [n.id, deps(n).length]));
     const users = new Map([...nodes.keys()].map(id => [id, []]));
@@ -70,8 +67,18 @@ const derivationOf = (nodes, side, faults, siblingsToo) => {
       order.push(id);
       for (const u of users.get(id)) { waiting.set(u, waiting.get(u) - 1); if (waiting.get(u) === 0) ready.push(u); }
     }
-    if (order.length === nodes.size) return order;
-    const done = new Set(order);
+    return order;
+  };
+  const coreDeps = n => [...new Set([
+    ...(siblingsToo && n.parent ? [n.parent] : []),
+    ...(n.from ? [n.from] : []),
+    ...(n.proto ? [n.proto] : []),
+  ])];
+  let coreOrder;
+  for (;;) {
+    coreOrder = kahn(coreDeps);
+    if (coreOrder.length === nodes.size) break;
+    const done = new Set(coreOrder);
     for (const id of nodes.keys()) {
       const n = nodes.get(id);
       if (!done.has(id) && (n.from || n.proto)) {
@@ -81,16 +88,41 @@ const derivationOf = (nodes, side, faults, siblingsToo) => {
       }
     }
   }
+  if (!siblingsToo) return coreOrder;
+  const sibExtra = new Map();
+  for (const n of nodes.values()) {
+    if (n.parent && (n.from || n.proto)) {
+      const xs = nodes.get(n.parent).kids.flatMap(k => [nodes.get(k).from, nodes.get(k).proto]).filter(f => f && f !== n.id);
+      if (xs.length) sibExtra.set(n.id, xs);
+    }
+  }
+  if (sibExtra.size === 0) return coreOrder;
+  for (;;) {
+    const order = kahn(n => sibExtra.has(n.id) ? [...new Set([...coreDeps(n), ...sibExtra.get(n.id)])] : coreDeps(n));
+    if (order.length === nodes.size) return order;
+    const done = new Set(order);
+    let dropped = false;
+    for (const id of [...sibExtra.keys()]) {
+      if (!done.has(id)) { sibExtra.delete(id); dropped = true; }
+    }
+    if (!dropped) return coreOrder;
+  }
 };
 
 const sourceOf = (raw, faults) => {
   const nodes = forestOf(raw?.nodes, 'source', faults);
   for (const n of nodes.values()) {
-    n.names = arr(n.raw.names).filter(x => isObj(x) && isStr(x.key) && (x.reach === 'spec' || x.reach === 'gen'));
+    n.names = arr(n.raw.names).filter(x => isObj(x) && isStr(x.key) && (x.reach === 'spec' || x.reach === 'comp' || x.reach === 'gen'));
     if (n.names.length !== arr(n.raw.names).length) faults.push({ kind: 'malformed', side: 'source', node: n.id });
     n.facts = new Map();
     for (const [a, f] of Object.entries(isObj(n.raw.facts) ? n.raw.facts : {})) {
-      if (isObj(f) && 'set' in f) n.facts.set(a, f.inherited === true ? { set: f.set, inherited: true } : { set: f.set });
+      if (isObj(f) && 'set' in f) {
+        const o = { set: f.set };
+        if (f.inherited === true) o.inherited = true;
+        if (f.derived === true) o.derived = true;
+        if (f.frameRelative === true) o.frameRelative = true;
+        n.facts.set(a, o);
+      }
       else if (isObj(f) && f.unset === true) n.facts.set(a, 'unset');
       else faults.push({ kind: 'malformed', side: 'source', node: n.id, attr: a });
     }
@@ -122,8 +154,11 @@ const rulesOf = (raw, faults) => {
     else if (ok && attr === '' && tattr === '' && target.length > 1 && target[0] === '=') add(pairs, key, { table: t, target: target.slice(1) });
     else if (ok && attr === '' && tattr === '' && target.startsWith('./') && target.length > 2) add(parts, key, { table: t, target });
     else if (ok && attr === '' && tattr === '' && target.length > 1 && target[0] === '^') add(places, key, { table: t, target: target.slice(1) });
-    else if (ok && attr !== '' && tattr !== '' && (target === '.' || (target.startsWith('./') && target.length > 2) || (target.length > 1 && target[0] === '=')))
-      add(writes, key, { table: t, attr, tattr, target });
+    else if (ok && attr !== '' && tattr !== '' && (target === '.' || (target.startsWith('./') && target.length > 2) || (target.length > 1 && target[0] === '='))) {
+      const cst = parseConstField(attr);
+      if (cst && !cst.ok) faults.push({ kind: 'bad-row', row: arr(row) });
+      else add(writes, key, { table: t, attr, tattr, target, ...(cst ? { isConst: true, constVal: cst.value } : {}) });
+    }
     else faults.push({ kind: 'bad-row', row: arr(row) });
   }));
   return { pairs, excludes, passes, writes, parts, places };
@@ -187,9 +222,9 @@ export function reconcile(sourceIR, targetIR, rules, ownership) {
   const strictDescendants = t => { const out = []; const stack = [...(T.nodes.get(t)?.kids ?? [])]; while (stack.length) { const x = stack.pop(); out.push(x); stack.push(...T.nodes.get(x).kids); } return out; };
   const matches = (s, m) => s.names.flatMap((name, i) => arr(m.get(name.key)).map(row => ({ key: name.key, row, rank: [i, row.table], reach: name.reach })));
 
-  const suppressGenSpecOnly = (id, ms) => {
+  const suppressGenSpecOnly = (id, ms, allowComp = false) => {
     for (const m of ms) {
-      if (m.reach !== 'gen') continue;
+      if (m.reach === 'spec' || (allowComp && m.reach === 'comp')) continue;
       const entry = { kind: 'gen-spec-only', source: id, rank: m.rank };
       if (m.row.target !== undefined) entry.target = { node: m.row.target };
       suppressed.push(entry);
@@ -208,8 +243,8 @@ export function reconcile(sourceIR, targetIR, rules, ownership) {
   for (const s of S.nodes.values()) {
     if (excluded.has(s.id)) continue;
     const ms = matches(s, R.passes);
-    suppressGenSpecOnly(s.id, ms);
-    if (ms.some(m => m.reach === 'spec')) passed.add(s.id);
+    suppressGenSpecOnly(s.id, ms, true);
+    if (ms.some(m => m.reach === 'spec' || m.reach === 'comp')) passed.add(s.id);
   }
 
   const state = new Map();
@@ -272,33 +307,44 @@ export function reconcile(sourceIR, targetIR, rules, ownership) {
     if (targets.length > 1) { faults.push({ kind: 'conflict', source: id, targets }); state.set(id, { held: true }); continue; }
     if (targets.length === 1) placeOf.set(id, targets[0]);
   }
-  const slotMasterOf = s => {
+  const mastersOf = s => {
+    const out = [];
+    if (s.proto != null) {
+      const seen = new Set();
+      for (let x = s.proto; x != null && !seen.has(x); ) {
+        seen.add(x);
+        const p = state.get(x)?.paired;
+        if (p) out.push({ role: 'proto', target: p });
+        x = S.nodes.get(x)?.proto ?? S.nodes.get(x)?.from ?? null;
+      }
+    }
+    if (!placeOf.has(s.id) && s.parent != null) {
+      const member = matches(s, R.pairs).find(m => m.reach === 'comp' && m.key.includes('/') && T.nodes.has(m.row.target))?.row.target;
+      if (member) out.push({ role: 'comp', target: member });
+    }
     const seen = new Set();
     for (let x = s.from; x != null && !seen.has(x); x = S.nodes.get(x)?.from ?? null) {
       seen.add(x);
       const p = state.get(x)?.paired;
-      if (p) return p;
+      if (p) out.push({ role: 'slot', target: p });
     }
-    return null;
+    return out;
   };
-  const protoMasterOf = s => {
-    if (s.proto == null) return slotMasterOf(s);
-    const seen = new Set();
-    for (let x = s.proto; x != null && !seen.has(x); ) {
-      seen.add(x);
-      const p = state.get(x)?.paired;
-      if (p) return p;
-      x = S.nodes.get(x)?.proto ?? S.nodes.get(x)?.from ?? null;
-    }
-    return null;
+  const slotMasterIn = (s, useComp = false) => {
+    const ms = mastersOf(s);
+    return (useComp ? ms.find(m => m.role === 'comp') : null)?.target ?? ms.find(m => m.role === 'slot')?.target ?? null;
+  };
+  const protoMasterIn = s => {
+    const ms = mastersOf(s);
+    return (s.proto != null ? ms.find(m => m.role === 'proto') : ms.find(m => m.role === 'slot'))?.target ?? null;
   };
   const eligible = new Set([...S.nodes.keys()].filter(id => !state.has(id)));
   const taken = new Set([...state.values()].filter(st => st.paired).map(st => st.paired));
-  const twinsOf = (s, ok) => {
+  const twinsOf = (s, ok, useComp = false) => {
     const ep = effectiveParentOf(s.id);
     const sibs = placeOf.has(s.id) || ep === null ? [s.id] : effectiveKids(ep);
-    const sm = slotMasterOf(s);
-    return sibs.filter(k => ok(k) && slotMasterOf(S.nodes.get(k)) === sm);
+    const sm = slotMasterIn(s, useComp);
+    return sibs.filter(k => ok(k) && slotMasterIn(S.nodes.get(k), useComp) === sm);
   };
   const unboundBelow = t => { const out = []; const stack = [...T.nodes.get(t).kids]; while (stack.length) { const x = stack.pop(); if (taken.has(x)) continue; out.push(x); stack.push(...T.nodes.get(x).kids); } return out; };
   const settled = new Set(state.keys());
@@ -311,10 +357,12 @@ export function reconcile(sourceIR, targetIR, rules, ownership) {
       const s = S.nodes.get(id);
       if (shared.has(id)) { pass.push({ kind: 'ambiguous', source: id, targets: [shared.get(id)] }); state.set(id, { held: true }); continue; }
       const ep = effectiveParentOf(id);
-      const master = slotMasterOf(s), scope = (ep && state.get(ep)?.paired) || placeOf.get(id);
+      const scope = (ep && state.get(ep)?.paired) || placeOf.get(id);
+      const useComp = Boolean(scope && !placeOf.has(id));
+      const master = slotMasterIn(s, useComp);
       if (master && scope) {
         const cands = nearest(unboundBelow(scope), master, 1);
-        if (cands.length === 1 && twinsOf(s, k => eligible.has(k)).length === 1) { state.set(id, { paired: cands[0], via: 'derived' }); continue; }
+        if (cands.length === 1 && twinsOf(s, k => eligible.has(k), useComp).length === 1) { state.set(id, { paired: cands[0], via: 'derived' }); continue; }
         if (cands.length) { pass.push({ kind: 'ambiguous', source: id, targets: cands }); state.set(id, { held: true }); continue; }
       }
       state.set(id, { free: true });
@@ -357,7 +405,7 @@ export function reconcile(sourceIR, targetIR, rules, ownership) {
     const s = S.nodes.get(id);
     const t = state.get(id)?.paired;
     if (!t) continue;
-    const pm = protoMasterOf(s);
+    const pm = protoMasterIn(s);
     if (pm && !deltaStar(t).has(pm)) {
       const isSwap = s.proto != null || (T.nodes.get(t)?.from != null && T.nodes.get(pm)?.parent === null);
       if (isSwap && owns(t) && pairedToCount.get(t) === 1) {
@@ -369,7 +417,7 @@ export function reconcile(sourceIR, targetIR, rules, ownership) {
         if (isSwap && !owns(t)) suppressed.push({ kind: 'non-owned-swap', source: id, target: { node: t } });
       }
     } else if (s.proto != null && !pm) {
-      const sm = slotMasterOf(s);
+      const sm = slotMasterIn(s);
       if (sm && !deltaStar(t).has(sm)) faults.push({ kind: 'mismatch', source: id, target: t, master: sm });
     }
   }
@@ -381,7 +429,7 @@ export function reconcile(sourceIR, targetIR, rules, ownership) {
     const held = state.get(id)?.held;
     const ep = effectiveParentOf(id);
     const parentSealed = ep != null && inSealedPrefab.has(ep);
-    if (parentSealed || (!held && protoMasterOf(s) != null))
+    if (parentSealed || (!held && protoMasterIn(s) != null))
       inSealedPrefab.add(id);
   }
   const created = new Map();
@@ -406,17 +454,17 @@ export function reconcile(sourceIR, targetIR, rules, ownership) {
       }
       continue;
     }
-    const slotMaster = slotMasterOf(s);
-    const protoMaster = protoMasterOf(s);
+    const slotMaster = slotMasterIn(s, true);
+    const protoMaster = protoMasterIn(s);
     const image = place ? undefined : (created.get(ep)?.image ?? replaced.get(ep)?.image);
     const inCopy = slotMaster && image ? nearest(strictDescendants(image), slotMaster, 0) : [];
-    if (inCopy.length === 1 && twinsOf(s, k => state.get(k)?.free).length === 1) {
+    if (inCopy.length === 1 && twinsOf(s, k => state.get(k)?.free, true).length === 1) {
       let effImage = inCopy[0];
       if (s.proto != null && protoMaster && !deltaStar(inCopy[0]).has(protoMaster)) {
         replaces.push({ seed: id, target: { seed: id }, from: inCopy[0], to: protoMaster });
         effImage = protoMaster;
       }
-      created.set(id, { image: effImage });
+      created.set(id, { image: effImage, implied: true });
       creates.push({ seed: id, parent, after: null, from: inCopy[0], parts: partsOf(s), implied: true });
       continue;
     }
@@ -436,7 +484,7 @@ export function reconcile(sourceIR, targetIR, rules, ownership) {
   }
 
   const isDerivedTarget = (s, target) => {
-    const pm = protoMasterOf(s);
+    const pm = protoMasterIn(s) ?? slotMasterIn(s, true);
     if (!pm) return false;
     if (target.node !== undefined) {
       const owner = T.partOwner.get(target.node) ?? target.node;
@@ -448,6 +496,42 @@ export function reconcile(sourceIR, targetIR, rules, ownership) {
       return !!img && deltaStar(img).has(pm);
     }
     return false;
+  };
+
+  const isPrefabMemberTarget = (s, target) => {
+    if (!isDerivedTarget(s, target)) return false;
+    if (target.node !== undefined) {
+      const owner = T.partOwner.get(target.node) ?? target.node;
+      return isMember(owner);
+    }
+    if (target.seed !== undefined) {
+      return created.get(target.seed)?.implied === true;
+    }
+    return false;
+  };
+  const pairedAncTarget = id => {
+    for (let p = effectiveParentOf(id); p != null; p = effectiveParentOf(p)) {
+      const pt = state.get(p)?.paired;
+      if (pt) return pt;
+    }
+    return null;
+  };
+  const isWrappedMember = (s, target) => {
+    if (target.node === undefined) return false;
+    const owner = T.partOwner.get(target.node) ?? target.node;
+    if (!isMember(owner)) return false;
+    const tParent = T.nodes.get(owner)?.parent ?? null;
+    const anc = pairedAncTarget(s.id);
+    if (!tParent || !anc || tParent === anc) return false;
+    for (let x = T.nodes.get(tParent)?.parent ?? null; x != null; x = T.nodes.get(x)?.parent ?? null) {
+      if (x === anc) return true;
+    }
+    return false;
+  };
+  const isTemplateProtected = (s, target, fact, reach) => {
+    if (reach !== 'gen') return false;
+    if (!isPrefabMemberTarget(s, target)) return false;
+    return fact.inherited === true || (fact.frameRelative === true && isWrappedMember(s, target));
   };
 
   const slots = new Map();
@@ -462,7 +546,7 @@ export function reconcile(sourceIR, targetIR, rules, ownership) {
     const isAbsorbed = absorbed.has(id);
     const self = refOf(id);
     for (const { row, rank, reach } of matches(s, R.writes)) {
-      const fact = s.facts.get(row.attr);
+      const fact = row.isConst ? (s.raw.anchor ? null : { set: row.constVal }) : s.facts.get(row.attr);
       if (!fact) continue;
       if (isAbsorbed && row.target[0] !== '=') {
         suppressed.push({ kind: 'sealed', source: id, attr: row.attr, tattr: row.tattr, rank });
@@ -479,6 +563,15 @@ export function reconcile(sourceIR, targetIR, rules, ownership) {
         if (self.seed) target = { seed: self.seed, part };
         else if (T.nodes.get(self.node).parts.has(part)) target = { node: T.nodes.get(self.node).parts.get(part) };
         else {
+          const nodeTarget = { node: self.node };
+          if (reach !== 'spec' && !owns(self.node)) {
+            suppressed.push({ kind: 'unowned', source: id, attr: row.attr, target: nodeTarget, tattr: row.tattr, rank });
+            continue;
+          }
+          if (fact !== 'unset' && isTemplateProtected(s, nodeTarget, fact, reach)) {
+            suppressed.push({ kind: 'inherited', source: id, attr: row.attr, target: nodeTarget, tattr: row.tattr, rank });
+            continue;
+          }
           const fault = { kind: 'missing-part', source: id, target: self.node, part };
           if (T.nodes.get(self.node).partsKnown) faults.push(fault); else missing(self.node, fault);
           continue;
@@ -492,7 +585,7 @@ export function reconcile(sourceIR, targetIR, rules, ownership) {
         suppressed.push({ kind: 'claimed', source: id, attr: row.attr, target, tattr: row.tattr, rank });
         continue;
       }
-      if (target.node && reach === 'gen' && !owns(target.node)) {
+      if (target.node && reach !== 'spec' && !owns(target.node)) {
         suppressed.push({ kind: 'unowned', source: id, attr: row.attr, target, tattr: row.tattr, rank });
         continue;
       }
@@ -500,7 +593,7 @@ export function reconcile(sourceIR, targetIR, rules, ownership) {
       let fromInherited = false;
       if (fact === 'unset') {
         intent = 'unset';
-      } else if (fact.inherited === true && isDerivedTarget(s, target)) {
+      } else if (isTemplateProtected(s, target, fact, reach)) {
         const wasWritten = target.node !== undefined && written.has(canon([id, target.node, row.tattr]));
         if (!wasWritten) {
           suppressed.push({ kind: 'inherited', source: id, attr: row.attr, target, tattr: row.tattr, rank });

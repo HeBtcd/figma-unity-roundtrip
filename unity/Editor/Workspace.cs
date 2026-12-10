@@ -431,7 +431,7 @@ namespace F2U
             {
                 SessionState.SetBool("Roundtrip.pendingcache.swept", true);
                 try { SweepPendingCacheOnce(w); }
-                catch (Exception e) { Debug.LogWarning("Roundtrip pending cache cleanup failed: " + e.Message); }
+                catch (Exception e) { Debug.LogWarning("Figma Unity Roundtrip pending cache cleanup failed: " + e.Message); }
             }
         }
 
@@ -483,7 +483,7 @@ namespace F2U
                     if (File.Exists(away + ".meta")) File.Move(away + ".meta", path + ".meta");
                     Move(away, path);
                     var asset = AssetDatabase.LoadAssetAtPath<UnityEngine.Object>(path);
-                    if (asset != null) Undo.RegisterCreatedObjectUndo(asset, "Roundtrip Generate");
+                    if (asset != null) Undo.RegisterCreatedObjectUndo(asset, "Figma Unity Roundtrip Generate");
                 }
                 else
                 {
@@ -652,7 +652,7 @@ namespace F2U
             return PairsText(rows ?? Enumerable.Empty<List<object>>(), copy);
         }
 
-        public void WriteRecordsAtomic(string path, string content, bool useUndo = false, string label = "Roundtrip Sync")
+        public void WriteRecordsAtomic(string path, string content, bool useUndo = false, string label = "Figma Unity Roundtrip Sync")
         {
             if (string.IsNullOrEmpty(path)) return;
             var norm = NormPath(path);
