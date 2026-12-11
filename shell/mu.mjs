@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { cellsOf, kindOf } from '../frontend/figma/figma.mjs';
 import { valueOf } from '../backend/unity/value.mjs';
 import { parseGid, gidOf, GID_FILE, GID_REF, parentOf, goOf } from '../backend/unity/unityfile.mjs';
@@ -172,16 +174,57 @@ const composed = (ctx, e, target, cells, opts = null) => {
   return out;
 };
 
-const assets = (ctx, e, cells) => ({
+const sessionOf = (ctx, e) => ctx.ws.sessions.find(s => s.doc === e.doc)?.session ?? null;
+
+const sourceImageOf = (session, rel) => {
+  for (const base of [path.join(session.outDirectory, 'doc'), path.dirname(session.source)]) {
+    const abs = path.resolve(base, rel);
+    const baseAbs = path.resolve(base);
+    if ((abs.startsWith(baseAbs + path.sep) || abs === baseAbs) && fs.existsSync(abs)) return abs;
+  }
+  return null;
+};
+
+const spriteMetaReady = file => {
+  try {
+    const meta = fs.readFileSync(`${file}.meta`, 'utf8');
+    return /^\s*textureType:\s*8\s*$/m.test(meta) && !/^\s*spriteMode:\s*2\s*$/m.test(meta);
+  } catch { return false; }
+};
+
+const imageDefaultOf = (ctx, e, hash, opts) => {
+  if (opts?.imageDefault !== true || typeof hash !== 'string' || !/^[0-9a-zA-Z_-]{1,128}$/.test(hash)) return undefined;
+  const session = sessionOf(ctx, e);
+  const rel = session?.document?.images?.[hash];
+  if (!session || typeof rel !== 'string' || rel.length === 0) return undefined;
+  const sourcePath = sourceImageOf(session, rel);
+  if (!sourcePath) return undefined;
+  const ext = path.extname(rel).toLowerCase();
+  if (!['.png', '.jpg', '.jpeg'].includes(ext)) return undefined;
+  const root = `${ctx.req.generated ?? 'Assets/Roundtrip/Generated'}`.replace(/\\/g, '/').replace(/\/+$/, '');
+  if (root !== 'Assets' && !root.startsWith('Assets/')) return undefined;
+  const assetPath = `${root}/Images/${hash}${ext}`;
+  const guid = ctx.view().guidOf(assetPath);
+  const file = guid ? ctx.view().fileOf(guid) : null;
+  if (guid && file && fs.existsSync(file) && spriteMetaReady(file))
+    return { $ref: '21300000', guid, type: GID_REF };
+  const absAsset = ctx.req?.project ? path.resolve(ctx.req.project, assetPath) : null;
+  if (absAsset && fs.existsSync(absAsset)) return undefined;
+  if (opts?.imageDefaults instanceof Map && !opts.imageDefaults.has(hash))
+    opts.imageDefaults.set(hash, { hash, sourcePath, assetPath });
+  return undefined;
+};
+
+const assets = (ctx, e, cells, opts = null) => ({
   cells, asset: refOf(ctx, assetRefKey(e.node.component)), component: assetRefKey(e.node.component),
-  font: k => refOf(ctx, k), image: hash => refOf(ctx, `image:${hash}`),
+  font: k => refOf(ctx, k), image: hash => refOf(ctx, `image:${hash}`) ?? imageDefaultOf(ctx, e, hash, opts),
 });
 
 export const valueAt = (ctx, e, field, target, cells = new Map(cellsOf(e.node).map(x => [x.path, x.v])), opts = null) => {
   if (!cells.has(field)) return {};
   const out = {};
   const own = field.startsWith('transform.') ? composed(ctx, e, target, cells, opts) : cells;
-  const v = valueOf(kindOf(field), own.get(field), assets(ctx, e, own));
+  const v = valueOf(kindOf(field), own.get(field), assets(ctx, e, own, opts));
   if (v.missing === undefined) out.value = v.v;
   else out.missing = v.missing;
   const box = /^(transform|size)\./.test(field) ? frameOf(ctx, e, target, () => null, null, opts).x?.node.size : null;

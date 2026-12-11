@@ -143,6 +143,7 @@ namespace F2U
                 ["project"] = ProjectRoot,
                 ["work"] = WorkDirectory,
                 ["packages"] = new List<object> { PackageRootPath },
+                ["generated"] = RoundtripSettings.Generated,
                 [WorkspaceSyncMarker] = true,
             };
         }
@@ -157,6 +158,7 @@ namespace F2U
                 ["project"] = ProjectRoot,
                 ["work"] = WorkDirectory,
                 ["packages"] = new List<object> { PackageRootPath },
+                ["generated"] = RoundtripSettings.Generated,
                 ["docs"] = workspace.KernelDocs(),
                 ["pairs"] = pairs,
                 ["records"] = records,

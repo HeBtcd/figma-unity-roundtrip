@@ -225,17 +225,11 @@ namespace F2U
             }
             else
             {
-                if (RoundtripSettings.On(RoundtripSettings.BuiltinDefaultId))
+                foreach (var path in RoundtripSettings.Tables)
                 {
-                    crumbs.Add((RoundtripSettings.BuiltinDefaultId, false, false));
-                    chainSb.Append(RoundtripSettings.BuiltinDefaultId).Append('|');
+                    crumbs.Add((path, false, false));
+                    chainSb.Append(path).Append('|');
                 }
-                foreach (var path in RoundtripSettings.Rules)
-                    if (!RoundtripSettings.IsBuiltinDefault(path) && RoundtripSettings.On(path))
-                    {
-                        crumbs.Add((path, false, false));
-                        chainSb.Append(path).Append('|');
-                    }
             }
             var chainKey = chainSb.ToString();
             if (!string.Equals(chainKey, lastChainKey, StringComparison.Ordinal))

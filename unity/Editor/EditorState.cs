@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Linq;
 using UnityEditor;
@@ -173,7 +173,7 @@ namespace F2U
             var currentTarget = RoundtripSettings.WriteTargetOf(w.CurrentDoc);
             return w.pending
                 .Where(p => p != null && !string.IsNullOrEmpty(p.path) && !RoundtripSettings.IsRecords(p.path)
-                    && (RoundtripSettings.SamePath(p.path, currentTarget) || RoundtripSettings.Rules.Any(r => RoundtripSettings.SamePath(p.path, r))))
+                    && (RoundtripSettings.SamePath(p.path, currentTarget) || RoundtripSettings.Tables.Any(r => RoundtripSettings.SamePath(p.path, r))))
                 .Select(p => p.path.Replace('\\', '/'))
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .Count();

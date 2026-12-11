@@ -754,10 +754,9 @@ namespace F2U
         public List<string> MissingRules()
         {
             var missing = new List<string>();
-            foreach (var r in RoundtripSettings.Rules)
+            foreach (var r in RoundtripSettings.Tables)
             {
                 if (string.IsNullOrEmpty(r) || RoundtripSettings.IsBuiltinDefault(r)) continue;
-                if (!RoundtripSettings.On(r)) continue;
                 if (!TablePresent(r)) missing.Add(r);
             }
             return missing;
@@ -772,10 +771,7 @@ namespace F2U
                 if (!string.Equals(key, lastMissingRulesKey, StringComparison.Ordinal))
                 {
                     lastMissingRulesKey = key;
-                    var hints = missing.Select(p => RoundtripSettings.IsLegacyTemplatePath(p)
-                        ? p + " (superseded by Built-in Default; remove from ProjectSettings/Roundtrip.asset)"
-                        : p);
-                    Debug.LogWarning("F2U missing enabled rule file(s): " + string.Join(", ", hints));
+                    Debug.LogWarning("F2U missing rule table file(s): " + string.Join(", ", missing));
                 }
             }
             else
@@ -914,8 +910,7 @@ namespace F2U
             var rel = path.Replace('\\', '/');
             if (rel.StartsWith(root, StringComparison.OrdinalIgnoreCase)) rel = rel.Substring(root.Length);
             return !RoundtripSettings.IsRecords(rel)
-                && !RoundtripSettings.Rules.Contains(rel)
-                && !string.Equals(rel, RoundtripSettings.DefaultPairs, StringComparison.OrdinalIgnoreCase);
+                && !RoundtripSettings.Tables.Contains(rel);
         }
 
         public bool OpenDoc(string path)

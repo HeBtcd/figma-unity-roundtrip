@@ -106,7 +106,7 @@ namespace F2U
 
         public void CreateGUI()
         {
-            RoundtripSettings.EnsureSeeded();
+    
             var root = rootVisualElement;
             root.name = "f2u-root";
             root.focusable = true;
@@ -1572,6 +1572,14 @@ namespace F2U
             }
 
             if (e.ctrlKey || e.commandKey || e.altKey || e.shiftKey) return;
+
+            if (e.keyCode == KeyCode.Escape && treePane != null && (treePane.HasSearchQuery || treePane.IsSearchFocused))
+            {
+                treePane.ExitSearch();
+                e.StopPropagation();
+                e.PreventDefault();
+                return;
+            }
 
             if (e.keyCode == KeyCode.Escape && treePane != null && treePane.SelectedCount > 0)
             {

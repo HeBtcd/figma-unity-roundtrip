@@ -55,7 +55,7 @@ namespace F2U
             Apply.InvalidateMemberCache(all);
             Kernel.NotifyPathsInvalidated(all);
 
-            var externalRuleChanged = all.Any(p => RoundtripSettings.Rules.Contains(p));
+            var externalRuleChanged = all.Any(p => RoundtripSettings.Tables.Contains(p));
             var externalRecordChanged = RoundtripWindow.held == 0
                 && all.Any(p => RoundtripSettings.IsRecords(p) && !Workspace.instance.ConsumeSelfWrite(p));
             var externalUnityChanged = RoundtripWindow.held == 0

@@ -1218,3 +1218,124 @@ test('ref.component lowering uses asset: namespace orthogonal to node-level pref
     assert.equal(compField?.refs?.[0]?.rows?.[0]?.[2], spriteAsset);
   } finally { wOrth.done(); }
 });
+
+const imageWorld = () => {
+  const HOST = Hx(0x120), HASH = 'abcdef0123456789abcdef0123456789abcdef01';
+  const IMG_SCRIPT = 'fe87c0e1cc204ed48ad3b37840f39efc';
+  const root = gidX(1, HOST, 500), pic = gidX(1, HOST, 300), picImg = gidX(1, HOST, 302), otherPic = gidX(1, HOST, 400);
+  const imageGo = (id, rt, comp, name, father) => [
+    `--- !u!1 &${id}`, 'GameObject:', `  m_Name: ${name}`, '  m_Component:',
+    `  - component: {fileID: ${rt}}`, `  - component: {fileID: ${comp}}`,
+    `--- !u!224 &${rt}`, 'RectTransform:', `  m_GameObject: {fileID: ${id}}`, `  m_Father: {fileID: ${father}}`, '  m_Children: []',
+    `--- !u!114 &${comp}`, 'MonoBehaviour:', `  m_GameObject: {fileID: ${id}}`,
+    `  m_Script: {fileID: 11500000, guid: ${IMG_SCRIPT}, type: 3}`, '  m_Sprite: {fileID: 0}',
+  ].join('\n');
+  const yaml = [goY({ id: 500, name: 'Host', rt: 501, children: [301, 401] }), imageGo(300, 301, 302, 'Pic', 501), imageGo(400, 401, 402, 'OtherPic', 501)].join('\n');
+  const w = world({
+    fileKey: 'IMGD',
+    files: { 'ImgHost.prefab': [HOST, yaml] },
+    page: [nodeD('1:0', 'FRAME', 'Host', { children: [nodeD('1:1', 'RECTANGLE', 'Pic', {
+      fillPaints: [{ type: 'IMAGE', scaleMode: 'FILL', image: { hash: HASH } }],
+    })] })],
+  });
+  const design = JSON.parse(fs.readFileSync(w.doc, 'utf8'));
+  design.images = { [HASH]: `images/${HASH}.png` };
+  fs.writeFileSync(w.doc, JSON.stringify(design));
+  const sourcePath = path.join(path.dirname(w.doc), 'images', `${HASH}.png`);
+  fs.mkdirSync(path.dirname(sourcePath), { recursive: true });
+  fs.writeFileSync(sourcePath, Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+  const def = JSON.parse(fs.readFileSync(new URL('../unity/Templates/default.json', import.meta.url), 'utf8')).pairs;
+  const baseRecords = [['IMGD;1:0', '', root, ''], ['IMGD;1:1', '', pic, '']];
+  const tables = (rows = []) => [rows, def];
+  const sync = (opts = {}) => {
+    const a = dispatch({
+      command: 'sync', project: w.proj, work: w.work, docs: [w.doc],
+      pairs: opts.pairs ?? tables(), records: opts.records ?? baseRecords, made: [], refresh: true,
+      ...(opts.generated ? { generated: opts.generated } : {}),
+    });
+    assert.equal(a.ok, true, a.error);
+    return a;
+  };
+  const writeGenerated = (assetPath, guid, textureType, spriteMode = 1) => {
+    const file = path.join(w.proj, assetPath);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+    fs.writeFileSync(`${file}.meta`, `fileFormatVersion: 2\nguid: ${guid}\ntextureType: ${textureType}\nspriteMode: ${spriteMode}\n`);
+  };
+  const spriteOf = a => a.leaves.find(l => l.pair?.[3] === 'm_Sprite')?.value?.layers?.find(x => x.type === 'IMAGE')?.sprite;
+  return { ...w, HASH, root, pic, picImg, otherPic, baseRecords, tables, sync, sourcePath, writeGenerated, spriteOf };
+};
+
+test('image defaults: owned image fills materialize once, bind explicitly, and never overwrite pre-existing assets', () => {
+  {
+    const w = imageWorld();
+    try {
+      const assetPath = `Assets/Roundtrip/Generated/Images/${w.HASH}.png`;
+      const before = w.sync();
+      assert.deepEqual(before.imageAssets, [{ hash: w.HASH, sourcePath: w.sourcePath, assetPath }]);
+      assert.equal(before.imageAssets[0].kind, undefined);
+      assert.ok(!before.ops.some(o => o.kind === 'write-image'));
+      assert.equal(w.spriteOf(before), null);
+
+      const custom = w.sync({ generated: 'Assets/CustomGen' });
+      assert.equal(custom.imageAssets?.[0]?.assetPath, `Assets/CustomGen/Images/${w.HASH}.png`);
+
+      const guid = Hx(0x121);
+      w.writeGenerated(assetPath, guid, 8, 1);
+      const after = w.sync();
+      assert.ok(!after.imageAssets?.length);
+      assert.deepEqual(w.spriteOf(after), { $ref: '21300000', guid, type: '3' });
+    } finally { w.done(); }
+  }
+
+  {
+    const w = imageWorld();
+    try {
+      const bound = Hx(0x122), boundRef = gidX(1, bound, 21300000);
+      const a = w.sync({ pairs: w.tables([[`image:${w.HASH}`, '', boundRef, '']]) });
+      assert.ok(!a.imageAssets?.length);
+      assert.deepEqual(w.spriteOf(a), { $ref: '21300000', guid: bound, type: '3' });
+    } finally { w.done(); }
+  }
+
+  {
+    const w = imageWorld();
+    try {
+      const assetPath = `Assets/Roundtrip/Generated/Images/${w.HASH}.png`;
+      w.writeGenerated(assetPath, Hx(0x123), 8, 1);
+      const rows = [
+        ['IMGD;1:0', '', w.root, ''],
+        ['IMGD;1:1', '', w.pic, ''],
+        ['IMGD;1:1', 'fillPaints', w.picImg, 'm_Sprite'],
+      ];
+      const a = w.sync({ pairs: w.tables(rows), records: [] });
+      assert.ok(!a.imageAssets?.length);
+      assert.equal(w.spriteOf(a), null);
+    } finally { w.done(); }
+  }
+
+  {
+    const w = imageWorld();
+    try {
+      const assetPath = `Assets/Roundtrip/Generated/Images/${w.HASH}.png`;
+      w.writeGenerated(assetPath, Hx(0x124), 0, 1);
+      const a = w.sync();
+      assert.ok(!a.imageAssets?.length);
+      assert.equal(w.spriteOf(a), null);
+    } finally { w.done(); }
+  }
+
+  {
+    const w = imageWorld();
+    try {
+      const rows = [
+        ['IMGD;1:0', '', w.root, ''],
+        ['IMGD;1:1', '', w.otherPic, ''],
+        ['IMGD;1:1', 'fillPaints', w.picImg, 'm_Sprite'],
+      ];
+      const a = w.sync({ pairs: w.tables(rows) });
+      assert.ok(!a.imageAssets?.length);
+      assert.equal(w.spriteOf(a), null);
+    } finally { w.done(); }
+  }
+});

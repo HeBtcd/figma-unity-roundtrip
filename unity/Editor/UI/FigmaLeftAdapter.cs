@@ -117,6 +117,7 @@ namespace F2U
         string litKey;
         string hoveredNodeId;
         VisualElement keyPanelRoot;
+        IVisualElementScheduledItem pendingScroll;
 
         public int SelectedCount => selectedIds.Count;
         public TreeNode FocusedNode => !string.IsNullOrEmpty(focusId) && byId.TryGetValue(focusId, out var n) ? n : null;
@@ -174,25 +175,25 @@ namespace F2U
             };
             searchField.AddToClassList("f2u-search");
             searchField.RegisterValueChangedCallback(e =>
-                RebuildShown(pruneSelection: true, expandMatches: !string.IsNullOrEmpty(e.newValue?.Trim())));
+                RebuildShown(pruneSelection: true, expandMatches: !string.IsNullOrEmpty(e.newValue?.Trim()), seekSelected: true));
             bar.Add(searchField);
 
             filterMenu = new ToolbarMenu { name = "f2u-tree-filter" };
             filterMenu.AddToClassList("f2u-filter-menu");
             filterMenu.Add(NativeUi.Icon("FilterByType"));
             var filterItems = filterMenu.menu.MenuItems();
-            filterItems.Add(new DropdownMenuAction("Paired", _ => { facetPaired = !facetPaired; UpdateFilterMenu(); RebuildShown(expandMatches: HasActiveFacet()); },
+            filterItems.Add(new DropdownMenuAction("Paired", _ => { facetPaired = !facetPaired; UpdateFilterMenu(); RebuildShown(expandMatches: HasActiveFacet(), seekSelected: true); },
                 _ => facetPaired ? DropdownMenuAction.Status.Checked : DropdownMenuAction.Status.Normal));
-            filterItems.Add(new DropdownMenuAction("Unpaired", _ => { facetUnpaired = !facetUnpaired; UpdateFilterMenu(); RebuildShown(expandMatches: HasActiveFacet()); },
+            filterItems.Add(new DropdownMenuAction("Unpaired", _ => { facetUnpaired = !facetUnpaired; UpdateFilterMenu(); RebuildShown(expandMatches: HasActiveFacet(), seekSelected: true); },
                 _ => facetUnpaired ? DropdownMenuAction.Status.Checked : DropdownMenuAction.Status.Normal));
-            filterItems.Add(new DropdownMenuAction("Pass-through", _ => { facetPass = !facetPass; UpdateFilterMenu(); RebuildShown(expandMatches: HasActiveFacet()); },
+            filterItems.Add(new DropdownMenuAction("Pass-through", _ => { facetPass = !facetPass; UpdateFilterMenu(); RebuildShown(expandMatches: HasActiveFacet(), seekSelected: true); },
                 _ => facetPass ? DropdownMenuAction.Status.Checked : DropdownMenuAction.Status.Normal));
-            filterItems.Add(new DropdownMenuAction("Excluded", _ => { facetExcluded = !facetExcluded; UpdateFilterMenu(); RebuildShown(expandMatches: HasActiveFacet()); },
+            filterItems.Add(new DropdownMenuAction("Excluded", _ => { facetExcluded = !facetExcluded; UpdateFilterMenu(); RebuildShown(expandMatches: HasActiveFacet(), seekSelected: true); },
                 _ => facetExcluded ? DropdownMenuAction.Status.Checked : DropdownMenuAction.Status.Normal));
-            filterItems.Add(new DropdownMenuAction("Faults", _ => { facetFaults = !facetFaults; UpdateFilterMenu(); RebuildShown(expandMatches: HasActiveFacet()); },
+            filterItems.Add(new DropdownMenuAction("Faults", _ => { facetFaults = !facetFaults; UpdateFilterMenu(); RebuildShown(expandMatches: HasActiveFacet(), seekSelected: true); },
                 _ => facetFaults ? DropdownMenuAction.Status.Checked : DropdownMenuAction.Status.Normal));
             filterItems.Add(new DropdownMenuSeparator(""));
-            filterItems.Add(new DropdownMenuAction("Hide Pass-through", _ => { hidePassThrough = !hidePassThrough; UpdateFilterMenu(); RebuildShown(expandMatches: HasActiveFacet()); },
+            filterItems.Add(new DropdownMenuAction("Hide Pass-through", _ => { hidePassThrough = !hidePassThrough; UpdateFilterMenu(); RebuildShown(expandMatches: HasActiveFacet(), seekSelected: true); },
                 _ => hidePassThrough ? DropdownMenuAction.Status.Checked : DropdownMenuAction.Status.Normal));
             filterItems.Add(new DropdownMenuSeparator(""));
             filterItems.Add(new DropdownMenuAction("Reset Filters", _ => ResetFilters(),
@@ -364,7 +365,7 @@ namespace F2U
             searchField.SetValueWithoutNotify("");
             facetPaired = facetUnpaired = facetPass = facetExcluded = facetFaults = hidePassThrough = false;
             UpdateFilterMenu();
-            RebuildShown(pruneSelection: true, expandMatches: false);
+            RebuildShown(pruneSelection: true, expandMatches: false, seekSelected: true);
         }
 
         public void RefreshAfterLocalMutation()
@@ -372,7 +373,7 @@ namespace F2U
             var hasQuery = !string.IsNullOrEmpty(searchField.value?.Trim());
             var hasFacet = facetPaired || facetUnpaired || facetPass || facetExcluded || facetFaults || hidePassThrough;
             if (hasQuery || hasFacet)
-                RebuildShown(pruneSelection: false);
+                RebuildShown(pruneSelection: false, seekSelected: true);
             else
             {
                 UpdateSelectionUi();
@@ -395,10 +396,9 @@ namespace F2U
             {
                 selectedIds.Add(nodeId);
                 Reveal(n);
-                var idx = shownNodes.IndexOf(n);
-                if (idx >= 0) listView.ScrollToItem(idx);
                 UpdateSelectionUi();
                 listView.RefreshItems();
+                ScheduleScrollToNode(n);
                 if (notify) NodeSelected?.Invoke(n);
                 SelectionChanged?.Invoke(selectedIds.Count, n);
             }
@@ -809,6 +809,40 @@ namespace F2U
 
         public void FocusSearch() => (searchField.Q("unity-text-input") ?? (VisualElement)searchField).Focus();
 
+        public bool HasSearchQuery => !string.IsNullOrEmpty(searchField.value);
+
+        public bool IsSearchFocused
+        {
+            get
+            {
+                var fe = searchField.focusController?.focusedElement as VisualElement;
+                return fe != null && (fe == searchField || searchField.Contains(fe));
+            }
+        }
+
+        public bool ExitSearch()
+        {
+            var hadQuery = !string.IsNullOrEmpty(searchField.value);
+            var wasFocused = IsSearchFocused;
+            if (!hadQuery && !wasFocused) return false;
+            if (hadQuery)
+            {
+                searchField.SetValueWithoutNotify("");
+                RebuildShown(pruneSelection: true, expandMatches: false, seekSelected: true);
+            }
+            else
+            {
+                var target = SelectedSeekTarget();
+                if (target != null)
+                {
+                    Reveal(target);
+                    ScheduleScrollToNode(target);
+                }
+            }
+            if (wasFocused) listView.Focus();
+            return true;
+        }
+
         public static bool IsExcluded(TreeNode n) =>
             n != null && (!string.IsNullOrEmpty(n.skip)
                 || (n.pair != null && n.pair.Count >= 3 && string.Equals(n.pair[2] as string, "none", StringComparison.Ordinal)));
@@ -868,12 +902,48 @@ namespace F2U
             }
         }
 
-        void Reveal(TreeNode n)
+        TreeNode SelectedSeekTarget()
+        {
+            if (selectedIds.Count == 0) return null;
+            if (!string.IsNullOrEmpty(focusId) && selectedIds.Contains(focusId) && byId.TryGetValue(focusId, out var fn))
+                return fn;
+            foreach (var n in shownNodes)
+                if (selectedIds.Contains(n.id)) return n;
+            foreach (var id in selectedIds)
+                if (byId.TryGetValue(id, out var sn)) return sn;
+            return null;
+        }
+
+        bool ExpandAncestors(TreeNode n)
         {
             var changed = false;
             for (var a = n; a?.parent != null && byId.TryGetValue(a.parent, out var p); a = p)
                 changed |= collapsed.Remove(p.id);
-            if (changed) RebuildShown(pruneSelection: false);
+            return changed;
+        }
+
+        void Reveal(TreeNode n)
+        {
+            if (ExpandAncestors(n)) RebuildShown(pruneSelection: false);
+        }
+
+        void ScheduleScrollToNode(TreeNode target)
+        {
+            pendingScroll?.Pause();
+            pendingScroll = null;
+            if (target == null) return;
+            var idx = shownNodes.IndexOf(target);
+            if (idx < 0) return;
+            listView.ScrollToItem(idx);
+            var targetId = target.id;
+            pendingScroll = listView.schedule.Execute(() =>
+            {
+                pendingScroll = null;
+                if (string.IsNullOrEmpty(targetId) || !selectedIds.Contains(targetId)) return;
+                if (!byId.TryGetValue(targetId, out var cur)) return;
+                var curIdx = shownNodes.IndexOf(cur);
+                if (curIdx >= 0) listView.ScrollToItem(curIdx);
+            });
         }
 
         bool MatchesFacets(TreeNode n) =>
@@ -883,8 +953,10 @@ namespace F2U
             || (facetExcluded && IsExcluded(n))
             || (facetFaults && HasNodeFault(n));
 
-        void RebuildShown(bool pruneSelection = true, bool expandMatches = false)
+        void RebuildShown(bool pruneSelection = true, bool expandMatches = false, bool seekSelected = false)
         {
+            var seekTarget = seekSelected ? SelectedSeekTarget() : null;
+            if (seekTarget != null) ExpandAncestors(seekTarget);
             shownNodes.Clear();
             matchedIds.Clear();
             visibleMatchedIds.Clear();
@@ -966,6 +1038,8 @@ namespace F2U
             listView.style.display = shownNodes.Count > 0 ? DisplayStyle.Flex : DisplayStyle.None;
             emptyFilterBox.style.display = showEmptyFilter ? DisplayStyle.Flex : DisplayStyle.None;
             listView.RefreshItems();
+            if (seekTarget != null && selectedIds.Contains(seekTarget.id))
+                ScheduleScrollToNode(seekTarget);
             SelectionChanged?.Invoke(selectedIds.Count, FocusedNode);
         }
 

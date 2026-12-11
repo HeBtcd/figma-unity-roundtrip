@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Linq;
 using UnityEditor;
 using UnityEditor.UIElements;
 using UnityEngine;
@@ -117,39 +118,30 @@ namespace F2U
 
         void BuildRules()
         {
-            RoundtripSettings.PruneObsoleteRules();
-            AddSectionHeader("Rules", () =>
+            AddSectionHeader("Rules (first wins)", () =>
             {
                 var picked = EditorUtility.OpenFilePanel("Rule Table", RoundtripSettings.Bindings, "json");
                 if (string.IsNullOrEmpty(picked)) return;
-                RoundtripSettings.AddRule(picked);
+                RoundtripSettings.AddTable(picked);
                 RefreshAll();
             }, "Add Rule Table...");
 
-            var rules = RoundtripSettings.Rules;
-            for (var i = 0; i < rules.Count; i++)
+            var tables = RoundtripSettings.Tables;
+            for (var i = 0; i < tables.Count; i++)
             {
                 var idx = i;
-                var path = rules[i];
-                if (RoundtripSettings.IsBuiltinDefault(path)) continue;
-                var exists = File.Exists(path);
-                var enabled = RoundtripSettings.On(path);
+                var path = tables[i];
+                var isBuiltin = RoundtripSettings.IsBuiltinDefault(path);
+                var exists = isBuiltin || File.Exists(path);
 
                 var row = new VisualElement();
                 row.AddToClassList("f2u-row");
                 row.style.minHeight = NativeUi.RowHeight;
-                row.tooltip = !exists ? path + "\nMissing rule file" : path;
-                if (!enabled) row.AddToClassList("f2u-row--dim");
+                row.tooltip = isBuiltin ? RoundtripSettings.BuiltinDefaultPath : (!exists ? path + "\nMissing rule file" : path);
 
-                var toggle = new Toggle { value = enabled, tooltip = row.tooltip };
-                toggle.RegisterValueChangedCallback(e =>
-                {
-                    RoundtripSettings.SetRuleEnabled(path, e.newValue);
-                    RefreshAll();
-                });
-                row.Add(toggle);
-
-                var labelText = Path.GetFileNameWithoutExtension(path) + (exists ? "" : " (Missing)");
+                var labelText = isBuiltin
+                    ? RoundtripSettings.BuiltinDefaultLabel
+                    : Path.GetFileNameWithoutExtension(path) + (exists ? "" : " (Missing)");
                 var nameLbl = new Label(labelText) { pickingMode = PickingMode.Ignore };
                 nameLbl.AddToClassList("f2u-name");
                 nameLbl.style.flexGrow = 1f;
@@ -164,30 +156,30 @@ namespace F2U
 
                 var upBtn = MakeIconButton(EditorIconKind.ChevronUp, "Move Up", idx > 0, () =>
                 {
-                    RoundtripSettings.MoveRule(idx, -1);
+                    RoundtripSettings.MoveTable(idx, -1);
                     RefreshAll();
                 });
                 actions.Add(upBtn);
 
-                var downBtn = MakeIconButton(EditorIconKind.ChevronDown, "Move Down", idx < rules.Count - 1, () =>
+                var downBtn = MakeIconButton(EditorIconKind.ChevronDown, "Move Down", idx < tables.Count - 1, () =>
                 {
-                    RoundtripSettings.MoveRule(idx, +1);
+                    RoundtripSettings.MoveTable(idx, +1);
                     RefreshAll();
                 });
                 actions.Add(downBtn);
 
                 var rmBtn = MakeIconButton(EditorIconKind.Remove, "Remove Rule", true, () =>
                 {
-                    RoundtripSettings.RemoveRule(path);
+                    RoundtripSettings.RemoveTable(path);
                     RefreshAll();
                 });
                 actions.Add(rmBtn);
                 row.Add(actions);
 
-                var canWriteTarget = exists && enabled && path.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase);
+                var canWriteTarget = exists && path.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase);
                 if (canWriteTarget)
                 {
-                    var isWriteTarget = RoundtripSettings.SamePath(RoundtripSettings.Edit, path);
+                    var isWriteTarget = RoundtripSettings.SamePath(RoundtripSettings.WriteTarget, path);
                     var writeBtn = new Button(() =>
                     {
                         RoundtripSettings.SetWriteTarget(isWriteTarget ? "" : path);
@@ -212,26 +204,25 @@ namespace F2U
                 body.Add(row);
             }
 
-            var builtinEnabled = RoundtripSettings.On(RoundtripSettings.BuiltinDefaultId);
-            var builtinRow = new VisualElement();
-            builtinRow.AddToClassList("f2u-row");
-            builtinRow.style.minHeight = NativeUi.RowHeight;
-            builtinRow.tooltip = RoundtripSettings.BuiltinDefaultPath;
-            if (!builtinEnabled) builtinRow.AddToClassList("f2u-row--dim");
-
-            var builtinToggle = new Toggle { value = builtinEnabled, tooltip = RoundtripSettings.BuiltinDefaultPath };
-            builtinToggle.RegisterValueChangedCallback(e =>
+            if (!tables.Any(t => RoundtripSettings.IsBuiltinDefault(t)))
             {
-                RoundtripSettings.SetRuleEnabled(RoundtripSettings.BuiltinDefaultId, e.newValue);
-                RefreshAll();
-            });
-            builtinRow.Add(builtinToggle);
-
-            var builtinLbl = new Label(RoundtripSettings.BuiltinDefaultLabel) { pickingMode = PickingMode.Ignore };
-            builtinLbl.AddToClassList("f2u-name");
-            builtinLbl.style.flexGrow = 1f;
-            builtinRow.Add(builtinLbl);
-            body.Add(builtinRow);
+                var addBuiltinRow = new VisualElement();
+                addBuiltinRow.AddToClassList("f2u-row");
+                addBuiltinRow.style.minHeight = NativeUi.RowHeight;
+                addBuiltinRow.tooltip = RoundtripSettings.BuiltinDefaultPath;
+                var addBuiltinBtn = new Button(() =>
+                {
+                    RoundtripSettings.AddTable(RoundtripSettings.BuiltinDefaultId);
+                    RefreshAll();
+                })
+                {
+                    text = "Add " + RoundtripSettings.BuiltinDefaultLabel,
+                    tooltip = RoundtripSettings.BuiltinDefaultPath,
+                };
+                addBuiltinBtn.AddToClassList("f2u-mode-seg");
+                addBuiltinRow.Add(addBuiltinBtn);
+                body.Add(addBuiltinRow);
+            }
         }
 
         void BuildPaths()
@@ -252,7 +243,7 @@ namespace F2U
                     && r == (RoundtripSettings.Records ?? ""))
                     return;
 
-                RoundtripSettings.SetPaths(b, g, r, RoundtripSettings.DefaultPairs);
+                RoundtripSettings.SetPaths(b, g, r);
                 onChanged?.Invoke();
             }
 

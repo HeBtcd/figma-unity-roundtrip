@@ -113,7 +113,7 @@ namespace F2U.SimulatorBridge
                     .Select(s => s.Trim())
                     .Where(s => s.Length > 0)
                     .ToList();
-                if (rules.Count > 0) RoundtripSettings.SetRules(rules);
+                if (rules.Count > 0) RoundtripSettings.SetTables(rules);
             }
 
             var window = Resources.FindObjectsOfTypeAll<RoundtripWindow>().FirstOrDefault()

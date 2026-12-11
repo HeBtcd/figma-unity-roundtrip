@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -367,7 +367,7 @@ namespace F2U
             var currentTarget = RoundtripSettings.WriteTargetOf(w.CurrentDoc);
             var wrote = false;
             foreach (var p in w.pending.ToList())
-                if (p.path == currentTarget || RoundtripSettings.Rules.Contains(p.path))
+                if (p.path == currentTarget || RoundtripSettings.Tables.Contains(p.path))
                     wrote |= w.WritePending(p.path);
             w.FlushPendingToDisk();
             if (wrote) AssetDatabase.Refresh();
@@ -517,6 +517,66 @@ namespace F2U
             }
         }
 
+        static int WriteImageAssets(List<object> imageAssets)
+        {
+            if (imageAssets == null) return 0;
+            var written = 0;
+            foreach (var item in imageAssets)
+            {
+                var sourcePath = item.At("sourcePath").Str();
+                var assetPath = item.At("assetPath").Str();
+                var hash = item.At("hash").Str();
+                try
+                {
+                    if (string.IsNullOrEmpty(sourcePath) || string.IsNullOrEmpty(assetPath) || !File.Exists(sourcePath))
+                    {
+                        Debug.LogWarning("Figma Unity Roundtrip write-image: missing source image " + (hash ?? ""));
+                        continue;
+                    }
+                    assetPath = assetPath.Replace('\\', '/');
+                    if (!assetPath.StartsWith("Assets/", StringComparison.Ordinal) || assetPath.Split('/').Any(x => x == ".."))
+                    {
+                        Debug.LogWarning("Figma Unity Roundtrip write-image: refused path " + assetPath);
+                        continue;
+                    }
+                    if (File.Exists(assetPath)) continue;
+
+                    var dir = Path.GetDirectoryName(assetPath)?.Replace('\\', '/');
+                    var newFolders = new List<string>();
+                    for (var d = dir; !string.IsNullOrEmpty(d) && !AssetDatabase.IsValidFolder(d); d = Path.GetDirectoryName(d)?.Replace('\\', '/'))
+                        newFolders.Insert(0, d);
+                    foreach (var d in newFolders)
+                    {
+                        var slash = d.LastIndexOf('/');
+                        if (slash > 0 && AssetDatabase.IsValidFolder(d.Substring(0, slash)))
+                            AssetDatabase.CreateFolder(d.Substring(0, slash), d.Substring(slash + 1));
+                        else
+                        {
+                            Directory.CreateDirectory(d);
+                            AssetDatabase.ImportAsset(d);
+                        }
+                    }
+
+                    File.WriteAllBytes(assetPath, File.ReadAllBytes(sourcePath));
+                    AssetDatabase.ImportAsset(assetPath, ImportAssetOptions.ForceSynchronousImport);
+
+                    var importer = AssetImporter.GetAtPath(assetPath) as TextureImporter;
+                    if (importer != null)
+                    {
+                        importer.textureType = TextureImporterType.Sprite;
+                        importer.spriteImportMode = SpriteImportMode.Single;
+                        importer.SaveAndReimport();
+                    }
+                    written++;
+                }
+                catch (Exception ex)
+                {
+                    Debug.LogWarning("Figma Unity Roundtrip write-image " + (hash ?? "") + ": " + ex.Message);
+                }
+            }
+            return written;
+        }
+
         static bool MatchesSwap(HashSet<string> confirmSwaps, TargetOp op)
         {
             if (confirmSwaps == null || confirmSwaps.Count == 0 || op == null) return false;
@@ -574,6 +634,17 @@ namespace F2U
                     if (more.Count == 0) break;
                     foreach (var kv in more) resolved[kv.Key] = kv.Value;
                     answer = Checked(await Kernel.Run("sync", reqFactory(new Dictionary<string, object> { ["objects"] = Apply.Objects(resolved) })));
+                    if (!answer.At("ok").Flag()) return allPassesUsedUndo;
+                }
+
+                var imageWrites = WriteImageAssets(answer.At("imageAssets").Arr());
+                if (imageWrites > 0)
+                {
+                    answer = Checked(await Kernel.Run("sync", reqFactory(new Dictionary<string, object>
+                    {
+                        ["refresh"] = true,
+                        ["objects"] = Apply.Objects(resolved),
+                    })));
                     if (!answer.At("ok").Flag()) return allPassesUsedUndo;
                 }
 
@@ -825,7 +896,7 @@ namespace F2U
                 faultReport = string.Join("\n", new[] { faultReport, DroppedReport(dropped), UnrenderedReport(unrendered) }.Where(x => x != null));
                 if (faultReport.Length == 0) faultReport = null;
 
-                var passWritten = structuralChanges + writtenLeaves.Count + dynamicChanged + cleared;
+                var passWritten = imageWrites + structuralChanges + writtenLeaves.Count + dynamicChanged + cleared;
                 trace.Mark("write-summary", pass, passWritten);
 
                 if (passUndo)

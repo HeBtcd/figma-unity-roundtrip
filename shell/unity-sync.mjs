@@ -763,7 +763,7 @@ export function planOf(ctx, place = null, trust = place != null) {
     });
   }
   out.supersededTypesBySeed = supersededTypesBySeed;
-  const result = { S, R, T, out, claimReasons };
+  const result = { S, R, T, out, claimReasons, liveRecords: live };
   if (canStore) {
     ctx.planCache.set(planKey, {
       ws: ctx.ws,
@@ -812,7 +812,7 @@ const effectiveParentFn = (S, R) => {
   };
 };
 
-const buildReplaces = (ctx, S, T, out, leaves, fresh, effectiveParentOf = null) => {
+const buildReplaces = (ctx, S, T, out, leaves, fresh, effectiveParentOf = null, imageDefaults = null) => {
   const rawReplaces = out.plan.replaces ?? [];
   if (rawReplaces.length === 0) return [];
   const resolveParent = effectiveParentOf ?? (e => e?.parent ?? null);
@@ -869,7 +869,7 @@ const buildReplaces = (ctx, S, T, out, leaves, fresh, effectiveParentOf = null) 
       } else if (cst?.ok) {
         value = quantize(cst.value);
       } else {
-        const v = valueAt(ctx, e, attr, target, undefined, { parentEntry: resolveParent(e) });
+        const v = valueAt(ctx, e, attr, target, undefined, { parentEntry: resolveParent(e), imageDefault: true, imageDefaults });
         if (v.missing !== undefined || v.value === undefined) continue;
         value = quantize(v.value);
         if (v.box) box = quantize(v.box);
@@ -911,16 +911,18 @@ export function leavesOf(ctx, trust = false, planned = null, made = null) {
   if (canStore && ctx.req?.refresh !== true) {
     const cached = ctx.planCache.get(cacheKey);
     if (cached && cached.ws === ctx.ws && cached.rowIndex === ctx.rowIndex
-      && cached.writtenOverrides === ctx.writtenOverrides && cached.view === curView) {
+      && cached.writtenOverrides === ctx.writtenOverrides && cached.view === curView
+      && cached.generated === (ctx.req?.generated ?? '')) {
       return cached.result;
     }
   }
-  const { S, R, T, out, claimReasons } = planned ?? planOf(ctx, null, trust);
+  const { S, R, T, out, claimReasons, liveRecords = [] } = planned ?? planOf(ctx, null, trust);
   const { counterpart, winners } = winningRowsOf(S, R, T, out);
   const effectiveParentOf = effectiveParentFn(S, R);
   const fresh = [];
   const leaves = [];
   const ops = [];
+  const imageDefaults = new Map();
   const writtenDelta = { add: [], remove: [] };
   const facts = {};
   const waiting = new Set();
@@ -929,6 +931,23 @@ export function leavesOf(ctx, trust = false, planned = null, made = null) {
   const fault = x => { unencodable.push(x); ledger.fault++; };
   const ownerOf = new Map();
   for (const n of T.values()) { ownerOf.set(n.id, n); for (const id of Object.values(n.parts ?? {})) ownerOf.set(id, n); }
+  const ownedRoots = new Set();
+  for (const [s, t] of liveRecords) if (counterpart.get(s) === t) ownedRoots.add(t);
+  const isMemberTarget = t => {
+    const n = T.get(t), pf = n?.parent != null ? T.get(n.parent)?.from : null;
+    if (!n?.from || !pf) return false;
+    for (let x = T.get(n.from)?.parent; x != null; x = T.get(x)?.parent) if (x === pf) return true;
+    return false;
+  };
+  const ownMemo = new Map();
+  const ownsNode = t => {
+    if (ownMemo.has(t)) return ownMemo.get(t);
+    const n = T.get(t);
+    const v = Boolean(n && (ownedRoots.has(t) || (n.parent != null && isMemberTarget(t) && ownsNode(n.parent))));
+    ownMemo.set(t, v);
+    return v;
+  };
+  const systemTarget = target => ownsNode(ownerOf.get(target)?.id ?? target);
 
   for (const p of out.plan.puts) {
     const target = p.target.node;
@@ -942,7 +961,7 @@ export function leavesOf(ctx, trust = false, planned = null, made = null) {
       if (attr === SELF) leaf.value = { $ref: m.unity };
       else if (cst?.ok) leaf.value = cst.value;
       else {
-        const { missing, ...v } = valueAt(ctx, e, attr, m.unity, m.cells?.(e), { parentEntry: effectiveParentOf(e) });
+        const { missing, ...v } = valueAt(ctx, e, attr, m.unity, m.cells?.(e), { parentEntry: effectiveParentOf(e), imageDefault: true, imageDefaults });
         if (missing !== undefined || v.value === undefined) { fault({ kind: 'unencodable', source: sid, field: attr, target: m.unity, property: p.attr, missing: missing ?? 'no value' }); continue; }
         Object.assign(leaf, v);
       }
@@ -964,7 +983,7 @@ export function leavesOf(ctx, trust = false, planned = null, made = null) {
     } else if (cst?.ok) {
       leaf.value = cst.value;
     } else {
-      const { missing, ...v } = valueAt(ctx, e, attr, target, undefined, { parentEntry: effectiveParentOf(e) });
+      const { missing, ...v } = valueAt(ctx, e, attr, target, undefined, { parentEntry: effectiveParentOf(e), imageDefault: systemTarget(target), imageDefaults });
       Object.assign(leaf, v);
       if (missing !== undefined) { fault({ kind: 'unencodable', source: sid, field: attr, target, property: declared[3], missing }); continue; }
       if (leaf.value === undefined) { fault({ kind: 'unencodable', source: sid, field: attr, target, property: declared[3], missing: 'no value' }); continue; }
@@ -1005,16 +1024,17 @@ export function leavesOf(ctx, trust = false, planned = null, made = null) {
     writtenDelta.remove.push(rec);
   }
 
-  const replaces = buildReplaces(ctx, S, T, out, leaves, fresh, effectiveParentOf);
+  const replaces = buildReplaces(ctx, S, T, out, leaves, fresh, effectiveParentOf, imageDefaults);
   const swapOps = replaces.map(r => ({ kind: 'swap-prefab', ...r }));
   const suppressed = formatSuppressed(out.suppressed ?? [], claimReasons);
-  const result = { S, R, T, out, leaves, fresh, ops: [...swapOps, ...ops], replaces, suppressed, writtenDelta, facts, waiting, unencodable, ledger };
+  const result = { S, R, T, out, leaves, fresh, ops: [...swapOps, ...ops], imageAssets: [...imageDefaults.values()], replaces, suppressed, writtenDelta, facts, waiting, unencodable, ledger };
   if (canStore) {
     ctx.planCache.set(cacheKey, {
       ws: ctx.ws,
       rowIndex: ctx.rowIndex,
       writtenOverrides: ctx.writtenOverrides,
       view: curView,
+      generated: ctx.req?.generated ?? '',
       result,
     });
   }
@@ -1022,13 +1042,13 @@ export function leavesOf(ctx, trust = false, planned = null, made = null) {
 }
 
 export function syncReconcile(ctx) {
-  const { S, R, out, leaves, ops, replaces, suppressed, writtenDelta, facts, waiting, unencodable, ledger } = leavesOf(ctx);
+  const { S, R, out, leaves, ops, imageAssets = [], replaces, suppressed, writtenDelta, facts, waiting, unencodable, ledger } = leavesOf(ctx);
   const outcome = settle(S, R, out, S.nodes.map(n => n.id), new Map(out.plan.creates.map(c => [c.seed, 'planned'])), 'sync');
   const count = {};
   for (const o of outcome.values()) count[o] = (count[o] ?? 0) + 1;
   return {
     outcomes: count,
-    leaves, ops, replaces, suppressed, writtenDelta, facts,
+    leaves, ops, ...(imageAssets.length ? { imageAssets } : {}), replaces, suppressed, writtenDelta, facts,
     ledger: { ...ledger, puts: out.plan.puts.length, clears: out.plan.clears.length },
     needs: [...new Set([...ctx.unseen, ...out.needs, ...leaves.map(l => l.pair[2])])].sort(),
     faults: [...(ctx.faults ?? []), ...out.faults, ...unencodable, ...[...waiting].sort().map(source => ({ kind: 'awaits-create', source }))],

@@ -130,7 +130,7 @@ const answer = (req, opts = {}) => {
   }
 };
 
-const WORKSPACE_KEYS = ['project', 'work', 'packages', 'docs', 'pairs', 'records', 'made', 'writtenOverrides'];
+const WORKSPACE_KEYS = ['project', 'work', 'packages', 'docs', 'pairs', 'records', 'made', 'writtenOverrides', 'generated'];
 
 export function createServer(opts = {}) {
   const rowCache = { pairs: null, records: null, writtenOverrides: null, view: null, value: null };
