@@ -11,8 +11,8 @@
 | `backend/unity/` | Unity YAML, GlobalObjectId (`ids.mjs`), cell, value, and project view modules (`unityfile.mjs`, `view.mjs`) |
 | `frontend/figma/` | Figma document session, identity, declarations, and zip handling |
 | `render/` | Deterministic `figma-render/1` IR normalizer (`figma-render.mjs`, accepts `.json` or `.zip`) |
-| `node_modules/figma-adapter/` | Standalone npm package (`HeBtcd/figma-adapter@v0.3.0`) supplying the `.fig`/design translator (`translator/translator.bundle.mjs`) and restore runtime |
-| `unity/` | Unity Editor/Runtime C# package (`unity/package.json`, optional `https://github.com/HeBtcd/figma-graph.git#v0.3.0` for `F2U_FIGMA_GRAPH` runtime vector/fill/stroke/effect assemblies) and `unity/Check~/F2UCheck.csproj` wire transcript verifier |
+| `node_modules/figma-adapter/` | Standalone npm package (`HeBtcd/figma-adapter`) supplying the `.fig`/design translator (`translator/translator.bundle.mjs`) and restore runtime |
+| `unity/` | Unity Editor/Runtime C# package (`unity/package.json`, optional `https://github.com/HeBtcd/figma-graph.git` for `F2U_FIGMA_GRAPH` runtime vector/fill/stroke/effect assemblies) and `unity/Check~/F2UCheck.csproj` wire transcript verifier |
 | `e2e/` | Black-box CLI process tests (`cli-process.test.mjs`) and simulator-driven closed-loop tests (`closed-loop.mjs`, `closed-loop.test.mjs`, `e2e/simulator-driver/`) |
 | `scripts/` | Adapter bundle relocatability check (`check-adapter-bundle.mjs`), Ax10 commit guard check (`check-guard-commits.mjs`), and wire transcript generator (`wire-transcript.mjs`) |
 
@@ -26,7 +26,7 @@ node shell/cli.mjs --adapter node_modules/figma-adapter/translator/translator.bu
 
 ## Setup & Verification
 
-To enable `F2U_FIGMA_GRAPH` runtime assemblies (`F2U.Paints`, `F2U.Vector`, `F2U.Stroke`, `F2U.Fill`, `F2U.Effect`) in a Unity project, add `"com.roundtrip.figma-graph": "https://github.com/HeBtcd/figma-graph.git#v0.3.0"` to the host project's `Packages/manifest.json`. Without it, `com.roundtrip` compiles cleanly with those optional assemblies constrained off.
+To enable `F2U_FIGMA_GRAPH` runtime assemblies (`F2U.Paints`, `F2U.Vector`, `F2U.Stroke`, `F2U.Fill`, `F2U.Effect`) in a Unity project, add `"com.roundtrip.figma-graph": "https://github.com/HeBtcd/figma-graph.git"` to the host project's `Packages/manifest.json`. Without it, `com.roundtrip` compiles cleanly with those optional assemblies constrained off.
 
 ```sh
 npm ci --ignore-scripts

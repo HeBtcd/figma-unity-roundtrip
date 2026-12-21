@@ -9,13 +9,13 @@ const ROOT = path.resolve(E2E, '..');
 export const TOOL_PINS = {
   'unity-editor-simulator': {
     url: 'https://github.com/HeBtcd/unity-editor-simulator.git',
-    sha: 'bd953be78ca4c12ac5ada8c3a9f24719331c8e50',
+    sha: '76a2d76ef4f1ce7094b916ed7dcfc13bea153ebc',
     sentinel: 'Editor/Core/CanonicalJson.cs',
     env: 'F2U_SIMULATOR_DIR',
   },
   stylus: {
     url: 'https://github.com/HeBtcd/stylus.git',
-    sha: 'c0a772bf8e423a87fb7dcee705738866e86d1252',
+    sha: 'afaa951c2873c0e7a81828346ccbedafe8536c8b',
     sentinel: 'Cargo.toml',
     env: 'F2U_STYLUS_DIR',
   },

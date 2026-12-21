@@ -144,6 +144,7 @@ export const PRINTED_UNLESS = [
   ['mixedFields', [], 'name'],
   ['symbolData', { symbolOverrides: [] }, 'componentId'],
   ['derivedSymbolData', [], 'componentId'],
+  ['componentExternal', false, 'componentId'],
 ];
 
 const STRUCTURE = new Set(['id', 'type', 'children']);
