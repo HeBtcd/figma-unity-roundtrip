@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -158,6 +158,11 @@ namespace F2U
             pickerPopup = new NativePickerPopup(root);
             popovers = new ToolbarPopovers(root, () => { RefreshTopBar(); _ = Reload(true); });
 
+            popovers.RefreshBar = () => { RefreshTopBar(); _ = Reload(false); };
+            popovers.DocumentNodes = () => foldState.Nodes;
+            popovers.ToggleCaption = (rows, add) => {
+                if (!state.IsBusy(BusyDomain.Unity)) _ = actions.SetRows("Bind prefab label", add ? rows : null, add ? null : rows);
+            };
             popovers.ChoosePrefab = (key, target) =>
             {
                 if (CanEditRules)

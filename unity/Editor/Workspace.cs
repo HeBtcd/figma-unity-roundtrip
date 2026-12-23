@@ -881,7 +881,18 @@ namespace F2U
             return chain;
         }
 
-        public List<object> PairsRequest() => PairsRows(Tables(), RowsAt);
+        public List<object> PairsRequest()
+        {
+            var doc = RoundtripSettings.DocumentRule(CurrentDoc);
+            var skip = string.IsNullOrEmpty(doc) ? null : TableAt(doc).At("useFigmaLayers").Arr();
+            if (skip == null || skip.Count == 0) return PairsRows(Tables(), RowsAt);
+            var guids = new HashSet<string>(skip.Select(x => x.Str()), StringComparer.Ordinal);
+            return PairsRows(Tables(), p => RowsAt(p).Where(row => {
+                var target = row[2] as string;
+                return target == null || !GlobalObjectId.TryParse(target, out var id)
+                    || !guids.Contains(id.assetGUID.ToString());
+            }).ToList());
+        }
 
         public object PrefabRule(string section, string key)
         {
@@ -935,9 +946,8 @@ namespace F2U
 
         internal void KernelRequests(out List<object> pairs, out List<object> records, out List<object> made, out List<object> writtenOverrides)
         {
-            var tables = Tables();
             var recordTables = RecordTables();
-            pairs = PairsRows(tables, p => Materialize(p).rows);
+            pairs = PairsRequest();
             pairs.AddRange(GeneratedBindings());
             records = RecordRows(recordTables, p => Materialize(p).rows);
             made = MadeRows(recordTables, p => Materialize(p).rows);

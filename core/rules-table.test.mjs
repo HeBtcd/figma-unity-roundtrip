@@ -138,6 +138,7 @@ test('FigmaGraph slots retain the layout, visibility and surface bindings of ins
 test('A2 exhaustiveness: every DECLARATIONS field is accounted for in figma-graph.json or explicit normalization/gap ledger', () => {
   const mapped = new Set(fgRows.map(r => r[1]).filter(Boolean));
   const normalizedOrBundled = new Set([
+    'soleLabel', // Derived from one visible TEXT child for explicit prefab bindings only.
     'transform.m01', 'transform.m10', 'transform.m11', 'rotation',
     'clipsContent', // Normalized to the inverse frameMaskDisabled on FigmaSurface.
     'isMask', 'rectangleCornerRadii',

@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using UnityEditor;
@@ -446,6 +447,7 @@ namespace F2U
             foreach (var conflict in PrefabConflicts)
             {
                 var key = conflict.At("key").Str();
+                if (w.RowsAt(docRule).Any(r => r[0].Str() == key && r[1].Str() == "" && r[3].Str() == "" && conflict.At("targets").Arr().Contains(r[2]))) continue;
                 var candidates = conflict.At("targets").Arr().Select(x => x.Str()).Select(id =>
                     (id, go: Apply.Resolve(id) as GameObject)).ToList();
                 if (candidates.Count < 2 || candidates.Any(x => !x.go || !PrefabUtility.IsPartOfPrefabAsset(x.go))) continue;
@@ -470,6 +472,61 @@ namespace F2U
                 }
             }
         }
+
+        public Func<IReadOnlyList<TreeNode>> DocumentNodes;
+        public Action<List<List<object>>, bool> ToggleCaption;
+
+        void ShowDocumentPrefabs(Workspace w, string doc)
+        {
+            if (string.IsNullOrEmpty(doc) || !w.IsWriteTarget(doc) || DocumentNodes == null || !EditorState.Writable(doc)) return;
+            var keys = new HashSet<string>(DocumentNodes().SelectMany(n => n.names));
+            var matches = w.Tables().SelectMany(w.RowsAt)
+                .Where(r => r.Count == 4 && keys.Contains(r[0].Str()) && r[1].Str() == "" && r[3].Str() == ""
+                    && (r[2].Str() ?? "").StartsWith("GlobalObjectId_V1-1-", StringComparison.Ordinal))
+                .GroupBy(r => r[2].Str()).Select(group => (asset: Apply.Resolve(group.Key) as GameObject,
+                    keys: group.Select(r => r[0].Str()).Distinct().ToList()))
+                .Where(x => x.asset && !x.asset.transform.parent && PrefabUtility.IsPartOfPrefabAsset(x.asset))
+                .OrderBy(x => x.asset.name, StringComparer.Ordinal).ToList();
+            if (matches.Count == 0) return;
+            var fold = new Foldout { text = "Project prefabs in this document", value = false };
+            body.Add(fold);
+            fold.Add(new Label("Unchecked prefabs use Figma layers on new generation.") { style = { whiteSpace = WhiteSpace.Normal } });
+            foreach (var match in matches)
+            {
+                var path = AssetDatabase.GetAssetPath(match.asset);
+                var guid = AssetDatabase.AssetPathToGUID(path);
+                var row = new VisualElement { style = { flexDirection = FlexDirection.Row } };
+                fold.Add(row);
+                var enabled = !w.TableAt(doc).At("useFigmaLayers").Arr().Contains(guid);
+                var toggle = new Toggle { text = match.asset.name, value = enabled, tooltip = path, style = { flexGrow = 1 } };
+                row.Add(toggle);
+                toggle.RegisterValueChangedCallback(evt => {
+                    if (!w.IsWriteTarget(doc)) return;
+                    var table = Workspace.TableOf(w.TextOf(doc)) ?? new Dictionary<string, object>();
+                    var skip = table.At("useFigmaLayers").Arr();
+                    skip.RemoveAll(x => x.Str() == guid);
+                    if (!evt.newValue) skip.Add(guid);
+                    if (skip.Count == 0) table.Remove("useFigmaLayers");
+                    else table["useFigmaLayers"] = skip.OrderBy(x => x.Str(), StringComparer.Ordinal).ToList();
+                    w.Change("Choose project prefab", doc, Workspace.PairsText(w.RowsAt(doc), table));
+                    if (row.childCount > 1) row[1].SetEnabled(evt.newValue);
+                    RefreshBar?.Invoke();
+                });
+                var texts = match.asset.GetComponentsInChildren<UnityEngine.UI.Graphic>(true)
+                    .Where(x => x && new SerializedObject(x).FindProperty("m_text")?.propertyType == SerializedPropertyType.String).ToArray();
+                if (texts.Length != 1) continue;
+                var gid = Apply.Gid(texts[0]);
+                if (string.IsNullOrEmpty(gid)) continue;
+                var pairs = match.keys.Select(key => new List<object>{key, "soleLabel", gid, "m_text"}).ToList();
+                var bind = new Toggle { text = "Use Figma text", value = pairs.All(p => w.HasRow(doc, p)),
+                    tooltip = "Bind one visible text layer to " + texts[0].name + ". Multiple labels are left unchanged." };
+                bind.SetEnabled(enabled);
+                bind.RegisterValueChangedCallback(evt => { Close(); ToggleCaption?.Invoke(pairs, evt.newValue); });
+                row.Add(bind);
+            }
+        }
+
+        public Action RefreshBar;
 
         void BuildRules()
         {
@@ -581,6 +638,7 @@ namespace F2U
                     { text = "Write to document instead", name = "f2u-rules-reset" });
             }
             ShowPrefabConflicts(w, docRule);
+            ShowDocumentPrefabs(w, docRule);
             if (!tables.Any(RoundtripSettings.IsBuiltinDefault))
             {
                 body.Add(new Button(() => { RoundtripSettings.AddTable(RoundtripSettings.BuiltinDefaultId); RefreshAll(); })

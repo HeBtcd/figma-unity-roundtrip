@@ -1753,3 +1753,33 @@ test('image defaults: owned image fills materialize once, bind explicitly, and n
     } finally { w.done(); }
   }
 });
+
+test('a label binding needs exactly one visible text descendant, including empty strings', () => {
+  const caption = children => cellsOf({type: 'INSTANCE', children}).find(c => c.path === 'soleLabel')?.v;
+  const text = characters => ({type:'TEXT', textData:{characters}});
+  assert.equal(caption([{type:'FRAME', children:[text('Play')]}, {visible:false,children:[text('Hide')]}]), 'Play');
+  assert.equal(caption([text('')]), '');
+  assert.equal(caption([]), undefined);
+  assert.equal(caption([text('Play'),text('More')]), undefined);
+});
+
+test('tree offers the real competing templates until the document picks one', () => {
+  const w = world({
+    fileKey:'CHOICE',
+    page:[nodeD('1:1','INSTANCE','Navigation',{componentId:'2:1'})],
+    deps:[nodeD('2:1','SYMBOL','Active',{componentKey:'tab'})],
+    components:{'2:1':{key:'tab',name:'Active',remote:true}},
+    files:{'A.prefab':[SRC,goY({id:10,name:'A',rt:11})], 'B.prefab':[HOST,goY({id:20,name:'B',rt:21})]},
+  });
+  try {
+    const shared = [['tab','',gidX(1,SRC,10),''],['tab','',gidX(1,HOST,20),'']];
+    const tree = pairs => dispatch({command:'tree',project:w.proj,work:w.work,docs:[w.doc],pairs,records:[],doc:0,refresh:true});
+    const result = tree([shared]);
+    assert.equal(result.ok,true,result.error);
+    assert.equal(result.conflicts?.[0].key,'tab');
+    assert.deepEqual(result.conflicts[0].targets, shared.map(r=>r[2]).sort());
+    const picked=tree([[shared[1]],shared]);
+    assert.equal(picked.ok,true,picked.error);
+    assert.equal(picked.conflicts,undefined);
+  } finally { w.done(); }
+});

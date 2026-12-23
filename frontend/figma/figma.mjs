@@ -1,5 +1,6 @@
 export const DECLARATIONS = {
   'name': 'string',
+  'soleLabel': 'string',
   'visible': 'bool',
   'opacity': 'unit01',
   'blendMode': 'any',
@@ -76,6 +77,17 @@ export function cellsOf(node) {
     emitted.add(path);
     out.push(extra ? { path, v, decl: kindOf(path), ...extra } : { path, v, decl: kindOf(path) });
   };
+  // Only expose a caption when the instance has one unambiguous visible text layer.
+  if (node.type === 'INSTANCE') {
+    const labels = [];
+    const visit = child => {
+      if (child.visible === false || labels.length > 1) return;
+      if (child.type === 'TEXT') labels.push(child.textData?.characters ?? child.characters);
+      else for (const item of child.children ?? []) visit(item);
+    };
+    for (const child of node.children ?? []) visit(child);
+    if (labels.length === 1 && typeof labels[0] === 'string') put('soleLabel', labels[0], { synthetic: true });
+  }
   put('name', node.name);
   put('visible', node.visible);
   put('opacity', node.opacity);
