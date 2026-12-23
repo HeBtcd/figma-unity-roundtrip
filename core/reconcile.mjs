@@ -1,47 +1,106 @@
-
 import { parseConstField } from './rows.mjs';
+import {
+  arr, byCanon, canon, declarations, forestOf, isObj, isStr, keyOf, lexLess, resolveSlots, sameRank,
+} from './composition.mjs';
 
-const isStr = x => typeof x === 'string';
-const isObj = x => x != null && typeof x === 'object' && !Array.isArray(x);
-const arr = x => (Array.isArray(x) ? x : []);
-const sortKeys = v => Array.isArray(v) ? v.map(sortKeys)
-  : isObj(v) ? Object.fromEntries(Object.keys(v).sort().map(k => [k, sortKeys(v[k])])) : v;
-export const canon = v => JSON.stringify(sortKeys(v));
-const byCanon = xs => [...xs].sort((a, b) => (canon(a) < canon(b) ? -1 : canon(a) > canon(b) ? 1 : 0));
-const lexLess = (a, b) => a[0] < b[0] || (a[0] === b[0] && a[1] < b[1]);
-const sameRank = (a, b) => a[0] === b[0] && a[1] === b[1];
+// Preserve the original public entry points for table and fragment callers.
+export { canon, compose, joinSlots, rankSlots, resolveSlots } from './composition.mjs';
+export { translateFragments as translate } from './kernel.mjs';
 
+// Interpret the same declarations against a snapshot. Binding is performed by
+// the original placement/ownership rules. One logical node can own multiple
+// fields and sources. Never arbitrate a logical slot before resolving aliases.
+export function planFragments(fragments, targetIR, ownership = {}, mounts = {}) {
+  const { nodes, candidates, faults, needs } = declarations(fragments);
+  const blocked = () => ({ plan: null, suppressed: [], faults: byCanon(faults), needs: [...needs].sort() });
+  if (faults.length || needs.size) return blocked();
+  const rows = [];
+  const source = new Map(nodes.map(({ id, parent, order, parts }) => {
+    const place = 'place:' + id, key = 'fields:' + id;
+    if (parent === null && Object.hasOwn(mounts, id)) {
+      if (!keyOf(mounts[id])) throw new TypeError('expected a mount identity');
+      rows.push([place, '', '^' + mounts[id], '']);
+    }
+    for (const part of Object.keys(parts)) rows.push([key, '', './' + part, '']);
+    return [id, { id, parent, order, names: [{ key, reach: 'gen' }, { key: place, reach: 'spec' }], facts: {} }];
+  }));
+  // These private row keys live for one call only. Persisted records use
+  // logical node identities. Restore the original rank and provenance below.
+  const descriptors = new Map();
+  for (const c of byCanon(candidates)) {
+    const { seed, part } = c.target, attr = 'field:' + descriptors.size;
+    descriptors.set(attr, c);
+    const s = source.get(seed);
+    s.facts[attr] = c.intent === 'unset' ? { unset: true } : c.intent;
+    rows.push([s.names[0].key, attr, part === undefined ? '.' : './' + part, c.attr]);
+  }
+  const batch = collect({ nodes: [...source.values()] }, targetIR, [rows], ownership);
+  const bound = new Map(batch.plan.pairs.map(([s, t]) => [s, t]));
+  const targets = new Map(arr(targetIR?.nodes).map((node, i) =>
+    [node?.id, { node, position: [node?.order ?? 0, i] }]));
+  const fresh = new Map(batch.plan.creates.map(c => [c.seed, c]));
 
-const forestOf = (raw, side, faults) => {
-  const count = new Map();
-  for (const n of arr(raw)) if (isObj(n) && isStr(n.id)) count.set(n.id, (count.get(n.id) ?? 0) + 1);
-  const byId = new Map();
-  for (const n of arr(raw)) {
-    if (!isObj(n) || !isStr(n.id)) { faults.push({ kind: 'malformed', side }); continue; }
-    if (count.get(n.id) > 1) { if (!byId.has(n.id)) faults.push({ kind: 'duplicate', side, node: n.id }); byId.set(n.id, null); continue; }
-    byId.set(n.id, n);
+  // The declared order is global (order, id). Project it onto each physical
+  // parent after binding, keeping existing nodes and fresh seeds distinct.
+  // An alias or a manual reorder must not send the insertion cursor backwards.
+  const tails = new Map(), positions = new Map();
+  const missingParts = new Set(batch.faults.filter(f => f.kind === 'missing-part').map(f => canon([f.source, f.part])));
+  for (const { id, parent, parts } of nodes) {
+    const create = fresh.get(id);
+    if (create) {
+      const key = canon(create.parent);
+      create.after = tails.get(key) ?? null;
+      tails.set(key, { seed: id });
+      continue;
+    }
+    if (!bound.has(id)) continue;
+    const target = bound.get(id);
+    const { node, position } = targets.get(target);
+    // The original collector checks writes. A declaration also requires a
+    // component when it has no writes, even if it is only used by reference.
+    for (const part of Object.keys(parts)) {
+      if (node.parts && Object.hasOwn(node.parts, part) && keyOf(node.parts[part])) continue;
+      if (node.parts === null && targetIR.complete === false) needs.add(target);
+      else if (!missingParts.has(canon([id, part]))) faults.push({ kind: 'missing-part', source: id, target, part });
+    }
+    const expected = parent !== null ? bound.get(parent) : Object.hasOwn(mounts, id) ? mounts[id] : node.parent;
+    if (node.parent == null || node.parent !== expected) continue;
+    const prior = positions.get(node.parent);
+    if (prior && !lexLess(prior, position)) continue;
+    positions.set(node.parent, position);
+    tails.set(canon({ node: node.parent }), { node: target });
   }
-  for (const [id, n] of byId) if (n === null) byId.delete(id);
-  const kids = new Map([...byId.keys()].map(id => [id, []]));
-  const roots = [];
-  for (const n of byId.values()) {
-    if (n.parent == null) roots.push(n.id);
-    else if (kids.has(n.parent)) kids.get(n.parent).push(n.id);
-    else faults.push({ kind: 'dangling', side, node: n.id });
-  }
-  const live = new Set();
-  const stack = [...roots];
-  while (stack.length) { const id = stack.pop(); live.add(id); stack.push(...kids.get(id)); }
-  for (const id of byId.keys()) if (!live.has(id) && byId.get(id).parent != null && byId.has(byId.get(id).parent))
-    faults.push({ kind: 'unreachable', side, node: id });
-  const nodes = new Map();
-  for (const id of live) {
-    const n = byId.get(id);
-    nodes.set(id, { raw: n, id, parent: n.parent ?? null, order: typeof n.order === 'number' ? n.order : 0, kids: kids.get(id).filter(k => live.has(k)) });
-  }
-  for (const n of nodes.values()) n.kids.sort((a, b) => nodes.get(a).order - nodes.get(b).order);
-  return nodes;
-};
+  batch.plan.creates = byCanon(batch.plan.creates);
+  const bindRef = v => {
+    if (Array.isArray(v)) return v.map(bindRef);
+    if (!isObj(v)) return v;
+    if (!Object.hasOwn(v, '$ref') || Object.keys(v).length !== 1)
+      return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, bindRef(x)]));
+    const { id, part } = v.$ref;
+    if (fresh.has(id)) return { $ref: part === undefined ? { seed: id } : { seed: id, part } };
+    const node = bound.get(id);
+    if (node !== undefined && part === undefined) return { $ref: { node } };
+    const parts = targets.get(node)?.node?.parts;
+    if (parts && Object.hasOwn(parts, part) && isStr(parts[part])) return { $ref: { node: parts[part] } };
+    if (node !== undefined && parts === null && targetIR.complete === false) needs.add(node);
+    else faults.push({ kind: 'unpaired-ref', node: id, part: part ?? null });
+    return null;
+  };
+  batch.candidates = batch.candidates.map(c => {
+    const { origins, rank } = descriptors.get(c.by[1]);
+    const intent = c.intent === 'unset' ? 'unset' : { set: bindRef(c.intent.set) };
+    return { target: c.target, attr: c.attr, intent, origins, rank };
+  });
+  batch.suppressed = batch.suppressed.flatMap(s => {
+    const d = descriptors.get(s.attr);
+    return !d ? [s] : d.origins.map(([source, attr]) => ({ ...s, source, attr, rank: d.rank }));
+  });
+  batch.faults.push(...faults);
+  batch.needs = [...new Set([...batch.needs, ...needs])].sort();
+  const out = finish(batch);
+  if (out.faults.length || out.needs.length) out.plan = null;
+  return out;
+}
 
 const derivationOf = (nodes, side, faults, siblingsToo) => {
   for (const n of nodes.values()) {
@@ -165,7 +224,11 @@ const rulesOf = (raw, faults) => {
 };
 
 
-export function reconcile(sourceIR, targetIR, rules, ownership) {
+export function reconcile(sourceIR, targetIR, rules, ownership, policy = {}) {
+  return finish(collect(sourceIR, targetIR, rules, ownership, policy));
+}
+
+export function collect(sourceIR, targetIR, rules, ownership, policy = {}) {
   const faults = [];
   const suppressed = [];
   const needs = new Set();
@@ -369,7 +432,16 @@ export function reconcile(sourceIR, targetIR, rules, ownership) {
     }
     const by = new Map();
     for (const [id, st] of state) if (st.via === 'derived') by.set(st.paired, [...(by.get(st.paired) ?? []), id]);
-    const clash = [...by].filter(([, ids]) => ids.length > 1);
+    // Variant definitions can describe the same slot of one shared template.
+    // They provide correspondence only. Real instances still require exclusivity.
+    const separateDefinitions = ids => {
+      const parents = ids.map(effectiveParentOf);
+      return new Set(parents).size === ids.length
+        && ids.every(id => S.nodes.get(id).raw.anchor === true && !placeOf.has(id))
+        && parents.every(p => S.nodes.get(p)?.raw.anchor === true && state.get(p)?.paired)
+        && new Set(parents.map(p => state.get(p).paired)).size === 1;
+    };
+    const clash = [...by].filter(([, ids]) => ids.length > 1 && !separateDefinitions(ids));
     if (!clash.length) { faults.push(...pass); break; }
     for (const [t, ids] of clash) for (const id of ids) shared.set(id, t);
   }
@@ -422,13 +494,27 @@ export function reconcile(sourceIR, targetIR, rules, ownership) {
     }
   }
 
+  // Optional insertion semantics from the flattened branch. The original
+  // four-argument API ignores inserted, even when supplied by an old caller.
+  const insertions = policy?.insertions === true;
+  const insertionPath = new Set();
+  if (insertions) {
+    for (let i = preorder.length - 1; i >= 0; i--) {
+      const id = preorder[i];
+      if (excluded.has(id) || passed.has(id)) continue;
+      if (!S.nodes.get(id).raw.inserted && !insertionPath.has(id)) continue;
+      insertionPath.add(id);
+      const parent = effectiveParentOf(id);
+      if (parent != null) insertionPath.add(parent);
+    }
+  }
   const inSealedPrefab = new Set();
   for (const id of preorder) {
     if (excluded.has(id) || passed.has(id)) continue;
     const s = S.nodes.get(id);
     const held = state.get(id)?.held;
     const ep = effectiveParentOf(id);
-    const parentSealed = ep != null && inSealedPrefab.has(ep);
+    const parentSealed = ep != null && inSealedPrefab.has(ep) && !(insertions && s.raw.inserted);
     if (parentSealed || (!held && protoMasterIn(s) != null))
       inSealedPrefab.add(id);
   }
@@ -468,12 +554,13 @@ export function reconcile(sourceIR, targetIR, rules, ownership) {
       creates.push({ seed: id, parent, after: null, from: inCopy[0], parts: partsOf(s), implied: true });
       continue;
     }
-    if (ep !== null && inSealedPrefab.has(ep) && !place && s.from != null && !isExposedSlot(s.from)) {
+    const sealed = ep !== null && inSealedPrefab.has(ep) && !insertionPath.has(id);
+    if (sealed && !place && s.from != null && !isExposedSlot(s.from)) {
       absorbed.add(id);
       state.set(id, { absorbed: true });
       continue;
     }
-    if (ep !== null && inSealedPrefab.has(ep) && (isExposedSlot(s.from) || protoMaster != null))
+    if (sealed && (isExposedSlot(s.from) || protoMaster != null))
       faults.push({ kind: 'underived', source: id });
     const allSibs = place || ep === null ? [] : effectiveKids(ep);
     const idx = allSibs.indexOf(id);
@@ -534,7 +621,7 @@ export function reconcile(sourceIR, targetIR, rules, ownership) {
     return fact.inherited === true || (fact.frameRelative === true && isWrappedMember(s, target));
   };
 
-  const slots = new Map();
+  const candidates = [];
   const translate = (v, bad) => Array.isArray(v) ? v.map(x => translate(x, bad))
     : isObj(v) ? (Object.keys(v).length === 1 && isStr(v.$ref)
       ? (refOf(v.$ref) ? { $ref: refOf(v.$ref) } : (bad.push(v.$ref), v))
@@ -606,37 +693,23 @@ export function reconcile(sourceIR, targetIR, rules, ownership) {
         intent = { set: translate(fact.set, bad) };
         if (bad.length) { faults.push({ kind: 'unpaired-ref', source: id, attr: row.attr, refs: [...new Set(bad)].sort() }); continue; }
       }
-      const key = canon([target, row.tattr]);
-      if (!slots.has(key)) slots.set(key, { target, attr: row.tattr, cands: [] });
-      slots.get(key).cands.push({ rank, intent, by: [id, row.attr], fromInherited });
+      candidates.push({ target, attr: row.tattr, rank, intent, by: [id, row.attr], fromInherited });
     }
-  }
-  const puts = [], clears = [];
-  for (const { target, attr, cands } of slots.values()) {
-    const active = cands.filter(c => !c.fromInherited);
-    const pool = active.length ? active : cands;
-    const best = pool.reduce((b, c) => (lexLess(c.rank, b) ? c.rank : b), pool[0].rank);
-    const top = pool.filter(c => sameRank(c.rank, best));
-    const losers = cands.filter(c => !top.includes(c));
-    const topBy = byCanon(top.map(c => c.by));
-    for (const l of losers) {
-      if (l.fromInherited && active.length) {
-        suppressed.push({ kind: 'inherited', source: l.by[0], attr: l.by[1], target, tattr: attr, rank: l.rank });
-      } else {
-        suppressed.push({ kind: 'shadowed', source: l.by[0], attr: l.by[1], target, tattr: attr, rank: l.rank, winnerRank: best, by: topBy });
-      }
-    }
-    const intents = new Set(top.map(c => canon(c.intent)));
-    if (intents.size > 1) { faults.push({ kind: 'conflict', slot: { target, attr } }); continue; }
-    if (top[0].intent === 'unset') clears.push({ target, attr, by: topBy });
-    else puts.push({ target, attr, v: top[0].intent.set, by: topBy });
   }
 
   const pairs = [...state].filter(([, st]) => st.paired).map(([s, st]) => [s, st.paired, st.via]);
   return {
-    plan: { pairs: byCanon(pairs), creates: byCanon(creates), replaces: byCanon(replaces), puts: byCanon(puts), clears: byCanon(clears), absorbed: [...absorbed].sort() },
-    suppressed: byCanon(suppressed),
-    faults: byCanon(faults),
-    needs: [...needs].sort(),
+    plan: { pairs: byCanon(pairs), creates: byCanon(creates), replaces: byCanon(replaces), absorbed: [...absorbed].sort() },
+    candidates, suppressed, faults, needs: [...needs].sort(),
+  };
+}
+
+export function finish({ plan, candidates, suppressed, faults, needs }) {
+  const writes = resolveSlots(candidates);
+  return {
+    plan: { pairs: plan.pairs, creates: plan.creates, replaces: plan.replaces, puts: writes.puts, clears: writes.clears, absorbed: plan.absorbed },
+    suppressed: byCanon(suppressed.concat(writes.suppressed)),
+    faults: byCanon(faults.concat(writes.faults)),
+    needs,
   };
 }

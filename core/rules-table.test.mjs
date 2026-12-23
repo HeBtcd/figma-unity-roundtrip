@@ -104,8 +104,8 @@ const fgText = fs.readFileSync(path.join(root, '..', 'unity', 'Templates', 'figm
 const fgRows = JSON.parse(fgText).pairs;
 const SURFACE = 'type:114:f2a050fa4c3e4b199a7d6c8e1f2b3a40';
 const IMG = 'type:114:fe87c0e1cc204ed48ad3b37840f39efc';
-const CLIP_TYPES = new Set(['COMPONENT', 'COMPONENT_SET', 'FRAME', 'SECTION', 'SYMBOL']);
-const NON_CLIP_TYPES = ['BOOLEAN_OPERATION', 'ELLIPSE', 'GROUP', 'INSTANCE', 'LINE', 'RECTANGLE', 'REGULAR_POLYGON', 'ROUNDED_RECTANGLE', 'STAR', 'TEXT', 'VECTOR'];
+const CLIP_TYPES = new Set(['COMPONENT', 'COMPONENT_SET', 'FRAME', 'INSTANCE', 'SECTION', 'SLOT', 'SYMBOL']);
+const NON_CLIP_TYPES = ['BOOLEAN_OPERATION', 'ELLIPSE', 'GROUP', 'LINE', 'RECTANGLE', 'REGULAR_POLYGON', 'ROUNDED_RECTANGLE', 'STAR', 'TEXT', 'VECTOR'];
 
 test('built-in default (figma-graph.json): every row onto FigmaSurface names the Figma field as its property', () => {
   const onto = fgRows.filter(r => r[2] === SURFACE && r[1] !== '');
@@ -113,7 +113,7 @@ test('built-in default (figma-graph.json): every row onto FigmaSurface names the
   for (const r of onto) assert.equal(r[3], r[1], JSON.stringify(r));
 });
 
-test('built-in default (figma-graph.json): sorted, deduplicated, TEXT uses TMP only, INSTANCE uses skeleton only, default.json is independent', () => {
+test('figma-graph: ordered unique rows, text uses TMP only, instance and slot have their own frame geometry', () => {
   assert.deepEqual([...fgRows].sort(cmpRow), fgRows);
   assert.equal(new Set(fgRows.map(r => JSON.stringify(r))).size, fgRows.length);
   assert.ok(!fgText.startsWith('\ufeff'));
@@ -124,17 +124,27 @@ test('built-in default (figma-graph.json): sorted, deduplicated, TEXT uses TMP o
     assert.equal(fgRows.some(r => r[0] === t && r[1] === 'frameMaskDisabled' && r[2] === SURFACE), true, `${t} must bind frameMaskDisabled on FigmaSurface`);
   }
   assert.equal(fgRows.some(r => r[0] === 'TEXT' && (r[2] === SURFACE || r[2] === IMG)), false, 'TEXT must not bind FigmaSurface or Image');
-  assert.equal(fgRows.some(r => r[0] === 'INSTANCE' && (r[2] === SURFACE || r[2] === IMG)), false, 'INSTANCE must carry outer skeleton only');
+  const shape = k => fgRows.filter(r => r[0] === k).map(r => r.slice(1));
+  for (const k of ['SLOT', 'INSTANCE']) assert.deepEqual(shape(k), shape('FRAME'));
   assert.deepEqual(rows.filter(r => r[2] === SURFACE), [], 'default.json must not depend on FigmaSurface');
+});
+
+test('FigmaGraph slots retain the layout, visibility and surface bindings of instances', () => {
+  const slot = fgRows.filter(r => r[0] === 'SLOT');
+  const layout = fgRows.filter(r => r[0] === 'INSTANCE' && r[1] !== 'clipsContent');
+  assert.deepEqual(slot, layout.map(([, ...fields]) => ['SLOT', ...fields]));
 });
 
 test('A2 exhaustiveness: every DECLARATIONS field is accounted for in figma-graph.json or explicit normalization/gap ledger', () => {
   const mapped = new Set(fgRows.map(r => r[1]).filter(Boolean));
   const normalizedOrBundled = new Set([
     'transform.m01', 'transform.m10', 'transform.m11', 'rotation',
-    'isMask', 'clipsContent', 'rectangleCornerRadii',
+    'clipsContent', // Normalized to the inverse frameMaskDisabled on FigmaSurface.
+    'isMask', 'rectangleCornerRadii',
     'textData.characterStyleIDs', 'textData.styleOverrideTable', 'styledTextSegments',
-    'componentId', 'drawn',
+    // Both component references need an explicit project mapping. A preview
+    // is derived from the component ID and must never rasterize every instance.
+    'componentId', 'componentPreview', 'drawn',
   ]);
   const trackedGaps = new Set([
     'blendMode', 'lineHeight', 'letterSpacing', 'textCase', 'textDecoration',

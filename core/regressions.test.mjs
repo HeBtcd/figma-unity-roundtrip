@@ -17,14 +17,73 @@ import { parseUnityYaml } from '../backend/unity/yaml.mjs';
 import { renderDocument } from '../render/figma-render.mjs';
 import { ensurePinnedTool } from '../e2e/tool-pins.mjs';
 import { loadPrefab } from '../e2e/prefab-file.mjs';
+import { resolveDesign } from '../node_modules/figma-adapter/translator/translator.bundle.mjs';
+import { restoreExportSlots } from '../scripts/restore-export-slots.mjs';
 
 const HEX_A = '1'.repeat(32);
 const HEX_B = '2'.repeat(32);
 
-const answersFor = req => {
-  const sync = dispatch({ command: 'sync', ...req });
+test('compact nested SLOT resolves each instance assignment and preserves the slot chain for its children', () => {
+  const node = (id, type, props = {}) => ({ id, type, ...props });
+  const page = children => node('0:0', 'DOCUMENT', { children: [node('0:1', 'CANVAS', { children })] });
+  const guid = id => { const [sessionID, localID] = id.split(':').map(Number); return { sessionID, localID }; };
+  const assign = content => ({
+    defID: guid('8:1'), value: {}, varValue: { value: { slotContentIdValue: { guid: guid(content) } } },
+  });
+  const outer = node('1:1', 'INSTANCE', { name: 'screen', componentId: '2:1' });
+  const empty = { ...outer, id: '1:2' };
+  const inner = node('2:2', 'INSTANCE', { componentId: '3:1' });
+  const slot = node('3:2', 'SLOT', {
+    componentPropertyReferences: { slotContentId: 'contents#8:1' }, children: [node('3:3', 'TEXT', { name: 'default' })],
+  });
+  const snapshot = { _origin: { fileKey: 'design', selection: ['1:1'] }, document: page([
+    outer, empty, node('2:1', 'SYMBOL', { children: [inner] }), node('3:1', 'SYMBOL', { children: [slot] }),
+  ]) };
+  const saved = (instance, content) => ({ ...instance, symbolData: { symbolOverrides: [{
+    guidPath: { guids: [guid(inner.id)] }, componentPropAssignments: [assign(content)],
+  }] } });
+  const local = { document: page([saved(outer, '9:1'), saved(empty, '9:2'),
+    node('9:1', 'FRAME', { isSlotContent: true, children: [
+      node('9:3', 'FRAME', { children: [node('9:4', 'TEXT', { textData: { characters: 'actual' } })] }),
+    ] }), node('9:2', 'FRAME', { isSlotContent: true, children: [] }),
+  ]) };
+  assert.throws(() => restoreExportSlots(structuredClone(snapshot), { ...local, _origin: { fileKey: 'another' } }), /different file keys/);
+  snapshot.slotContents = { '9:8': node('9:8', 'FRAME', { isSlotContent: true }) };
+  const recovered = restoreExportSlots(snapshot, local);
+  assert.ok(recovered.slotContents['9:8'], 'recovery preserves independently supplied slot content');
+  assert.deepEqual(restoreExportSlots(structuredClone(recovered), local), recovered, 'recovery is repeatable');
+  const restored = resolveDesign(recovered).document.children[0].children;
+  const text = restored[0].children[0].children[0].children[0].children[0];
+  assert.equal(text.textData.characters, 'actual');
+  assert.equal(text.id, 'I1:1;2:2;3:2;9:4');
+  assert.deepEqual(restored[1].children[0].children[0].children ?? [], []);
+});
+
+test('fully expanded instance keeps actual nested swaps, empty slots and override evidence', () => {
+  const selected = 'I1:1;2:2';
+  const instance = {
+    id: '1:1', type: 'INSTANCE', componentId: '2:1', _childrenExpanded: true,
+    children: [{ id: selected, type: 'INSTANCE', componentId: '3:2', _childrenExpanded: true, children: [] }],
+    symbolData: { symbolOverrides: [{
+      guidPath: { guids: [{ sessionID: 2, localID: 2 }] }, overriddenSymbolID: { sessionID: 3, localID: 2 },
+    }] },
+    derivedSymbolData: [{ guidPath: { guids: [{ sessionID: 2, localID: 2 }] }, opacity: 0.5 }],
+  };
+  const doc = { document: { id: '0:0', type: 'DOCUMENT', children: [instance,
+    { id: '2:1', type: 'SYMBOL', children: [{ id: '2:2', type: 'INSTANCE', componentId: '3:1' }] },
+    { id: '3:1', type: 'SYMBOL', children: [] }, { id: '3:2', type: 'SYMBOL', children: [{ id: '3:3', type: 'TEXT' }] },
+  ] } };
+  const output = resolveDesign(doc);
+  assert.deepEqual(output.document.children[0].children[0].children, []);
+  assert.equal(output._resolve.provenance.swappedTo[selected].wasComp, '3:1');
+  assert.equal(output._resolve.provenance.swappedTo[selected].toComp, '3:2');
+  assert.ok(output._resolve.provenance.derivedOf[selected].fields.includes('opacity'));
+});
+
+const answersFor = (req, options) => {
+  const sync = dispatch({ command: 'sync', ...req }, options);
   assert.equal(sync.ok, true, sync.error);
-  const tree = dispatch({ command: 'tree', doc: 0, ...req });
+  const tree = dispatch({ command: 'tree', doc: 0, ...req }, options);
   assert.equal(tree.ok, true, tree.error);
   const nodes = new Map(tree.nodes.map(n => [n.id, n]));
   return { sync, unityOf: id => nodes.get(id)?.unity ?? null, leavesAt: id => sync.leaves.filter(l => l.at === nodes.get(id)?.key) };
@@ -127,7 +186,7 @@ test('REGRESSION kernel.member_property_correspond: explicit component member pr
     assert.deepEqual(leavesAt('I10:1;3:1'), [], 'a write landed on a guessed counterpart');
     assert.ok(!sync.leaves.some(l => l.declared[0] === 'TEXT' && l.declared[1] === 'size.x'), 'TEXT placement rule does not leak into PrefabInstance child');
 
-    const paired = answersFor({
+    const pairedRequest = {
       project: proj, work, docs: [docPath], made: [instRootAnchor],
       pairs: [
         [
@@ -141,11 +200,45 @@ test('REGRESSION kernel.member_property_correspond: explicit component member pr
           ['TEXT', 'textData.characters', `type:114:${tmpScriptGuid}`, 'm_text'],
         ],
       ],
-    });
+    };
+    const paired = answersFor(pairedRequest);
     assert.equal(paired.unityOf('I10:1;3:1'), `GlobalObjectId_V1-1-${hostGuid}-${fold(['555', '2710'])}-0`);
     const comp = paired.leavesAt('I10:1;3:1').filter(l => l.declared[0] === 'btn_key/3:1' && l.declared[3] === 'm_text');
     assert.deepEqual(comp.map(l => [l.pair[2], l.value]), [[`GlobalObjectId_V1-1-${hostGuid}-${fold(['555', '1818'])}-0`, { characters: '确定', runs: [] }]]);
     assert.ok(!paired.sync.leaves.some(l => l.declared[0] === 'TEXT' && l.declared[1] === 'size.x'), 'TEXT placement rule leaked into a PrefabInstance child');
+
+    const expandedDoc = JSON.parse(fs.readFileSync(docPath, 'utf8'));
+    const button = expandedDoc.document.children[0].children[0].children[0];
+    button._childrenExpanded = true;
+    button.componentProperties = { 'label#4:2': { type: 'TEXT', value: 'Buy' } };
+    button.children[0].componentPropertyReferences = { characters: 'label#4:2' };
+    button.children[0].textData.characters = 'Buy';
+    fs.writeFileSync(docPath, JSON.stringify(expandedDoc));
+    const expanded = answersFor(pairedRequest, { adapter: { resolveDesign } });
+    const labelWrites = expanded.leavesAt('I10:1;3:1').filter(l => l.declared[3] === 'm_text');
+    assert.deepEqual(labelWrites.map(l => [l.pair[2], l.value.characters]), [[`GlobalObjectId_V1-1-${hostGuid}-${fold(['555', '1818'])}-0`, 'Buy']]);
+
+    // An assigned child has a live ID that does not exist in the slot's defaults.
+    const screen = expandedDoc.document.children[0].children[0];
+    button.id = 'I10:2;30:1;40:1';
+    button.children[0].id = button.id + ';3:1';
+    screen.children = [{
+      id: '10:2', type: 'INSTANCE', name: 'Holder', componentId: '30:0', _childrenExpanded: true,
+      children: [{ id: 'I10:2;30:1', type: 'SLOT', name: 'Actions', children: [button] }],
+    }];
+    expandedDoc.document.children[1].children.push({
+      id: '30:0', type: 'COMPONENT', name: 'Holder', componentKey: 'holder_key',
+      children: [{ id: '30:1', type: 'SLOT', name: 'Actions', children: [] }],
+    });
+    fs.writeFileSync(docPath, JSON.stringify(expandedDoc));
+    const add = dispatch({
+      command: 'add', project: proj, work, docs: [docPath], refresh: true, node: screen.id,
+      into: `GlobalObjectId_V1-2-${'0'.repeat(32)}-100-0`, pairs: [pairedRequest.pairs[0].slice(1)],
+    }, { adapter: { resolveDesign } });
+    assert.equal(add.ok, true, add.error);
+    const nested = add.added.find(entry => entry.id === button.id);
+    assert.equal(nested?.template, srcGuid, 'assigned instance uses the library prefab');
+    assert.equal(nested.places[0]?.source, `GlobalObjectId_V1-1-${srcGuid}-2710-0`);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -1583,5 +1676,18 @@ test('REGRESSION placement-box edge unification: N-to-1 prefab root size syncs a
     assert.equal(syncAns.ops.find(o => o.target === lockRtGid && o.property === 'm_SizeDelta.y')?.value, 50, 'unclaimed m_SizeDelta.y still syncs under single-axis lock');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('template variants may describe one shared nested slot, actual instances cannot', () => {
+  const node = (id, parent = null, from = null) => ({ id, parent, from, order: 0,
+    names: [{ key: id, reach: 'spec' }], facts: {} });
+  const target = { nodes: [node('tab'), node('badge'), node('slot', 'tab', 'badge')] };
+  const rules = [[['on', '', '=tab', ''], ['off', '', '=tab', ''], ['dot', '', '=badge', '']]];
+  for (const anchor of [true, false]) {
+    const nodes = [node('on'), node('off'), node('dot'), node('a', 'on', 'dot'), node('b', 'off', 'dot')];
+    const out = reconcile({ nodes: nodes.map(n => ({ ...n, anchor })) }, target, rules, {});
+    assert.equal(out.faults.filter(x => x.kind === 'ambiguous').length, anchor ? 0 : 2);
+    assert.equal(out.plan.pairs.filter(([, t]) => t === 'slot').length, anchor ? 2 : 0);
   }
 });

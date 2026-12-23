@@ -13,7 +13,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const STAGES = ['core', 'frontend/figma', 'backend/unity', 'shell'];
 const SOURCES = STAGES.flatMap(d => (fs.existsSync(path.join(ROOT, d)) ? fs.readdirSync(path.join(ROOT, d)) : [])
   .filter(f => f.endsWith('.mjs') && !f.endsWith('.test.mjs')).map(f => `${d}/${f}`)).sort();
-const KERNEL = ['core/reconcile.mjs', 'core/rows.mjs'];
+const KERNEL = ['core/composition.mjs', 'core/kernel.mjs', 'core/reconcile.mjs', 'core/rows.mjs'];
 const source = f => fs.readFileSync(path.join(ROOT, f), 'utf8');
 const base = f => path.posix.basename(f);
 const found = (text, re) => [...new Set([...text.matchAll(re)].map(m => m[1]))].sort();
@@ -31,7 +31,8 @@ const CAPS_BY_FILE = {
 test('GUARD vocabulary: no new uppercase literals (Figma node types, enums) in core/', () => {
   for (const f of SOURCES) {
     const caps = found(source(f), /['"]([A-Z][A-Z_]{2,})['"]/g);
-    assert.deepEqual(extra(caps, KERNEL.includes(f) ? [] : [...STRUCTURAL_TYPES, ...ERRNO, ...(CAPS_BY_FILE[base(f)] ?? [])]), [],
+    const kernelCodes = f === 'core/kernel.mjs' ? ['LINK', 'IDENTITY', 'TARGET', 'ORPHAN', 'CONFLICT', 'SOURCE'] : [];
+    assert.deepEqual(extra(caps, KERNEL.includes(f) ? kernelCodes : [...STRUCTURAL_TYPES, ...ERRNO, ...(CAPS_BY_FILE[base(f)] ?? [])]), [],
       `${f}: new uppercase literal. Branching on a Figma type belongs in a rule row.`);
   }
 });

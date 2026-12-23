@@ -110,7 +110,7 @@ function layout(w, { library, published, placement }) {
     assert.equal(a.ok, true, `seed ${w.seed}: ${a.error}`);
     return a;
   };
-  return { dir, consumer, lib, token, req, done: () => fs.rmSync(dir, { recursive: true, force: true }) };
+  return { dir, consumer, lib, token, req, done: () => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 }) };
 }
 
 const PLACES = ['top', 'set', 'frame'];
@@ -205,8 +205,11 @@ test('Aμ2: every node add is asked for is made, implied, absorbed, or blocked b
 });
 
 const emittedKinds = () => {
-  const files = ['core/reconcile.mjs', 'core/rows.mjs', ...fs.readdirSync(new URL('../shell/', import.meta.url)).filter(f => f.endsWith('.mjs')).map(f => `shell/${f}`)];
-  const OP_KINDS = new Set(['create-go', 'instantiate-prefab', 'swap-prefab', 'remove-go', 'reorder', 'set-prop', 'set-mod', 'revert-mod']);
+  const files = ['core', 'shell'].flatMap(dir => fs.readdirSync(new URL(`../${dir}/`, import.meta.url))
+    .filter(f => f.endsWith('.mjs') && !f.endsWith('.test.mjs')).map(f => `${dir}/${f}`));
+  const OP_KINDS = new Set(['create-go', 'instantiate-prefab', 'swap-prefab', 'remove-go', 'reorder', 'set-prop', 'set-mod', 'revert-mod', 'add-components']);
+  const editor = fs.readFileSync(new URL('../unity/Editor/RoundtripActions.cs', import.meta.url), 'utf8');
+  for (const kind of OP_KINDS) assert.ok(editor.includes(`"${kind}"`), `operation ${kind} has no Unity implementation`);
   const kinds = new Set();
   for (const f of files)
     for (const m of fs.readFileSync(new URL(`../${f}`, import.meta.url), 'utf8').matchAll(/\{ kind: '([a-z-]+)', (?!key\b)/g))

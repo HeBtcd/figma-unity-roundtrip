@@ -1,13 +1,87 @@
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { cellsOf } from '../frontend/figma/figma.mjs';
-import { designJsonOf } from '../frontend/figma/session.mjs';
+import { valueOf as unityValue } from '../backend/unity/value.mjs';
+import { designJsonOf, documentOf } from '../frontend/figma/session.mjs';
+import { workspace } from '../shell/model.mjs';
+import { valueAt, sourceAssetKeys } from '../shell/mu.mjs';
 import fs from 'node:fs'; import os from 'node:os'; import path from 'node:path';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { dispatch } from '../shell/cli.mjs';
 import { fold } from '../backend/unity/ids.mjs';
 const SRC = 'a'.repeat(32), HOST = 'b'.repeat(32), TMP = 'f4688fdb7df04437aeb418b961361dc5';
+test('font and sprite exceptions apply only to the selected layer and original source asset', () => {
+  const byKey = new Map(), ctx = { rowIndex: { byKey } };
+  const bind = (key, guid) => byKey.set(key, [[key, '', `GlobalObjectId_V1-3-${guid}-11400000-0`, '']]);
+  const node = {
+    type: 'TEXT', address: 'doc;7:1', fontName: { family: 'Test', style: 'Bold' },
+    fillPaints: [{ type: 'IMAGE', image: { hash: 'abc' } }],
+  };
+  const keys = sourceAssetKeys(node);
+  assert.deepEqual(keys, ['font:Test/Bold', 'image:abc']);
+  for (const key of keys) {
+    bind(key, SRC);
+    bind(`ref:${node.address}/${key}`, HOST);
+  }
+  const read = field => valueAt(ctx, { node }, field).value;
+  assert.equal(read('fontName').guid, HOST);
+  assert.equal(read('fillPaints').layers[0].sprite.guid, HOST);
+  node.address = 'doc;7:2';
+  assert.equal(read('fontName').guid, SRC);
+  assert.equal(read('fillPaints').layers[0].sprite.guid, SRC);
+  node.address = 'doc;7:1';
+  node.fontName.style = 'Regular';
+  bind('font:Test/Regular', SRC);
+  assert.equal(read('fontName').guid, SRC);
+  byKey.delete('ref:doc;7:1/image:abc');
+  assert.equal(read('fillPaints').layers[0].sprite.guid, SRC);
+});
+test('expanded plugin snapshots preserve actual slots, instance overrides and rotated layout without re-expansion', t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'f2u-expanded-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const file = path.join(tmp, 'design.json');
+  const design = {
+    _origin: { kind: 'plugin', fileKey: 'source', expandInstances: true },
+    document: { type: 'DOCUMENT', id: '0:0', children: [
+      { type: 'CANVAS', id: '0:1', children: [
+        { type: 'INSTANCE', id: '1:1', componentId: '1:2', frameMaskDisabled: false,
+          transform: { m00: 0, m01: -1, m02: 100, m10: 1, m11: 0, m12: 200 }, children: [
+            { type: 'SLOT', id: 'I1:1;2:1', transform: { m02: 2, m12: 4 }, size: { x: 30, y: 15 }, children: [
+              { type: 'TEXT', id: 'I1:1;2:2', size: { x: 20, y: 10 }, textData: { characters: 'override' } },
+            ] },
+          ] },
+      ] },
+    ] },
+  };
+  fs.writeFileSync(file, JSON.stringify(design));
+  const adapter = { resolveDesign() { throw Error('unexpected master expansion'); } };
+  const { index } = workspace({ work: tmp, docs: [file], adapter }).sessions[0];
+  const slot = index.byId.get('I1:1;2:1');
+  assert.deepEqual(slot.node.absoluteBoundingBox, { x: 81, y: 202, width: 15, height: 30 });
+  assert.equal(slot.children[0].node.textData.characters, 'override');
+  for (const e of [slot, slot.parent]) {
+    assert.deepEqual(e.names.filter(k => k.at === 'type').map(k => k.key), [e.node.type]);
+  }
+  const siblings = design.document.children[0].children[0].children;
+  siblings.push({ ...structuredClone(siblings[0]), id: 'I1:1;2:3', transform: { m02: 17 } });
+  const placed = () => {
+    fs.writeFileSync(file, JSON.stringify(design));
+    const doc = documentOf(file, adapter).document;
+    return doc.document.children[0].children[0].children.map(p => p.children[0]);
+  };
+  const originals = placed();
+  assert.notEqual(originals[0].id, originals[1].id);
+  assert.equal(originals[0].sourceLayerId, 'I1:1;2:2');
+  assert.deepEqual(originals.map(n => n.absoluteBoundingBox.y), [202, 217]);
+  siblings.reverse();
+  assert.deepEqual(placed().map(x => x.id), originals.map(x => x.id).reverse());
+  siblings[0].children[0].textData.characters = 'different';
+  assert.deepEqual(placed().map(x => x.id), ['I1:1;2:2', 'I1:1;2:2']);
+  design._origin.expandInstances = false;
+  fs.writeFileSync(file, JSON.stringify(design));
+  assert.throws(() => documentOf(file, adapter), /unexpected master expansion/);
+});
 const fixture = () => {
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'f2u-ksync-'));
 const proj = path.join(dir, 'proj'), work = path.join(dir, 'work'), doc = path.join(dir, 'design.json');
@@ -43,6 +117,125 @@ const hostRoot = `GlobalObjectId_V1-1-${HOST}-500-0`;
 const def = JSON.parse(fs.readFileSync(new URL('../unity/Templates/default.json', import.meta.url), 'utf8')).pairs;
 return { dir, proj, work, doc, anchor, hostRoot, def };
 };
+
+test('a nested artboard has its own origin only when generated as a standalone asset', () => {
+  const f = fixture();
+  try {
+    const source = JSON.parse(fs.readFileSync(f.doc, 'utf8'));
+    const page = source.document.children[0], frame = page.children[0];
+    frame.transform.m02 = 723;
+    frame.transform.m12 = -915;
+    page.children = [{ id: '2:5', name: 'Group', type: 'SECTION', size: {x: 8000, y: 9000}, children: [frame] }];
+    fs.writeFileSync(f.doc, JSON.stringify(source));
+    const root = ['DOC1;10:0', '', f.hostRoot, ''];
+    const positions = owned => {
+      const answer = dispatch({ command: 'sync', project: f.proj, work: f.work, docs: [f.doc],
+        pairs: [owned ? [] : [root, [root[0], 'transform.m02', 'type:224', 'm_AnchoredPosition.x'],
+          [root[0], 'transform.m12', 'type:224', 'm_AnchoredPosition.y']], f.def], records: owned ? [root] : [] });
+      return answer.leaves.filter(l => l.at === root[0] && l.pair[3].startsWith('m_AnchoredPosition.'))
+        .sort((a,b) => a.pair[3].localeCompare(b.pair[3])).map(l => [l.value, l.frame?.parent]);
+    };
+    assert.deepEqual(positions(true), [[0, undefined], [0, undefined]]);
+    assert.deepEqual(positions(false), [[723, [8000, 9000]], [-915, [8000, 9000]]]);
+  } finally { fs.rmSync(f.dir, { recursive: true, force: true, maxRetries: 3 }); }
+});
+
+test('source projection shows the same design facts without claiming Unity writes', () => {
+  const f = fixture();
+  try {
+    const req = { command: 'fields', project: f.proj, work: f.work, docs: [f.doc], node: '10:0',
+      pairs: [[['DOC1;10:0', '', 'type:224', '']], f.def] };
+    const source = dispatch({ ...req, projection: 'source' });
+    const resolved = dispatch(req);
+    const label = dispatch({ ...req, command: 'tree' }).nodes.find(n => n.id === 'I10:1;3:1');
+    assert.equal(label.characters, 'HELLO');
+    assert.equal(label.name, 'Label');
+    const facts = a => a.fields.map(x => [x.path, x.value, x.kind]);
+    assert.ok(source.fields.length > 0);
+    assert.deepEqual(facts(source), facts(resolved));
+    assert.deepEqual(source.components, resolved.components);
+    assert.ok(source.fields.every(x => !x.pairs.length && !x.suppressed.length));
+  } finally { fs.rmSync(f.dir, { recursive: true, force: true, maxRetries: 3 }); }
+});
+
+test('adding component rules retains inherited types without spreading a narrow exception', () => {
+  const f = fixture();
+  try {
+    const local = 'DOC1;10:0', custom = 'type:114:' + TMP;
+    const base = { command: 'fields', project: f.proj, work: f.work, docs: [f.doc], node: '10:0',
+      pairs: [[[local, '', custom, '']], [['FRAME', '', 'type:224', '']]],
+      projection: 'component-rules', selection: [['10:0', local], ['10:0', 'FRAME']] };
+    const reply = dispatch(base);
+    assert.deepEqual(reply.groups, [{ key: local, types: [custom] }, { key: 'FRAME', types: ['type:224'] }]);
+    assert.deepEqual(dispatch({ ...base, pairs: base.pairs.slice(1) }).groups[0], { key: local, types: ['type:224'] });
+  } finally { fs.rmSync(f.dir, { recursive: true, force: true, maxRetries: 3 }); }
+});
+
+test('only a generated surface mapped from layer opacity can request a native opacity group', () => {
+  const f = fixture();
+  try {
+    const sid = 'DOC1;10:0', surface = 'c'.repeat(32);
+    const design = JSON.parse(fs.readFileSync(f.doc, 'utf8'));
+    design.document.children[0].children[0].opacity = 0.25;
+    fs.writeFileSync(f.doc, JSON.stringify(design));
+    const file = path.join(f.proj, 'Assets', 'Host.prefab');
+    fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('  - component: {fileID: 501}',
+      '  - component: {fileID: 501}\n  - component: {fileID: 502}') + [
+      '--- !u!114 &502', 'MonoBehaviour:', '  m_GameObject: {fileID: 500}',
+      `  m_Script: {fileID: 11500000, guid: ${surface}, type: 3}`, '  opacity: 1', '',
+    ].join('\n'));
+    const root = [sid, '', f.hostRoot, ''];
+    const plan = (owned, attr = 'opacity') => {
+      const answer = dispatch({ command: 'sync', project: f.proj, work: f.work, docs: [f.doc],
+        pairs: [[[sid, attr, 'type:114:' + surface, 'opacity'], ...(!owned ? [root] : [])], f.def],
+        records: owned ? [root] : [] });
+      const op = answer.ops.find(x => x.property === 'opacity');
+      assert.ok(op);
+      return op;
+    };
+    assert.equal(plan(true).composite, true);
+    assert.equal(plan(true).value, 0.25);
+    assert.equal(plan(false).composite, undefined);
+    assert.equal(plan(true, 'size.x').composite, undefined);
+  } finally { fs.rmSync(f.dir, { recursive: true, force: true, maxRetries: 3 }); }
+});
+
+test('a new component rule can extend an owned prefab after generation, not a manual pair or a nested prefab', () => {
+  const f = fixture();
+  try {
+    const sid = 'DOC1;10:0', type = 'type:114:' + TMP;
+    const plan = (target, owned, declaration = [sid, '', type, '']) => {
+      const root = [sid, '', target, ''];
+      const answer = dispatch({ command: 'sync', project: f.proj, work: f.work, docs: [f.doc],
+        pairs: [[declaration, ...(!owned ? [root] : [])], f.def], records: owned ? [root] : [] });
+      return answer.ops.filter(o => o.kind === 'add-components');
+    };
+    assert.deepEqual(plan(f.hostRoot, true), [{ kind: 'add-components', source: sid, target: f.hostRoot, components: [type] }]);
+    assert.deepEqual(plan(f.hostRoot, false), []);
+    assert.deepEqual(plan(f.anchor, true), []);
+    assert.deepEqual(plan(f.hostRoot, true, [sid, 'name', type, 'm_text']), []);
+    assert.deepEqual(plan(`GlobalObjectId_V1-1-${SRC}-2710-0`, true), []);
+  } finally { fs.rmSync(f.dir, { recursive: true, force: true, maxRetries: 3 }); }
+});
+
+test('editor sync projections resolve every target and preserve writes, conflicts and asset work', () => {
+  const f = fixture();
+  try {
+    for (const roots of [[], [['DOC1;10:0', '', f.hostRoot, '']]]) {
+      const request = { command: 'sync', project: f.proj, work: f.work, docs: [f.doc],
+        pairs: [roots, f.def], made: roots.length ? [f.hostRoot] : [], generationRoots: ['10:0'] };
+      const full = dispatch(request);
+      const targets = dispatch({ ...request, projection: 'targets' });
+      const apply = dispatch({ ...request, projection: 'apply' });
+      const expected = new Set([...full.needs, ...full.leaves.map(l => l.pair[2]),
+        ...full.ops.flatMap(o => [o.target, o.parent, o.unity].filter(v => typeof v === 'string' && v))]);
+      assert.deepEqual(targets, { ok: true, needs: [...expected] });
+      const deferred = full.suppressed.filter(s => s.kind === 'unpaired' && s.target == null);
+      if (!roots.length) assert.ok(deferred.length > 0);
+      assert.deepEqual(apply, { ...full, suppressed: full.suppressed.filter(s => !deferred.includes(s)), deferredUnpaired: deferred.length });
+    }
+  } finally { fs.rmSync(f.dir, { recursive: true, force: true, maxRetries: 3 }); }
+});
 
 const runKappa = (f, extraRows, made) => {
   const pairs = [[['DOC1;10:0', '', f.hostRoot, ''], ['DOC1;10:1', '', f.anchor, ''], ['btn', '', `GlobalObjectId_V1-1-${SRC}-1021-0`, ''],
@@ -126,6 +319,62 @@ const world = ({ fileKey, page, deps = [], components = {}, files = {}, store = 
   const once = (engine, pairs, objects, made = []) => dispatch({ command: 'sync', project: proj, work, docs: [doc], pairs, made, objects, refresh: true, engine });
   return { proj, work, doc, run, once, leaves, done: () => fs.rmSync(dir, { recursive: true, force: true }) };
 };
+
+test('TMP keeps resolved run paints without treating a Figma fill style id as a tag', () => {
+  const paints = [{ type: 'SOLID', color: { r: 1, g: 1, b: 0, a: 1 } }];
+  const runs = [
+    { start: 0, end: 1, style: { fillStyleId: '', fills: paints } },
+    { start: 1, end: 2, style: { fillStyleId: 'S:gold', fillPaints: paints } },
+    { start: 2, end: 3, style: { fillStyleId: 'unresolved' } },
+  ];
+  const cells = new Map([['styledTextSegments', runs]]);
+  const text = unityValue('text.figma', '0/1', { cells }).v;
+  assert.equal(text.characters, '0/1');
+  assert.deepEqual(text.runs.map(r => r.style), [{ fills: paints }, { fillPaints: paints }, runs[2].style]);
+  assert.equal(runs[1].style.fillStyleId, 'S:gold');
+});
+
+test('status retains source page order and distinct IDs even with duplicate names and empty dividers', () => {
+  const w = world({ fileKey: 'Pages', page: [nodeD('1:0', 'FRAME', 'Home')] });
+  try {
+    const content = JSON.parse(fs.readFileSync(w.doc, 'utf8'));
+    content.document.children.splice(1, 0,
+      { id: '0:2', type: 'CANVAS', name: 'Archive', children: [] },
+      { id: '0:3', type: 'CANVAS', name: 'Page', children: [nodeD('2:0', 'FRAME', 'Home')] });
+    fs.writeFileSync(w.doc, JSON.stringify(content));
+    const req = { project: w.proj, work: w.work, docs: [w.doc], pairs: [], records: [] };
+    const { docs } = dispatch({ ...req, command: 'status' });
+    assert.deepEqual(docs[0].pages, [
+      { id: '0:1', name: 'Page', roots: ['1:0'] },
+      { id: '0:2', name: 'Archive', roots: [] },
+      { id: '0:3', name: 'Page', roots: ['2:0'] },
+    ]);
+    assert.equal(docs[0].assetDir, path.dirname(w.doc));
+    assert.equal(dispatch({ ...req, command: 'tree' }).nodes.length, 2);
+  } finally { w.done(); }
+});
+
+test('tree distinguishes a variant from its set even when both match the same two instances', () => {
+  const w = world({
+    fileKey: 'NAV',
+    page: ['Footer', 'Navigation'].map((name, i) => nodeD('1:' + i, 'INSTANCE', name, { componentId: '2:1' })),
+    deps: [nodeD('2:0', 'COMPONENT_SET', 'Bottom bar', {
+      componentKey: 'bar-set',
+      children: [nodeD('2:1', 'SYMBOL', 'State=Lobby', { componentKey: 'lobby' })],
+    })],
+    components: { '2:1': { key: 'lobby', name: 'State=Lobby', componentSetId: '2:0', remote: true } },
+  });
+  try {
+    const tree = dispatch({ command: 'tree', project: w.proj, work: w.work, docs: [w.doc], pairs: [], records: [], doc: 0, refresh: true });
+    assert.equal(tree.ok, true, tree.error);
+    assert.equal(tree.nodes.length, 2);
+    for (const node of tree.nodes) {
+      assert.deepEqual(node.names.filter(n => n.at === 'component').map(n => [n.key, n.kind, n.label]), [
+        ['lobby', 'variant', 'State=Lobby'], ['bar-set', 'set', 'Bottom bar'],
+      ]);
+    }
+  } finally { w.done(); }
+});
 
 test('κ sync regression (corpus U1): a prefab rooted at a PrefabInstance (variant) contributes its members', () => {
   const BASE = Hx(0xf1), VAR = Hx(0xf2), HOST = Hx(0xf3);
@@ -248,7 +497,12 @@ test('κ generic × custom archetype replacement: figma-graph.json alone + custo
     const addInst = dispatch({ command: 'add', project: w.proj, work: w.work, docs: [w.doc], pairs: [fg], node: '8:3', into: holder, refresh: true });
     assert.equal(addInst.ok, true, addInst.error);
     assert.deepEqual(addInst.faults.map(f => f.kind).sort(), ['unplaced']);
-    assert.deepEqual(addInst.added[0].components, ['type:224']);
+    assert.deepEqual(addInst.added[0].components, ['type:224', `type:114:${MIRROR}`]);
+    // The plain template remains independent of the graph renderer.
+    const plain = dispatch({ command: 'add', project: w.proj, work: w.work, docs: [w.doc],
+      pairs: [table('default')], node: '8:3', into: holder, refresh: true });
+    assert.equal(plain.ok, true, plain.error);
+    assert.deepEqual(plain.added[0].components, ['type:224', 'type:114:fe87c0e1cc204ed48ad3b37840f39efc']);
 
     const addCustom = dispatch({ command: 'add', project: w.proj, work: w.work, docs: [w.doc], pairs: [customRules, fg], node: '8:4', into: holder, refresh: true });
     assert.equal(addCustom.ok, true, addCustom.error);
@@ -481,6 +735,33 @@ test('κ sync regression (ρ R5): a member a nested prefab removes is not there 
 });
 
 const HOLDER = 'GlobalObjectId_V1-2-00000000000000000000000000000000-0-0';
+
+test('explicit component generation isolates an internal definition and exposes stable member keys', () => {
+  const w = world({
+    fileKey: 'Screen',
+    page: [nodeD('1:1', 'FRAME', 'Screen', { children: ['2:2', '2:3'].map(id =>
+      nodeD(id, 'INSTANCE', 'Override', { componentId: '3:1' })) })],
+    deps: [nodeD('3:1', 'SYMBOL', 'Card', { componentKey: 'card', children: [
+      nodeD('3:2', 'TEXT', 'Price', { textData: { characters: 'Default' } }),
+    ] })],
+    components: { '3:1': { key: 'card', name: 'Card' } },
+  });
+  try {
+    const pairs = [JSON.parse(fs.readFileSync(new URL('../unity/Templates/figma-graph.json', import.meta.url))).pairs];
+    const ask = (command, extra) => dispatch({ command, docs: [w.doc], project: w.proj, work: w.work, pairs, into: HOLDER, ...extra });
+    const card = ask('add', { componentRoot: 'card' });
+    assert.equal(card.ok, true, card.error);
+    assert.deepEqual(card.added.map(x => [x.name, x.bindingKey]), [['Card', 'card'], ['Price', 'card/3:2']]);
+    assert.equal(card.records[0][0], 'Screen;3:1');
+    assert.ok(card.ops.some(o => o.field === 'textData.characters'));
+    assert.throws(() => ask('add', { componentRoot: 'missing' }), /missing/);
+    assert.throws(() => ask('add', { node: '3:1' }), /internal/);
+    const page = ask('add', { node: '1:1' });
+    assert.equal(page.ok, true, page.error);
+    assert.equal(page.added.filter(n => n.name === 'Override').length, 2);
+    assert.ok(!page.added.some(n => n.bindingKey));
+  } finally { w.done(); }
+});
 const addOf = (w, engine, node, pairs, made = []) => {
   const a = w.add(engine, node, pairs, made);
   assert.equal(a.ok, true, a.error);
@@ -739,6 +1020,62 @@ const HOLDER_GID = 'GlobalObjectId_V1-2-00000000000000000000000000000000-0-0';
 const shape = a => a.added.map(x => [x.key, x.template ?? null]);
 const kinds = a => a.faults.map(x => `${x.kind}:${x.source}`).sort();
 
+test('κ add: frame additions use the mapped container and retain only the paths needed for inserted content', () => {
+  const w = libWorld({ wrapper: true });
+  try {
+    const data = JSON.parse(fs.readFileSync(w.consumer, 'utf8'));
+    const [page, deps] = data.document.children;
+    const inst = page.children[0].children[0];
+    const def = deps.children[0];
+    const container = inst.children[0];
+    container.visible = true;
+    container.children.push(nodeD('I1:1;5:1;7:1', 'FRAME', 'Payment', {
+      children: [textD('I1:1;5:1;7:2', 'Amount')],
+    }));
+    // The outer prefab has no footer. Preserve the route to the assigned
+    // action without expanding the other inherited layers in that footer.
+    const footer = prefix => nodeD(prefix + '6:1', 'FRAME', 'Footer', { children: [
+      nodeD(prefix + '6:2', 'SLOT', 'Actions'), textD(prefix + '6:3', 'decoration'),
+    ] });
+    def.children.push(footer(''));
+    const bar = footer('I1:1;');
+    fs.writeFileSync(path.join(w.proj, 'Assets', 'Action.prefab'),
+      [...YH, goY({ id: 300, name: 'Action', rt: 301 })].join('\n') + '\n');
+    fs.writeFileSync(path.join(w.proj, 'Assets', 'Action.prefab.meta'), `fileFormatVersion: 2\nguid: ${LIBH}\n`);
+    data.components['30:0'] = { key: 'action', name: 'Action' };
+    deps.children.push(nodeD('30:0', 'COMPONENT', 'Action', { componentKey: 'action', children: [textD('30:1', 'Icon')] }));
+    bar.children[0].children.push(nodeD('I1:1;6:2;8:1', 'INSTANCE', 'Return', {
+      componentId: '30:0', children: [textD('I1:1;6:2;8:1;30:1', 'Icon')],
+    }));
+    inst.children.push(bar, textD('I1:1;9:1', 'Frame only'));
+    fs.writeFileSync(w.consumer, JSON.stringify(data));
+    const rows = [['popk', '', w.root, ''], ['popk/5:1', '', w.btn, ''],
+      ['popk/5:1', 'visible', w.btn, 'm_IsActive'], ['action', '', gidX(1, LIBH, 300), '']];
+    const a = w.add([w.consumer], rows);
+    const byKey = new Map(a.added.map(x => [x.key, x]));
+    const popup = byKey.get('CONS;1:1');
+    assert.equal(popup.template, LIBP);
+    const content = popup.places.find(x => x.source === w.btn);
+    assert.ok(content);
+    assert.ok(a.ops.some(x => x.target === content.unity && x.property === 'm_IsActive' && x.value === true));
+    assert.equal(byKey.get('CONS;1:1;5:1;7:1')?.parent, content.unity);
+    assert.equal(byKey.get('CONS;1:1;5:1;7:2')?.parent, byKey.get('CONS;1:1;5:1;7:1').unity);
+    assert.equal(byKey.get('CONS;1:1;6:1')?.parent, popup.unity);
+    assert.equal(byKey.get('CONS;1:1;6:2')?.parent, byKey.get('CONS;1:1;6:1').unity);
+    assert.equal(byKey.get('CONS;1:1;6:2;8:1')?.parent, byKey.get('CONS;1:1;6:2').unity);
+    assert.equal(byKey.get('CONS;1:1;6:2;8:1').template, LIBH);
+    assert.ok(a.absorbed.includes('CONS;1:1;6:2;8:1;30:1'));
+    assert.equal(byKey.get('CONS;1:1;9:1')?.parent, popup.unity);
+    assert.ok(a.absorbed.includes('CONS;1:1;5:2') && a.absorbed.includes('CONS;1:1;6:3'));
+    assert.ok(!byKey.has(content.key));
+    assert.equal(a.added.length, byKey.size);
+    assert.deepEqual(kinds(a), []);
+    const preview = w.ask('preview', [w.consumer], rows);
+    assert.deepEqual(shape(preview), shape(a));
+    assert.deepEqual(shape(w.add([w.consumer, w.library], rows)), shape(a));
+  } finally { w.done(); }
+});
+
 test('κ add: an instance of a library component stays a template instance when the library document is loaded', () => {
   const w = libWorld({ wrapper: false });
   try {
@@ -826,11 +1163,12 @@ test('λ (Aλ2): a field the adapter omits at one value reads back as that value
   const srcPath = candidates.find(u => fs.existsSync(u));
   assert.ok(srcPath, 'export-doc.mjs not found in node_modules/figma-adapter or sibling ../figma-adapter');
   const src = fs.readFileSync(srcPath, 'utf8');
-  const guarded = new Set([...src.matchAll(/d\.(\w+) = true;/g), ...src.matchAll(/\.length\) d\.(\w+) = /g)].map(m => m[1]));
+  const guarded = new Set([...src.matchAll(/d\.([a-zA-Z]\w*) = true;/g), ...src.matchAll(/\.length\) d\.([a-zA-Z]\w*) = /g)].map(m => m[1]));
   assert.ok(guarded.size >= 4, `vacuous: ${[...guarded]}`);
   const table = new Map(PRINTED_UNLESS.map(([k, v, g]) => [k, { v, g }]));
   for (const k of guarded) assert.ok(table.has(k), `${k} is printed only away from one value, but λ does not read its absence back`);
   const at = (node, k) => cellsOf({ id: '1:1', type: 'X', ...node }).find(c => c.path === k);
+  assert.equal(at({ _childrenExpanded: true }, '_childrenExpanded'), undefined, 'instance expansion is a structural marker, not a writable Figma field');
   for (const [k, { v, g }] of table) {
     assert.deepEqual(at({ [g]: 1 }, k)?.v, v, `${k} absent beside ${g}`);
     assert.deepEqual(at({ [g]: 1, [k]: 'given' }, k)?.v, 'given', `${k} given`);
@@ -1199,6 +1537,8 @@ test('ref.component lowering uses asset: namespace orthogonal to node-level pref
     assert.equal(mapped.ok, true, mapped.error);
     assert.ok(mapped.pairs.some(p => p[0] === 'ORTH;1:2' && p[1] === editAnchor),
       'StandaloneEdit must keep its editAnchor pairing');
+    assert.ok(!mapped.replaces.some(r => r.seed === 'ORTH;1:1;4:1'),
+      'A member bound to componentId → m_Sprite must keep its original GameObject on icon swaps');
     const spriteLeaf = mapped.leaves.find(l => l.at === 'ORTH;1:1;4:1' && l.pair[3] === 'm_Sprite');
     assert.deepEqual(spriteLeaf?.value, { $ref: '21300000', guid: SPRITE_GUID, type: '3' },
       `expected Sprite asset write; got ${JSON.stringify(spriteLeaf)}`);
@@ -1219,16 +1559,17 @@ test('ref.component lowering uses asset: namespace orthogonal to node-level pref
   } finally { wOrth.done(); }
 });
 
-const imageWorld = () => {
+const imageWorld = (graph = false) => {
   const HOST = Hx(0x120), HASH = 'abcdef0123456789abcdef0123456789abcdef01';
-  const IMG_SCRIPT = 'fe87c0e1cc204ed48ad3b37840f39efc';
+  const IMG_SCRIPT = graph ? 'f2a050fa4c3e4b199a7d6c8e1f2b3a40' : 'fe87c0e1cc204ed48ad3b37840f39efc';
+  const spritePath = graph ? 'sprite' : 'm_Sprite';
   const root = gidX(1, HOST, 500), pic = gidX(1, HOST, 300), picImg = gidX(1, HOST, 302), otherPic = gidX(1, HOST, 400);
   const imageGo = (id, rt, comp, name, father) => [
     `--- !u!1 &${id}`, 'GameObject:', `  m_Name: ${name}`, '  m_Component:',
     `  - component: {fileID: ${rt}}`, `  - component: {fileID: ${comp}}`,
     `--- !u!224 &${rt}`, 'RectTransform:', `  m_GameObject: {fileID: ${id}}`, `  m_Father: {fileID: ${father}}`, '  m_Children: []',
     `--- !u!114 &${comp}`, 'MonoBehaviour:', `  m_GameObject: {fileID: ${id}}`,
-    `  m_Script: {fileID: 11500000, guid: ${IMG_SCRIPT}, type: 3}`, '  m_Sprite: {fileID: 0}',
+    `  m_Script: {fileID: 11500000, guid: ${IMG_SCRIPT}, type: 3}`, `  ${spritePath}: {fileID: 0}`,
   ].join('\n');
   const yaml = [goY({ id: 500, name: 'Host', rt: 501, children: [301, 401] }), imageGo(300, 301, 302, 'Pic', 501), imageGo(400, 401, 402, 'OtherPic', 501)].join('\n');
   const w = world({
@@ -1244,7 +1585,8 @@ const imageWorld = () => {
   const sourcePath = path.join(path.dirname(w.doc), 'images', `${HASH}.png`);
   fs.mkdirSync(path.dirname(sourcePath), { recursive: true });
   fs.writeFileSync(sourcePath, Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
-  const def = JSON.parse(fs.readFileSync(new URL('../unity/Templates/default.json', import.meta.url), 'utf8')).pairs;
+  const template = graph ? 'figma-graph.json' : 'default.json';
+  const def = JSON.parse(fs.readFileSync(new URL(`../unity/Templates/${template}`, import.meta.url), 'utf8')).pairs;
   const baseRecords = [['IMGD;1:0', '', root, ''], ['IMGD;1:1', '', pic, '']];
   const tables = (rows = []) => [rows, def];
   const sync = (opts = {}) => {
@@ -1262,9 +1604,81 @@ const imageWorld = () => {
     fs.writeFileSync(file, Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
     fs.writeFileSync(`${file}.meta`, `fileFormatVersion: 2\nguid: ${guid}\ntextureType: ${textureType}\nspriteMode: ${spriteMode}\n`);
   };
-  const spriteOf = a => a.leaves.find(l => l.pair?.[3] === 'm_Sprite')?.value?.layers?.find(x => x.type === 'IMAGE')?.sprite;
+  const spriteOf = a => a.leaves.find(l => l.pair?.[3] === spritePath)?.value?.layers?.find(x => x.type === 'IMAGE')?.sprite;
   return { ...w, HASH, root, pic, picImg, otherPic, baseRecords, tables, sync, sourcePath, writeGenerated, spriteOf };
 };
+
+test('componentPreview on owned images imports a component preview once and respects explicit assets', () => {
+  const w = imageWorld();
+  try {
+    const design = JSON.parse(fs.readFileSync(w.doc, 'utf8'));
+    const page = design.document.children[0];
+    page.children[0].children = ['1:1', '1:2'].map(id => nodeD(id, 'INSTANCE', 'Art', { componentId: '2:1' }));
+    design.document.children[1].children = [nodeD('2:1', 'SYMBOL', 'Art', { componentKey: 'art' })];
+    design.components = { '2:1': { key: 'art', name: 'Art' } };
+    design._origin.previews = { '2:1': 'previews/2-1.png' };
+    const sourcePath = path.join(path.dirname(w.doc), 'previews', '2-1.png');
+    fs.mkdirSync(path.dirname(sourcePath));
+    fs.copyFileSync(w.sourcePath, sourcePath);
+    fs.writeFileSync(w.doc, JSON.stringify(design));
+    const records = [...w.baseRecords, ['IMGD;1:2', '', w.otherPic, '']];
+    const rows = [['INSTANCE', 'componentPreview', 'type:114:fe87c0e1cc204ed48ad3b37840f39efc', 'm_Sprite']];
+    const sync = (extra = []) => w.sync({ pairs: [[...extra, ...rows]], records });
+    assert.ok(!w.sync({ records, pairs: [[]] }).imageAssets?.length);
+    assert.ok(!w.sync({ records: [], pairs: [rows] }).imageAssets?.length);
+    const bound = Hx(0x127);
+    const explicit = sync([['asset:art', '', gidX(1, bound, 21300000), '']]);
+    assert.ok(!explicit.imageAssets?.length);
+    assert.equal(explicit.leaves.find(l => l.pair[3] === 'm_Sprite')?.value.guid, bound);
+    const first = sync();
+    assert.equal(first.imageAssets?.length, 1);
+    const spriteFaults = plan => plan.faults.filter(f => f.kind === 'unencodable' && f.field === 'componentPreview');
+    assert.deepEqual(spriteFaults(first), []);
+    assert.equal(first.ledger.awaits, 2);
+    assert.ok(!first.ops.some(o => o.property === 'm_Sprite'));
+    const add = () => dispatch({
+      command: 'add', project: w.proj, work: w.work, docs: [w.doc],
+      node: '1:0', into: HOLDER, pairs: [rows], refresh: true,
+    });
+    const generate = add();
+    assert.equal(generate.ok, true, generate.error);
+    assert.deepEqual(generate.imageAssets, first.imageAssets);
+    assert.deepEqual(spriteFaults(generate), []);
+    const plain = w.sync({ records, pairs: [rows.map(r => [r[0], 'componentId', r[2], r[3]])] });
+    assert.ok(!plain.imageAssets?.length);
+    assert.equal(plain.faults.filter(f => f.kind === 'unencodable' && f.field === 'componentId').length, 2);
+    const [item] = first.imageAssets;
+    assert.equal(item.sourcePath, sourcePath);
+    assert.match(item.assetPath, /^Assets\/Roundtrip\/Generated\/Images\/Figma_[a-f0-9]{40}\.png$/);
+    const guid = Hx(0x128);
+    w.writeGenerated(item.assetPath, guid, 8);
+    const again = sync();
+    assert.ok(!again.imageAssets?.length);
+    assert.deepEqual(again.leaves.filter(l => l.pair[3] === 'm_Sprite').map(l => l.value.guid), [guid, guid]);
+    fs.appendFileSync(sourcePath, 'changed');
+    assert.notEqual(sync().imageAssets[0].assetPath, item.assetPath);
+    fs.unlinkSync(sourcePath);
+    const missing = sync();
+    assert.ok(!missing.imageAssets?.length);
+    assert.equal(spriteFaults(missing).length, 2);
+  } finally { w.done(); }
+});
+
+test('FigmaGraph surface sprites use generated images and explicit image bindings', () => {
+  const w = imageWorld(true);
+  try {
+    const assetPath = `Assets/Roundtrip/Generated/Images/${w.HASH}.png`;
+    const first = w.sync();
+    assert.deepEqual(first.imageAssets, [{ hash: w.HASH, sourcePath: w.sourcePath, assetPath }]);
+    const generatedGuid = Hx(0x125);
+    w.writeGenerated(assetPath, generatedGuid, 8);
+    assert.deepEqual(w.spriteOf(w.sync()), { $ref: '21300000', guid: generatedGuid, type: '3' });
+    const bound = Hx(0x126);
+    const mapped = w.sync({ pairs: w.tables([[`image:${w.HASH}`, '', gidX(1, bound, 21300000), '']]) });
+    assert.deepEqual(w.spriteOf(mapped), { $ref: '21300000', guid: bound, type: '3' });
+    assert.ok(!mapped.imageAssets?.length);
+  } finally { w.done(); }
+});
 
 test('image defaults: owned image fills materialize once, bind explicitly, and never overwrite pre-existing assets', () => {
   {
