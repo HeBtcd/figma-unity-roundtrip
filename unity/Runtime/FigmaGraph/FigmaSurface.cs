@@ -15,14 +15,14 @@ namespace F2U
     [RequireComponent(typeof(CanvasRenderer))]
     [DisallowMultipleComponent]
     [ExecuteAlways]
-    public class FigmaSurface : MaskableGraphic, IFigmaMirror
+    public partial class FigmaSurface : MaskableGraphic, IFigmaMirror, IFigmaGroupOpacity
     {
         public enum StrokeAlign { CENTER, INSIDE, OUTSIDE, OFFSET }
         public enum StrokeCap { NONE, ROUND, SQUARE, ARROW_LINES, ARROW_EQUILATERAL, TRIANGLE_ARROW_LINES, TRIANGLE_ARROW_FILLED }
         public enum StrokeJoin { MITER, BEVEL, ROUND }
         public enum WindingRule { NONZERO, EVENODD }
         public enum BooleanOperation { NONE, UNION, INTERSECT, SUBTRACT, EXCLUDE }
-        public enum EffectType { DROP_SHADOW, INNER_SHADOW, LAYER_BLUR, BACKGROUND_BLUR, TEXTURE, NOISE, GLASS, CUSTOM }
+        public enum EffectType { DROP_SHADOW, INNER_SHADOW, LAYER_BLUR, BACKGROUND_BLUR, TEXTURE, NOISE, GLASS, CUSTOM, SHADER }
         public enum MaskType { ALPHA, OUTLINE, LUMINANCE }
 
         [Serializable]
@@ -48,6 +48,25 @@ namespace F2U
 
         public Sprite sprite;
         [Range(0f, 1f)] public float opacity = 1f;
+        // Only a group created for this surface may carry its opacity. An
+        // existing user CanvasGroup remains independent, even after a sync.
+        [SerializeField, HideInInspector] CanvasGroup opacityGroup;
+        bool OwnsGroup => opacityGroup != null && opacityGroup.gameObject == gameObject;
+        float SurfaceAlpha => OwnsGroup && opacityGroup.enabled ? 1f : Mathf.Clamp01(opacity);
+
+        public bool NeedsGroupOpacity(float alpha)
+        {
+            if (OwnsGroup) return !Mathf.Approximately(opacityGroup.alpha, alpha);
+            return alpha < 1f && transform.childCount > 0 && GetComponent<CanvasGroup>() == null;
+        }
+
+        public void SetGroupOpacity(float alpha)
+        {
+            if (!NeedsGroupOpacity(alpha)) return;
+            if (!OwnsGroup) opacityGroup = gameObject.AddComponent<CanvasGroup>();
+            opacityGroup.alpha = Mathf.Clamp01(alpha);
+            SetVerticesDirty();
+        }
         public FigmaPaintList fillPaints;
         public List<FigmaPaint> strokePaints = new List<FigmaPaint>();
         public float strokeWeight;
@@ -76,7 +95,22 @@ namespace F2U
         bool _clipQueued;
 #endif
 
-        public override Texture mainTexture => sprite != null && sprite.texture != null ? sprite.texture : s_WhiteTexture;
+        public Sprite EffectiveSprite
+        {
+            get
+            {
+                if (sprite != null) return sprite;
+                var layers = fillPaints.layers;
+                for (var i = (layers?.Count ?? 0) - 1; i >= 0; --i)
+                {
+                    var p = layers[i];
+                    if (p.visible && p.type == FigmaPaintType.IMAGE && p.opacity > 0f) return p.sprite;
+                }
+                return null;
+            }
+        }
+
+        public override Texture mainTexture => EffectiveSprite != null ? EffectiveSprite.texture : s_WhiteTexture;
 
         bool IsVector => fillGeometry != null && fillGeometry.Count > 0;
 
@@ -107,20 +141,20 @@ namespace F2U
 
         public IEnumerable<string> Unsupported()
         {
-            if (booleanOperation != BooleanOperation.NONE)
+            if (booleanOperation != BooleanOperation.NONE && !IsVector)
                 yield return $"booleanOperation {booleanOperation}";
 
-            if (mask)
-            {
-                yield return "mask";
-                if (maskType != MaskType.ALPHA) yield return $"maskType {maskType}";
-            }
+            if (mask && !TryMaskOutline(out _)) yield return $"mask geometry ({maskType})";
 
-            var hasSprite = sprite != null;
+            var hasSprite = EffectiveSprite != null;
             var keptFills = FigmaPaints.Kept(fillPaints.layers);
+            if (keptFills.FindAll(p => p.type == FigmaPaintType.IMAGE && p.opacity > 0f).Count > 1)
+                yield return "Multiple image fills share one sprite. Only the top image is shown.";
             for (var i = 0; i < keptFills.Count; i++)
             {
                 var p = keptFills[i];
+                if (p.type == FigmaPaintType.IMAGE && p.imageScaleMode == "TILE")
+                    yield return $"fillPaints[{i}] tiled image";
                 if (!IsSupportedPaint(p.type, hasSprite))
                     yield return $"fillPaints[{i}].type {p.type}";
                 if (p.blendMode != FigmaBlendMode.NORMAL && p.blendMode != FigmaBlendMode.PASS_THROUGH)
@@ -213,6 +247,7 @@ namespace F2U
         protected override void OnDidApplyAnimationProperties()
         {
             base.OnDidApplyAnimationProperties();
+            if (OwnsGroup) opacityGroup.alpha = Mathf.Clamp01(opacity);
             ApplyClip();
         }
 
@@ -305,7 +340,7 @@ namespace F2U
                 h = h * 31 + rect.width.GetHashCode();
                 h = h * 31 + rect.height.GetHashCode();
                 h = h * 31 + color.GetHashCode();
-                h = h * 31 + opacity.GetHashCode();
+                h = h * 31 + SurfaceAlpha.GetHashCode();
                 h = h * 31 + mask.GetHashCode();
                 h = h * 31 + (sprite != null ? sprite.GetInstanceID() : 0);
                 h = h * 31 + strokeWeight.GetHashCode();
@@ -355,19 +390,40 @@ namespace F2U
         protected override void OnPopulateMesh(VertexHelper vh)
         {
             vh.Clear();
+            // The exported path already contains the boolean result. Keep
+            // operands editable, but do not paint them over that result.
+            // If tessellation failed, retain the previous operand fallback.
+            for (var p = transform.parent; p != null; p = p.parent)
+            {
+                if (p.TryGetComponent<FigmaSurface>(out var parent) && parent.isActiveAndEnabled &&
+                    parent.booleanOperation != BooleanOperation.NONE && parent.IsVector)
+                {
+                    parent.PrepareMesh();
+                    if (parent._resolvedBoolean) return;
+                }
+                if (p.TryGetComponent<Canvas>(out _)) break;
+            }
+            PrepareMesh();
+            if (_indices.Count > 0) SubmitClipped(vh);
+        }
+
+        bool _resolvedBoolean;
+        void PrepareMesh()
+        {
             var key = Fingerprint();
             if (!_hasKey || key != _key) Rebuild(key);
-            if (_indices.Count > 0) vh.AddUIVertexStream(_stream, _indices);
         }
 
         void Rebuild(int key)
         {
             _key = key;
             _hasKey = true;
+            _resolvedBoolean = false;
             _stream.Clear();
             _indices.Clear();
 
             var rect = rectTransform.rect;
+            var sprite = EffectiveSprite;
             var w = rect.width;
             var h = rect.height;
             if (w <= 0f || h <= 0f || mask) return;
@@ -381,7 +437,7 @@ namespace F2U
             List<VectorMesh.Subpath> vectorSubpaths = null;
             if (IsVector)
             {
-                var badVector = booleanOperation != BooleanOperation.NONE;
+                var badVector = false;
                 for (var i = 1; i < fillGeometry.Count && !badVector; i++)
                     if (fillGeometry[i].windingRule != fillGeometry[0].windingRule) badVector = true;
                 if (!badVector)
@@ -402,7 +458,10 @@ namespace F2U
                         try { fillMesh = VectorMesh.FillMesh(vectorSubpaths, fillRule); }
                         catch (VectorMesh.MeshError ex)
                         {
-                            Debug.LogError($"Figma Surface '{name}' fill mesh error: {ex.Message}", this);
+                            if (ex.Reason == "OverlappingRings" && FigmaVectorMath.TryOverlappingFill(
+                                vectorSubpaths.ConvertAll(path => path.Points), fillRule == "evenodd", out var vertices, out var indices))
+                                fillMesh = new VectorMesh.Mesh { Vertices = vertices, Indices = indices };
+                            else Debug.LogError($"Figma Surface '{name}' fill mesh error: {ex.Message}", this);
                         }
                     }
                 }
@@ -420,7 +479,8 @@ namespace F2U
                 }
             }
 
-            var effColor = new Color(color.r, color.g, color.b, color.a * Mathf.Clamp01(opacity));
+            _resolvedBoolean = booleanOperation != BooleanOperation.NONE && fillMesh.HasValue;
+            var effColor = new Color(color.r, color.g, color.b, color.a * SurfaceAlpha);
 
             // Stage 1: Drop Shadows (behind node fill)
             if (effects != null)
@@ -449,16 +509,19 @@ namespace F2U
             {
                 var uv = DataUtility.GetOuterUV(sprite);
                 var tint = effColor;
-                if (keptFills.Count > 0 && CanShadePaints(keptFills, true))
+                int imageIndex = keptFills.FindLastIndex(p => p.type == FigmaPaintType.IMAGE && p.opacity > 0f);
+                if (imageIndex >= 0)
                 {
-                    var solidTint = Color.white;
-                    var hasNonImage = false;
-                    foreach (var p in keptFills) if (p.type != FigmaPaintType.IMAGE) { hasNonImage = true; break; }
-                    if (hasNonImage) solidTint = FigmaPaints.Composite(keptFills, new Vector2(0.5f, 0.5f));
-                    else solidTint.a = FigmaPaints.Composite(keptFills, new Vector2(0.5f, 0.5f)).a;
-                    tint *= solidTint;
+                    var imagePaint = keptFills[imageIndex];
+                    tint.a *= imagePaint.opacity;
+                    EmitImage(rect, uv, imagePaint, tint, sprite);
                 }
-                EmitQuadUv(rect.xMin, rect.yMin, rect.xMax, rect.yMax, uv.x, uv.y, uv.z, uv.w, (Color32)tint);
+                else
+                {
+                    if (keptFills.Count > 0 && CanShadePaints(keptFills, true))
+                        tint *= FigmaPaints.Composite(keptFills, new Vector2(0.5f, 0.5f));
+                    EmitQuadUv(rect.xMin, rect.yMin, rect.xMax, rect.yMax, uv.x, uv.y, uv.z, uv.w, (Color32)tint);
+                }
             }
             else if (keptFills.Count > 0 && CanShadePaints(keptFills, false))
             {
@@ -625,7 +688,7 @@ namespace F2U
                     return affine.Apply(uv).x;
                 });
             }
-            var effColor = new Color(color.r, color.g, color.b, color.a * Mathf.Clamp01(opacity));
+            var effColor = new Color(color.r, color.g, color.b, color.a * SurfaceAlpha);
             var b = _stream.Count;
             foreach (var gv in gverts)
             {
@@ -641,7 +704,7 @@ namespace F2U
 
         void EmitShadedMeshDirect(VectorMesh.Mesh mesh, List<FigmaPaint> paints, Rect rect, float w, float h)
         {
-            var effColor = new Color(color.r, color.g, color.b, color.a * Mathf.Clamp01(opacity));
+            var effColor = new Color(color.r, color.g, color.b, color.a * SurfaceAlpha);
             var b = _stream.Count;
             var vCount = mesh.Vertices.Length / 2;
             for (var i = 0; i < vCount; i++)
@@ -684,6 +747,41 @@ namespace F2U
             sv.position = new Vector3(x1, y0, 0f); _stream.Add(sv);
             _indices.Add(b); _indices.Add(b + 1); _indices.Add(b + 2);
             _indices.Add(b); _indices.Add(b + 2); _indices.Add(b + 3);
+        }
+
+        void EmitImage(Rect rect, Vector4 uv, FigmaPaint paint, Color32 tint, Sprite sprite)
+        {
+            var aspect = sprite.rect.width / Mathf.Max(1f, sprite.rect.height);
+            var ratio = rect.width / rect.height / aspect;
+            if (paint.imageScaleMode == "FIT")
+            {
+                var center = rect.center;
+                if (ratio > 1f) rect.width /= ratio;
+                else rect.height *= ratio;
+                rect.center = center;
+            }
+            else if (paint.imageScaleMode == "CROP")
+            {
+                // The exported normalized transform uses a top-left origin.
+                var start = _stream.Count;
+                EmitQuadUv(rect.xMin, rect.yMin, rect.xMax, rect.yMax, 0, 0, 1, 1, tint);
+                for (int i = start; i < start + 4; i++)
+                {
+                    var vertex = _stream[i];
+                    var at = paint.gradientTransform.Apply(new Vector2(vertex.uv0.x, 1f - vertex.uv0.y));
+                    vertex.uv0 = new Vector4(Mathf.LerpUnclamped(uv.x, uv.z, at.x),
+                        Mathf.LerpUnclamped(uv.w, uv.y, at.y), 0, 0);
+                    _stream[i] = vertex;
+                }
+                return;
+            }
+            else
+            {
+                float dx = (uv.z - uv.x) * (1f - Mathf.Min(1f, ratio)) * 0.5f;
+                float dy = (uv.w - uv.y) * (1f - Mathf.Min(1f, 1f / ratio)) * 0.5f;
+                uv += new Vector4(dx, dy, -dx, -dy);
+            }
+            EmitQuadUv(rect.xMin, rect.yMin, rect.xMax, rect.yMax, uv.x, uv.y, uv.z, uv.w, tint);
         }
 
         void EmitQuadUv(float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1, Color32 c)

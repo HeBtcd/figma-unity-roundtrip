@@ -5,6 +5,94 @@ namespace F2U
 {
     public static class FigmaVectorMath
     {
+        readonly struct Edge
+        {
+            public readonly double x, y, min, max, slope;
+            public readonly int direction;
+            public Edge(double x, double y, double u, double v)
+            {
+                this.x = x;
+                this.y = y;
+                min = Math.Min(y, v);
+                max = Math.Max(y, v);
+                slope = (u - x) / (v - y);
+                direction = v > y ? 1 : -1;
+            }
+            public double At(double level) => x + (level - y) * slope;
+        }
+
+        // The fast polygon triangulator requires disjoint rings. For a compound
+        // path that violates that assumption, sweep bands whose edges cannot
+        // cross inside the band. Winding is evaluated once for each span.
+        public static bool TryOverlappingFill(List<double[]> rings, bool evenOdd, out double[] vertices, out int[] indices)
+        {
+            const double eps = 1e-9;
+            vertices = null;
+            indices = null;
+            var edges = new List<Edge>();
+            var levels = new SortedSet<double>();
+            foreach (var points in rings)
+            {
+                if (points == null || points.Length < 6 || points.Length % 2 != 0) return false;
+                for (int i = 0, j = points.Length - 2; i < points.Length; j = i, i += 2)
+                {
+                    double x = points[i], y = points[i + 1];
+                    if (double.IsNaN(x) || double.IsNaN(y) || double.IsInfinity(x) || double.IsInfinity(y)) return false;
+                    if (Math.Abs(y - points[j + 1]) <= eps) continue;
+                    edges.Add(new Edge(points[j], points[j + 1], x, y));
+                    if (edges.Count > 1024) return false;
+                    levels.Add(y);
+                    levels.Add(points[j + 1]);
+                }
+            }
+            for (int i = 0; i < edges.Count; i++)
+            for (int j = i + 1; j < edges.Count; j++)
+            {
+                var a = edges[i];
+                var b = edges[j];
+                var start = Math.Max(a.min, b.min);
+                var end = Math.Min(a.max, b.max);
+                if (start >= end || a.slope == b.slope) continue;
+                var cross = start + (b.At(start) - a.At(start)) / (a.slope - b.slope);
+                if (cross > start + eps && cross < end - eps) levels.Add(cross);
+                if (levels.Count > 4096) return false;
+            }
+            var active = new List<Edge>();
+            var v = new List<double>();
+            var t = new List<int>();
+            var top = levels.Min;
+            foreach (var bottom in levels)
+            {
+                if (bottom - top <= eps) continue;
+                var mid = (top + bottom) / 2;
+                active.Clear();
+                foreach (var e in edges) if (e.min <= mid && e.max > mid) active.Add(e);
+                active.Sort((a, b) => a.At(mid).CompareTo(b.At(mid)));
+                int winding = 0;
+                Edge left = default;
+                foreach (var right in active)
+                {
+                    bool inside = evenOdd ? (winding & 1) != 0 : winding != 0;
+                    winding += right.direction;
+                    if (!inside) { left = right; continue; }
+                    if (evenOdd ? (winding & 1) != 0 : winding != 0) continue;
+                    double l0 = left.At(top), r0 = right.At(top), l1 = left.At(bottom), r1 = right.At(bottom);
+                    if (r0 - l0 <= eps && r1 - l1 <= eps) continue;
+                    int p = v.Count / 2;
+                    if (p + 4 >= 65000) return false;
+                    v.Add(l0); v.Add(top); v.Add(r0); v.Add(top);
+                    v.Add(r1); v.Add(bottom); v.Add(l1); v.Add(bottom);
+                    if (r0 - l0 > eps) { t.Add(p); t.Add(p + 1); t.Add(p + 2); }
+                    if (r1 - l1 > eps) { t.Add(p); t.Add(p + 2); t.Add(p + 3); }
+                }
+                if (winding != 0) return false;
+                top = bottom;
+            }
+            vertices = v.ToArray();
+            indices = t.ToArray();
+            return true;
+        }
+
         public static double MiterLimitFromAngle(double strokeMiterAngleDegrees)
         {
             if (double.IsNaN(strokeMiterAngleDegrees) || double.IsInfinity(strokeMiterAngleDegrees)

@@ -40,6 +40,8 @@ namespace F2U
         public FigmaBlendMode blendMode;
         public List<FigmaGradientStop> gradientStops;
         public FigmaAffine gradientTransform;
+        public string imageScaleMode;
+        public Sprite sprite;
     }
 
     public static class FigmaPaints
@@ -60,6 +62,8 @@ namespace F2U
                 h = h * 31 + p.opacity.GetHashCode();
                 h = h * 31 + p.visible.GetHashCode();
                 h = h * 31 + (int)p.blendMode;
+                h = h * 31 + (p.imageScaleMode?.GetHashCode() ?? 0);
+                h = h * 31 + (p.sprite != null ? p.sprite.GetInstanceID() : 0);
                 if (p.gradientStops != null)
                     foreach (var s in p.gradientStops)
                         h = h * 31 + s.position.GetHashCode() * 31 + s.color.GetHashCode();
@@ -76,7 +80,11 @@ namespace F2U
         public static Color Sample(FigmaPaint p, Vector2 uv)
         {
             Color c;
-            if (p.type == FigmaPaintType.SOLID || p.gradientStops == null || p.gradientStops.Count == 0)
+            if (p.type == FigmaPaintType.IMAGE)
+            {
+                c = Color.white;
+            }
+            else if (p.type == FigmaPaintType.SOLID || p.gradientStops == null || p.gradientStops.Count == 0)
             {
                 c = p.color;
             }
