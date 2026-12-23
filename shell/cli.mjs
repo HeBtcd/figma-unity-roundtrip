@@ -6,9 +6,13 @@ import readline from 'node:readline';
 import { pathToFileURL } from 'node:url';
 import { contextOf, docsOf } from './context.mjs';
 import { fieldsOf } from './mu.mjs';
+import { parseRows } from '../core/rows.mjs';
+import { FAMILIES, DEFAULT_FAMILY } from '../backend/unity/unityfile.mjs';
 import { DECLARATIONS } from '../frontend/figma/figma.mjs';
 import { designJsonOf, documentOf } from '../frontend/figma/session.mjs';
 import { renderDocument } from '../render/figma-render.mjs';
+import { translateUI } from './recipes/ugui.mjs';
+import { readPrefab } from './recipes/read-prefab.mjs';
 import { syncReconcile, addReconcile, treeReconcile, fieldLeavesOf, previewReconcile, componentsOf } from './unity-sync.mjs';
 
 const adapterArgOf = argv => {
@@ -46,15 +50,36 @@ const nodeAt = (ctx, req) => {
 
 const MAX_IR_DOCS = 8;
 
-const loadRenderDoc = (docPath, workDir, adapter, irCache) => {
+const renderStamp = file => {
+  const st = fs.statSync(file, { throwIfNoEntry: false });
+  return st && `${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+};
+
+const rememberRenderDoc = (cache, abs, stamp, doc) => {
+  if (!cache || !stamp) return;
+  cache.delete(abs);
+  cache.set(abs, { stamp, doc });
+  while (cache.size > MAX_IR_DOCS) cache.delete(cache.keys().next().value);
+};
+
+// The workspace already resolved each design with the same adapter. Stamp before
+// opening it so a concurrent save cannot label an old document with a new stamp.
+const openWorkspace = (req, opts) => {
+  const stamps = opts.irCache && req.docs?.map(renderStamp);
+  const ctx = contextOf(req, opts);
+  if (stamps) ctx.ws.sessions.forEach(({ session }, i) => {
+    rememberRenderDoc(opts.irCache, path.resolve(session.source), stamps[i], session.document);
+  });
+  return ctx;
+};
+
+const loadRenderDoc = (docPath, adapter, irCache, refresh) => {
   const abs = path.resolve(docPath);
-  if (!fs.existsSync(abs)) throw new Error(`missing file: ${path.basename(abs)}`);
-  const stamp = fs.statSync(abs).mtimeMs;
-  const hit = irCache?.get(abs);
+  const stamp = renderStamp(abs);
+  if (!stamp) throw new Error(`missing file: ${path.basename(abs)}`);
+  const hit = !refresh && irCache?.get(abs);
   if (hit && hit.stamp === stamp) {
-    // Refresh LRU order
-    irCache.delete(abs);
-    irCache.set(abs, hit);
+    rememberRenderDoc(irCache, abs, stamp, hit.doc);
     return hit.doc;
   }
   let doc;
@@ -69,22 +94,97 @@ const loadRenderDoc = (docPath, workDir, adapter, irCache) => {
   } else {
     doc = documentOf(abs, adapter).document;
   }
-  if (irCache) {
-    irCache.set(abs, { stamp, doc });
-    while (irCache.size > MAX_IR_DOCS) {
-      const oldest = irCache.keys().next().value;
-      irCache.delete(oldest);
-    }
-  }
+  rememberRenderDoc(irCache, abs, stamp, doc);
   return doc;
 };
 
+const CAPABILITIES = {
+  directions: ['figma-to-unity', 'unity-to-figma'],
+  halfDuplex: true,
+  commands: {
+    capabilities: { required: [], optional: [] },
+    status: { required: ['project', 'docs'], optional: ['pairs', 'records', 'made'] },
+    tree: { required: ['project', 'docs'], optional: ['doc', 'pairs', 'records', 'made'] },
+    fields: { required: ['project', 'docs', 'node'], optional: ['doc', 'pairs', 'records', 'made'] },
+    sync: { required: ['project', 'docs'], optional: ['pairs', 'records', 'made', 'objects', 'writtenOverrides', 'refresh', 'projection'] },
+    add: { required: ['project', 'docs', 'node'], optional: ['doc', 'into', 'pairs', 'records', 'made', 'objects'] },
+    preview: { required: ['project', 'docs', 'node'], optional: ['doc', 'pairs', 'records', 'made', 'objects'] },
+    'render-ir': { required: ['docPath'], optional: ['project', 'frameId', 'refresh'] },
+    translate: { required: ['direction', 'source'], optional: ['environment'] },
+    'export-design': { required: ['source'], optional: ['guid', 'assetName', 'dependencies', 'config', 'reportUnused', 'bundle', 'designFile', 'sprites'] },
+    'plan-export': { required: ['source'], optional: ['guid', 'assetName', 'dependencies', 'config', 'reportUnused', 'bundle', 'includeContent', 'sprites'] },
+    'patch-rules': { required: ['rows'], optional: ['add', 'remove'] },
+  },
+};
+
+const patchRules = req => {
+  if (!Array.isArray(req.rows)) throw new Error('patch-rules requires rows array');
+  const rowKey = r => JSON.stringify(r);
+  const removeList = Array.isArray(req.remove) ? req.remove : [];
+  const removeSet = new Set(removeList.map(rowKey));
+  const kept = [];
+  const removed = [];
+  for (const r of req.rows) {
+    if (removeSet.has(rowKey(r))) removed.push(r);
+    else kept.push(r);
+  }
+  const addList = Array.isArray(req.add) ? req.add : [];
+  const parsed = parseRows([addList], FAMILIES, DEFAULT_FAMILY);
+  const seen = new Set(kept.map(rowKey));
+  const added = [];
+  for (const r of parsed.rows) {
+    const k = rowKey(r.raw);
+    if (seen.has(k)) continue;
+    seen.add(k);
+    kept.push(r.raw);
+    added.push(r.raw);
+  }
+  return { ok: parsed.faults.length === 0, rows: kept, added, removed, faults: parsed.faults };
+};
+
 const COMMANDS = {
-  status: (req, opts) => ({ docs: docsOf(contextOf(req, opts)), kinds: { figma: DECLARATIONS } }),
-  tree: (req, opts) => { const ctx = contextOf(req, opts); return { nodes: treeReconcile(ctx, docAt(ctx, req)) }; },
+  capabilities: () => CAPABILITIES,
+  'patch-rules': req => patchRules(req),
+  'export-design': (req, opts) => {
+    if (!opts.exportDesign) throw new Error('Design export requires the FUR file adapter. ' + (opts.exportError ?? ''));
+    return opts.exportDesign(req);
+  },
+  'plan-export': (req, opts) => {
+    if (!opts.planExportDesign) throw new Error('Design export planning requires the FUR file adapter. ' + (opts.exportError ?? ''));
+    return opts.planExportDesign(req);
+  },
+  translate: req => {
+    const source = req.direction === 'unity-to-figma' && typeof req.source === 'string'
+      ? readPrefab(req.source) : req.source;
+    const out = translateUI(req.direction, source, req.environment);
+    return { ok: out.tree !== null, ...out };
+  },
+  status: (req, opts) => ({ docs: docsOf(openWorkspace(req, opts)), kinds: { figma: DECLARATIONS } }),
+  tree: (req, opts) => {
+    const ctx = openWorkspace(req, opts), conflicts = [];
+    const nodes = treeReconcile(ctx, docAt(ctx, req), conflicts);
+    return conflicts.length ? { nodes, conflicts } : { nodes };
+  },
   fields: (req, opts) => {
     const ctx = contextOf(req, opts);
     const e = nodeAt(ctx, req);
+    if (req.projection === 'component-rules') {
+      // Adding a component shadows the inherited archetype. Preserve its
+      // siblings at the requested scope, never widen a narrower exception.
+      const doc = docAt(ctx, req);
+      const groups = req.selection.map(([id, key]) => {
+        const node = doc.index.byId.get(id);
+        const start = node?.names.findIndex(n => n.key === key) ?? -1;
+        if (start < 0) throw new Error(`Unknown component scope for ${id}`);
+        const inherited = componentsOf(ctx, { ...node, names: node.names.slice(start) }, ctx.rowIndex);
+        return { key, types: inherited.kind === 'types' ? inherited.rows.map(r => r[2]) : [] };
+      });
+      return { groups };
+    }
+    // Source values and declared component rules are available before the
+    // plan has resolved any Unity objects. Never represent them as applied.
+    if (req.projection === 'source')
+      return { key: e.names[0].key, names: e.names, fields: fieldsOf(ctx, e, []), components: componentsOf(ctx, e, ctx.rowIndex) };
     const fl = fieldLeavesOf(ctx, e);
     const isRich = fl != null && !Array.isArray(fl);
     const leaves = isRich ? (fl.leaves ?? []) : fl;
@@ -102,14 +202,35 @@ const COMMANDS = {
     if (extra.writtenOverrides !== undefined) out.writtenOverrides = extra.writtenOverrides;
     return out;
   },
-  sync: (req, opts) => syncReconcile(contextOf(req, opts)),
-  add: (req, opts) => { const ctx = contextOf(req, opts); return addReconcile(ctx, nodeAt(ctx, req), req.into); },
+  sync: (req, opts) => {
+    const answer = syncReconcile(contextOf(req, opts));
+    // The editor resolves Unity objects before applying anything. No property
+    // payload or diagnostic is needed for that first, strictly read-only pass.
+    if (req.projection === 'targets') {
+      const ids = new Set(answer.needs);
+      for (const op of answer.ops)
+        for (const id of [op.target, op.parent, op.unity]) if (typeof id === 'string' && id) ids.add(id);
+      return { needs: [...ids] };
+    }
+    if (req.projection === 'apply') {
+      // One row per unused field in every unrelated screen can dwarf the
+      // changeset. Keep target diagnostics and expose the others via fields.
+      const suppressed = answer.suppressed.filter(s => s.kind !== 'unpaired' || s.target != null);
+      return { ...answer, suppressed, deferredUnpaired: answer.suppressed.length - suppressed.length };
+    }
+    return answer;
+  },
+  add: (req, opts) => {
+    const ctx = contextOf(req, opts);
+    const top = req.componentRoot ? ctx.ws.authoritative.get(req.componentRoot) : nodeAt(ctx, req);
+    return addReconcile(ctx, top, req.into);
+  },
   preview: (req, opts) => { const ctx = contextOf(req, opts); return previewReconcile(ctx, docAt(ctx, req), nodeAt(ctx, req)); },
   'render-ir': (req, opts) => {
     const rawPath = req.docPath ?? (typeof req.doc === 'string' ? req.doc : req.docs?.[req.doc ?? 0]);
     if (!rawPath) throw new Error('render-ir requires docPath');
     const resolved = path.isAbsolute(rawPath) || !req.project ? rawPath : path.resolve(req.project, rawPath);
-    const doc = loadRenderDoc(resolved, req.work ?? null, opts?.adapter ?? null, opts?.irCache ?? null);
+    const doc = loadRenderDoc(resolved, opts.adapter, opts.irCache, req.refresh === true);
     const frameId = req.frameId ?? req.node ?? null;
     return { ir: renderDocument(doc, frameId) };
   },
@@ -141,6 +262,7 @@ export function createServer(opts = {}) {
   const cancelled = new Set();
   let epoch = 0;
   let pendingRefresh = false;
+  let forceDesign = false;
 
   const clearRowCache = () => {
     rowCache.pairs = null;
@@ -176,6 +298,7 @@ export function createServer(opts = {}) {
       clearRowCache();
       if (req.refresh === true) {
         pendingRefresh = true;
+        forceDesign ||= req.verifyExports !== true;
         serverOpts.irCache.clear();
         unityFileCache.clear();
       } else if (Array.isArray(req.invalidatedPaths) && req.invalidatedPaths.length > 0) {
@@ -183,6 +306,10 @@ export function createServer(opts = {}) {
         for (const p of req.invalidatedPaths) {
           if (typeof p !== 'string') continue;
           const abs = path.resolve(workspaceState.project ?? '.', p);
+          // Source imports are explicit invalidations. For a target-only
+          // change the source bytes will still be verified before reuse.
+          if ((workspaceState.docs ?? []).some(d => path.resolve(d) === abs || path.resolve(d) === path.resolve(p)))
+            forceDesign = true;
           serverOpts.irCache.delete(abs);
           serverOpts.irCache.delete(path.resolve(p));
           for (const [g, cached] of unityFileCache) {
@@ -205,7 +332,8 @@ export function createServer(opts = {}) {
     if (pendingRefresh && cmd !== 'render-ir') {
       merged.refresh = true;
       pendingRefresh = false;
-      callOpts = { ...serverOpts, trustCache: false };
+      callOpts = { ...serverOpts, trustCache: false, verifyExports: !forceDesign && req.refresh !== true };
+      forceDesign = false;
     }
 
     const res = answer(merged, callOpts);
@@ -295,6 +423,14 @@ const main = async () => {
     process.stdout.write(`${JSON.stringify({ ok: false, error: String(e?.message ?? e) })}\n`);
     process.exit(1);
   }
+  // The file adapter is optional in installations that only run the table
+  // editor. Missing restore dependencies must not disable their forward path.
+  try {
+    const tr = await import('./translate.mjs');
+    opts.exportDesign = tr.exportDesign;
+    opts.planExportDesign = tr.planExportDesign;
+  }
+  catch (e) { opts.exportError = e.message; }
   if (process.argv.includes('--serve')) {
     serve(opts);
     return;
