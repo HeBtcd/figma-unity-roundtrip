@@ -71,7 +71,7 @@ namespace F2U
             generateVisualContent += DrawSketch;
         }
 
-        public void Show(Sketch next, List<TreeNode> frameNodes, string selection, string docPath = null, string frameId = null)
+        public void Show(Sketch next, List<TreeNode> frameNodes, string selection, string docPath = null, string frameId = null, string assetDir = null)
         {
             var sketchChanged = next != sketch;
             var selChanged = !string.Equals(selected, selection, StringComparison.Ordinal);
@@ -80,19 +80,28 @@ namespace F2U
             selected = selection;
             if (sketchChanged)
             {
+                irTicket++;
                 sketch = next;
                 stage.Clear();
                 stage.style.display = DisplayStyle.None;
                 irKey = null;
+                ++irTicket;
                 image.image = PreviewOf(sketch?.preview);
                 image.style.display = image.image != null ? DisplayStyle.Flex : DisplayStyle.None;
                 Frame();
             }
             var key = docPath != null && frameId != null ? docPath + "#" + frameId : null;
-            if (key != null && key != irKey)
+            if (sketch != null && key != null && key != irKey && image.image == null)
             {
                 irKey = key;
-                _ = LoadIrAsync(docPath, frameId, ++irTicket);
+                // The exported Figma image already includes masks, type and effects.
+                // Keep the selection overlay independent. Only reconstruct frames
+                // that do not have a preview, after handling the selected layer.
+                var ticket = ++irTicket;
+                schedule.Execute(() =>
+                {
+                    if (ticket == irTicket && panel != null) _ = LoadIrAsync(docPath, frameId, ticket, assetDir);
+                }).StartingIn(120);
             }
             if (sketchChanged && image.image == null && stage.style.display != DisplayStyle.Flex)
                 MarkDirtyRepaint();
@@ -100,11 +109,11 @@ namespace F2U
                 marks.MarkDirtyRepaint();
         }
 
-        async System.Threading.Tasks.Task LoadIrAsync(string docPath, string frameId, int ticket)
+        async System.Threading.Tasks.Task LoadIrAsync(string docPath, string frameId, int ticket, string assetDir)
         {
             var ir = await Kernel.RenderIr(docPath, frameId);
-            if (ticket != irTicket || ir == null || sketch == null) return;
-            BuildStage(ir, Path.GetDirectoryName(Path.IsPathRooted(docPath) ? docPath : Path.Combine(Kernel.ProjectRoot, docPath)));
+            if (ticket != irTicket || panel == null || ir == null || sketch == null || image.image != null) return;
+            BuildStage(ir, assetDir ?? Path.GetDirectoryName(Path.IsPathRooted(docPath) ? docPath : Path.Combine(Kernel.ProjectRoot, docPath)));
             if (stage.childCount > 0)
             {
                 stage.style.display = DisplayStyle.Flex;
@@ -171,9 +180,11 @@ namespace F2U
                         else if (pKind == "image" && shape != "text" && !string.IsNullOrEmpty(docDir))
                         {
                             var hash = paint.At("hash").Str();
-                            if (!string.IsNullOrEmpty(hash))
+                            if (!string.IsNullOrEmpty(hash) && hash.Length <= 128 &&
+                                System.Text.RegularExpressions.Regex.IsMatch(hash, @"^[A-Za-z0-9_-]+$"))
                             {
-                                var tex = PreviewOf(Path.Combine(docDir, "images", hash + ".png"));
+                                var file = Path.Combine(docDir, "images", hash);
+                                var tex = PreviewOf(file + ".png") ?? PreviewOf(file + ".jpg") ?? PreviewOf(file + ".jpeg");
                                 if (tex != null) el.style.backgroundImage = new StyleBackground(tex);
                             }
                         }

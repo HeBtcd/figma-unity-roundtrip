@@ -57,6 +57,13 @@ namespace F2U
         }
     }
 
+    // The journal owns the file snapshots. Registering Workspace itself would also
+    // restore unrelated drafts, discarded edits, and the document open at the time.
+    sealed class WorkspaceUndo : ScriptableSingleton<WorkspaceUndo>
+    {
+        public int revision;
+    }
+
     [FilePath("UserSettings/Roundtrip.asset", FilePathAttribute.Location.ProjectFolder)]
     class Workspace : ScriptableSingleton<Workspace>
     {
@@ -89,7 +96,7 @@ namespace F2U
 
         static string NormPath(string path) => string.IsNullOrEmpty(path) ? "" : path.Replace('\\', '/');
 
-        Pending FindPending(string path)
+        internal Pending FindPending(string path)
         {
             if (string.IsNullOrEmpty(path)) return null;
             var norm = NormPath(path);
@@ -108,6 +115,11 @@ namespace F2U
             var bytes = sha.ComputeHash(Encoding.UTF8.GetBytes(text ?? ""));
             return Convert.ToBase64String(bytes);
         }
+
+        internal static string RuleHash(string text) => text == null ? "missing" : HashText(text);
+
+        static bool IsRuleFile(string path) =>
+            path.EndsWith(".json", StringComparison.OrdinalIgnoreCase) && !RoundtripSettings.IsRecords(path);
 
         internal void MarkSelfWrite(string path, string content)
         {
@@ -138,6 +150,8 @@ namespace F2U
             }
         }
 
+        internal void ForgetTable(string path) => tableCache.Remove(NormPath(path));
+
         public void InvalidateCache(string path = null)
         {
             if (string.IsNullOrEmpty(path))
@@ -146,7 +160,7 @@ namespace F2U
             }
             else
             {
-                tableCache.Remove(NormPath(path));
+                ForgetTable(path);
             }
             writtenIndexDirty = true;
             workspaceVersion++;
@@ -159,7 +173,7 @@ namespace F2U
             foreach (var p in paths)
             {
                 if (string.IsNullOrEmpty(p)) continue;
-                tableCache.Remove(NormPath(p));
+                ForgetTable(p);
                 any = true;
             }
             if (any)
@@ -257,6 +271,7 @@ namespace F2U
             public string path;
             public string key;
             public bool remove;
+            public string ruleBaseHash;
             [NonSerialized] public string text;
             [NonSerialized] public int rev;
         }
@@ -333,16 +348,25 @@ namespace F2U
 
         public void Change(string label, string path, string content, List<GameObject> made = null, List<string> ids = null, List<string> assets = null, string before = null, bool persist = false)
         {
-            Undo.RegisterCompleteObjectUndo(this, label);
+            var previous = before ?? TextOf(path);
+            if (IsRuleFile(path) && previous == content) return;
+            // Each edit tracks either scene objects or generated prefabs. Keep the
+            // original GUID alongside each prefab path in case that path is reused.
+            var prefabs = assets?.Select(NormPath).Where(IsPrefabPath).ToList();
             var edit = new Edit
             {
                 group = Undo.GetCurrentGroup(), path = path,
-                made = made, ids = ids ?? made?.Select(go => Apply.Gid(go)).ToList(), assets = assets,
+                made = made, assets = prefabs,
+                ids = ids ?? made?.Select(go => Apply.Gid(go)).ToList() ?? prefabs?.Select(p => AssetDatabase.AssetPathToGUID(p)).ToList(),
             };
             edit.SetAfter(content);
-            edit.SetBefore(before ?? TextOf(path));
+            edit.SetBefore(previous);
+            var marker = WorkspaceUndo.instance;
+            Undo.RegisterCompleteObjectUndo(marker, label);
+            marker.revision++;
             edits.Add(edit);
-            SetPending(path, content, persist);
+            Put(path, content, previous, replay: false);
+            if (persist) Commit(); else MarkDirty();
         }
 
         public void Follow()
@@ -390,6 +414,9 @@ namespace F2U
                 }
             foreach (var p in w.pending)
                 if (p.path != null && (p.path == from || p.path.StartsWith(from + "/"))) { p.path = to + p.path.Substring(from.Length); dirty = true; }
+            foreach (var edit in edits)
+                if (edit.path != null && (edit.path == from || edit.path.StartsWith(from + "/")))
+                    edit.path = to + edit.path.Substring(from.Length);
             if (dirty)
             {
                 w.InvalidateCache();
@@ -422,11 +449,7 @@ namespace F2U
             EditorApplication.quitting -= OnBeforeReloadOrQuit;
             EditorApplication.quitting += OnBeforeReloadOrQuit;
             var w = instance;
-            if (!SessionState.GetBool("Roundtrip.undone.cleared", false))
-            {
-                SessionState.SetBool("Roundtrip.undone.cleared", true);
-                if (Directory.Exists(UndoneDir)) Directory.Delete(UndoneDir, true);
-            }
+            // A parked prefab may be the only surviving copy after a failed restore.
             if (!SessionState.GetBool("Roundtrip.pendingcache.swept", false))
             {
                 SessionState.SetBool("Roundtrip.pendingcache.swept", true);
@@ -441,72 +464,127 @@ namespace F2U
             var group = info.undoGroup;
             var mine = edits.Where(e => e.group == group).ToList();
             if (mine.Count == 0) return;
-            foreach (var e in mine.Where(e => e.assets != null)) Park(e, info.isRedo);
-            if (info.isRedo) { foreach (var e in mine) w.Put(e.path, e.AfterText()); w.Follow(); }
-            else for (var i = mine.Count - 1; i >= 0; i--) w.Put(mine[i].path, mine[i].BeforeText());
-            foreach (var path in mine.Select(e => e.path).Where(p => p.EndsWith(".prefab", StringComparison.Ordinal)).Distinct())
-                if (w.WritePending(path)) AssetDatabase.ImportAsset(path);
-            foreach (var e in mine)
+            // A collapsed group can touch a single file more than once. Only its
+            // initial and final states matter, including when it created the file.
+            var changes = mine.GroupBy(e => NormPath(e.path), StringComparer.OrdinalIgnoreCase)
+                .Select(g => (path: g.Key, before: g.First().BeforeText(), after: g.Last().AfterText())).ToList();
+            var movedAssets = false;
+            foreach (var e in mine.Where(e => e.assets?.Count > 0)) movedAssets |= Park(e, info.isRedo);
+            foreach (var change in changes)
+                w.Put(change.path, info.isRedo ? change.after : change.before, info.isRedo ? change.before : change.after, replay: true);
+            w.MarkDirty();
+            if (info.isRedo && mine.Any(e => e.made?.Count > 0)) w.Follow();
+            var wroteRecords = false;
+            foreach (var change in changes)
             {
-                var target = info.isRedo ? e.AfterText() : e.BeforeText();
-                if (target == null && File.Exists(e.path) && w.pending.All(p => p.path != e.path))
-                    w.pending.Add(new Pending { path = e.path, remove = true });
+                var path = change.path;
+                if (RoundtripSettings.IsRecords(path)) wroteRecords |= w.WritePending(path);
+                else if (path.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase) && w.WritePending(path))
+                    AssetDatabase.ImportAsset(path);
             }
-            for (var i = w.pending.Count - 1; i >= 0; i--)
-                if (w.pending[i].remove && !File.Exists(w.pending[i].path)) w.pending.RemoveAt(i);
-            if (mine.Any(e => RoundtripSettings.IsRecords(e.path)))
-            {
-                if (w.WritePending(RoundtripSettings.Records))
-                    EditorApplication.delayCall += () => RoundtripWindow.Changed();
-                else w.MarkDirty();
-            }
-            else w.MarkDirty();
+            if (movedAssets) AssetDatabase.Refresh();
+            if (wroteRecords) EditorApplication.delayCall += () => RoundtripWindow.Changed();
             w.InvalidateCache();
         }
 
-        static void Park(Edit e, bool back)
+        static bool IsPrefabPath(string path) => path.StartsWith("Assets/", StringComparison.Ordinal)
+            && path.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase)
+            && !path.Split('/').Any(part => part == "." || part == ".." || part.Length == 0);
+
+        static string PrefabGuid(string path)
         {
-            var undo = UndoneDir + "/" + e.group;
-            foreach (var path in e.assets)
-            {
-                var away = undo + "/" + Path.GetFileName(path);
-                bool Has(string p) => File.Exists(p) || Directory.Exists(p);
-                void Move(string from, string to)
-                {
-                    if (Directory.Exists(from)) Directory.Move(from, to);
-                    else File.Move(from, to);
-                }
-                if (back)
-                {
-                    if (!Has(away) || Has(path)) continue;
-                    Directory.CreateDirectory(Path.GetDirectoryName(path));
-                    if (File.Exists(away + ".meta")) File.Move(away + ".meta", path + ".meta");
-                    Move(away, path);
-                    var asset = AssetDatabase.LoadAssetAtPath<UnityEngine.Object>(path);
-                    if (asset != null) Undo.RegisterCreatedObjectUndo(asset, "Figma Unity Roundtrip Generate");
-                }
-                else
-                {
-                    if (!Has(path)) continue;
-                    if (Directory.Exists(away)) Directory.Delete(away, true);
-                    else if (File.Exists(away)) File.Delete(away);
-                    Directory.CreateDirectory(undo);
-                    if (File.Exists(path + ".meta")) File.Move(path + ".meta", away + ".meta");
-                    Move(path, away);
-                }
-            }
-            AssetDatabase.Refresh();
+            if (!File.Exists(path + ".meta")) return null;
+            return File.ReadLines(path + ".meta").FirstOrDefault(line => line.StartsWith("guid: ", StringComparison.Ordinal))?.Substring(6).Trim();
         }
 
-        void Put(string path, string content)
+        static bool Park(Edit e, bool back)
+        {
+            bool Exists(string p) => File.Exists(p) || Directory.Exists(p);
+            bool Occupied(string p) => Exists(p) || Exists(p + ".meta");
+            var moved = false;
+            for (var i = 0; i < e.assets.Count; i++)
+            {
+                var path = NormPath(e.assets[i]);
+                if (!IsPrefabPath(path)) continue; // Older journals can also list folders.
+                var guid = e.ids != null && i < e.ids.Count ? e.ids[i] : null;
+                var away = UndoneDir + "/" + e.group + "/" + (Guid.TryParseExact(guid, "N", out _) ? guid + "/" : "") + Path.GetFileName(path);
+                var source = back ? away : path;
+                var dest = back ? path : away;
+                try
+                {
+                    var actual = PrefabGuid(source);
+                    // Older entries only recorded the new prefab GUID in the generated rows.
+                    var key = "GlobalObjectId_V1-1-" + actual + "-";
+                    var matches = string.IsNullOrEmpty(guid)
+                        ? e.AfterText()?.Contains(key) == true && e.BeforeText()?.Contains(key) != true
+                        : string.Equals(guid, actual, StringComparison.OrdinalIgnoreCase);
+                    if (!File.Exists(source) || !Guid.TryParseExact(actual, "N", out _) || !matches)
+                    {
+                        Debug.LogWarning($"Figma Unity Roundtrip could not verify the generated prefab and .meta at {source}. No files moved.");
+                        continue;
+                    }
+                    if (Occupied(dest))
+                    {
+                        if (!back || PrefabGuid(dest) == actual)
+                        {
+                            Debug.LogWarning($"Figma Unity Roundtrip kept {source} in place because {dest} is occupied.");
+                            continue;
+                        }
+                        var stem = path.Substring(0, path.Length - ".prefab".Length);
+                        for (var n = 1; Occupied(dest); n++) dest = $"{stem} (restored {n}).prefab";
+                    }
+                    Directory.CreateDirectory(Path.GetDirectoryName(dest));
+                    File.Move(source, dest);
+                    try { File.Move(source + ".meta", dest + ".meta"); }
+                    catch { File.Move(dest, source); throw; }
+                    moved = true;
+                    if (back && dest != path)
+                    {
+                        e.assets[i] = dest;
+                        Debug.LogWarning($"Figma Unity Roundtrip restored the generated prefab to {dest}. The existing file at {path} was kept.");
+                    }
+                }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+                {
+                    Debug.LogWarning($"Figma Unity Roundtrip could not move {source} to {dest}. {ex.Message}");
+                }
+            }
+            return moved;
+        }
+
+        static bool RuleMatchesDisk(string path, string content, Pending draft)
+        {
+            // Undoing the last unsaved change reveals the file, including external edits.
+            if (draft != null && draft.ruleBaseHash == RuleHash(content)) return true;
+            try { return content == (File.Exists(path) ? File.ReadAllText(path) : null); }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            {
+                // Keep the requested version pending. Save will check the file again.
+                return false;
+            }
+        }
+
+        void Put(string path, string content, string previous, bool replay)
         {
             var norm = NormPath(path);
-            if (content == null) pending.RemoveAll(p => string.Equals(NormPath(p.path), norm, StringComparison.OrdinalIgnoreCase));
+            var p = FindPending(norm);
+            var clear = content == null && (!replay || !File.Exists(norm));
+            if (!clear && IsRuleFile(norm))
+            {
+                // Save does not clear Undo history. A replay can return to the disk
+                // version in either direction, or stage a real deletion after Save.
+                clear = !replay && p == null ? content == previous : RuleMatchesDisk(norm, content, p);
+            }
+            if (clear) pending.RemoveAll(x => x != null && string.Equals(NormPath(x.path), norm, StringComparison.OrdinalIgnoreCase));
             else
             {
-                var p = FindPending(norm);
-                if (p == null) pending.Add(p = new Pending { path = norm });
+                if (p == null)
+                {
+                    pending.Add(p = new Pending { path = norm });
+                    if (IsRuleFile(norm)) p.ruleBaseHash = RuleHash(previous);
+                }
                 AssignPendingText(p, content);
+                p.remove = content == null;
             }
             InvalidateCache(norm);
         }
@@ -524,7 +602,12 @@ namespace F2U
             return hasContent ? text : null;
         }
 
-        public void SetPending(string path, string content, bool persist = false) { Put(path, content); if (persist) Commit(); else MarkDirty(); }
+        public void SetPending(string path, string content, bool persist = false)
+        {
+            var previous = content != null && IsRuleFile(path) ? TextOf(path) : null;
+            Put(path, content, previous, replay: false);
+            if (persist) Commit(); else MarkDirty();
+        }
 
         public string TextOf(string path)
         {
@@ -683,7 +766,7 @@ namespace F2U
         public bool IsWriteTarget(string path)
         {
             var wt = RoundtripSettings.WriteTargetOf(CurrentDoc);
-            return wt != null && path != null && string.Equals(wt, path, StringComparison.OrdinalIgnoreCase);
+            return RoundtripSettings.SamePath(wt, path);
         }
 
         public List<object> KernelDocs()
@@ -743,7 +826,7 @@ namespace F2U
             return paths;
         }
 
-        bool TablePresent(string path)
+        public bool TablePresent(string path)
         {
             if (string.IsNullOrEmpty(path)) return false;
             if (RoundtripSettings.IsBuiltinDefault(path)) return File.Exists(RoundtripSettings.BuiltinDefaultPath);
@@ -779,27 +862,64 @@ namespace F2U
                 lastMissingRulesKey = null;
             }
 
-            var paths = new List<string>();
-            var wt = RoundtripSettings.WriteTargetOf(CurrentDoc);
-            if (TablePresent(wt)) paths.Add(wt);
-            foreach (var r in RoundtripSettings.InheritedRulesFor(CurrentDoc))
-                if (TablePresent(r) && !paths.Any(x => string.Equals(x, r, StringComparison.OrdinalIgnoreCase)))
-                    paths.Add(r);
-            return paths;
+            return RuleChainDisplay().Where(TablePresent).ToList();
         }
 
+        // Same order as the resolver. Keep missing configured entries visible so they can be fixed.
         public List<string> RuleChainDisplay()
         {
             var chain = new List<string>();
-            var inherited = RoundtripSettings.InheritedRulesFor(CurrentDoc);
-            for (var i = inherited.Count - 1; i >= 0; i--)
-                if (TablePresent(inherited[i])) chain.Add(inherited[i]);
             var wt = RoundtripSettings.WriteTargetOf(CurrentDoc);
             if (!string.IsNullOrEmpty(wt)) chain.Add(wt);
+            var docRule = RoundtripSettings.DocumentRule(CurrentDoc);
+            foreach (var path in RoundtripSettings.InheritedRulesFor(CurrentDoc))
+            {
+                if (RoundtripSettings.SamePath(path, docRule) && !TablePresent(path)
+                    && !RoundtripSettings.Tables.Any(t => RoundtripSettings.SamePath(t, path))) continue;
+                chain.Add(path);
+            }
             return chain;
         }
 
         public List<object> PairsRequest() => PairsRows(Tables(), RowsAt);
+
+        public object PrefabRule(string section, string key)
+        {
+            foreach (var path in Tables())
+            {
+                var value = TableAt(path).At(section).At(key);
+                if (value != null)
+                {
+                    return value;
+                }
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// 只加载当前文档中仍指向有效预制体的生成绑定
+        /// </summary>
+        public IEnumerable<List<object>> GeneratedBindings()
+        {
+            if (string.IsNullOrEmpty(CurrentDoc))
+            {
+                yield break;
+            }
+            var table = TableAt(RoundtripSettings.RecordsFile(CurrentDoc));
+            if (!(table.At("prefabBindings") is Dictionary<string, object> bindings))
+            {
+                yield break;
+            }
+            foreach (var entry in bindings)
+            {
+                var rows = entry.Value.Arr();
+                var root = rows.Select(row => row.Arr()).FirstOrDefault(row => row.Count == 4 && row[0].Str() == entry.Key && row[1].Str() == "");
+                if (root != null && Apply.Resolve(root[2].Str()) is GameObject)
+                {
+                    yield return rows;
+                }
+            }
+        }
 
         static List<object> PairsRows(IEnumerable<string> tables, Func<string, List<List<object>>> rowsAt) => tables
             .Select(t => (object)rowsAt(t).Cast<object>().ToList())
@@ -818,6 +938,7 @@ namespace F2U
             var tables = Tables();
             var recordTables = RecordTables();
             pairs = PairsRows(tables, p => Materialize(p).rows);
+            pairs.AddRange(GeneratedBindings());
             records = RecordRows(recordTables, p => Materialize(p).rows);
             made = MadeRows(recordTables, p => Materialize(p).rows);
             writtenOverrides = WrittenOverridesRequest();
@@ -837,7 +958,7 @@ namespace F2U
             var cut = 0;
             foreach (var path in tables)
             {
-                if (!RoundtripSettings.IsRecords(path) && !IsWriteTarget(path)) continue;
+                if (!RoundtripSettings.IsRecords(path) && (!IsWriteTarget(path) || !EditorState.Writable(path))) continue;
                 var rs = rows[path];
                 var n = rs.RemoveAll(r => dead.Contains(r[2] as string));
                 if (n == 0) continue;
@@ -858,10 +979,17 @@ namespace F2U
         {
             var wrote = false;
             var touched = false;
+            var records = RoundtripSettings.SamePath(under, RoundtripSettings.Records);
+            bool Selected(Pending p) => p?.path != null && p.path.StartsWith("Assets/", StringComparison.Ordinal)
+                && (under == null || RoundtripSettings.SamePath(p.path, under) || (records && RoundtripSettings.IsRecords(p.path)));
             foreach (var p in pending)
             {
-                if (!p.path.StartsWith("Assets/")) continue;
-                if (under != null && !p.path.StartsWith(under + "/") && p.path != under) continue;
+                if (!Selected(p)) continue;
+                if (IsRuleFile(p.path) || !string.IsNullOrEmpty(p.ruleBaseHash))
+                {
+                    var reason = EditorState.SaveBlockReason(p.path);
+                    if (reason != null) throw new InvalidOperationException(p.path + "\n" + reason);
+                }
                 string preflight;
                 bool preflightError;
                 PendingContent(p, out preflight, out preflightError);
@@ -870,8 +998,7 @@ namespace F2U
             for (var i = pending.Count - 1; i >= 0; i--)
             {
                 var p = pending[i];
-                if (!p.path.StartsWith("Assets/")) continue;
-                if (under != null && !p.path.StartsWith(under + "/") && p.path != under) continue;
+                if (!Selected(p)) continue;
                 string content;
                 bool storageError;
                 var hasContent = PendingContent(p, out content, out storageError);
@@ -889,8 +1016,8 @@ namespace F2U
                 if (File.Exists(p.path) && File.ReadAllText(p.path) == content) { pending.RemoveAt(i); touched = true; continue; }
                 if (File.Exists(p.path) && (File.GetAttributes(p.path) & FileAttributes.ReadOnly) != 0) continue;
                 Directory.CreateDirectory(Path.GetDirectoryName(p.path));
-                if (RoundtripSettings.IsRecords(p.path)) MarkSelfWrite(p.path, content);
                 File.WriteAllText(p.path, content);
+                if (RoundtripSettings.IsRecords(p.path) || IsRuleFile(p.path)) MarkSelfWrite(p.path, content);
                 pending.RemoveAt(i);
                 InvalidateCache(p.path);
                 wrote = true;

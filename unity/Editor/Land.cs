@@ -31,7 +31,7 @@ namespace F2U
                 return AcceptsProperty(kind, o, path, so.FindProperty(path));
         }
 
-        static bool? AcceptsProperty(string kind, Object o, string path, SerializedProperty p)
+        internal static bool? AcceptsProperty(string kind, Object o, string path, SerializedProperty p)
         {
             if (p == null) return null;
             if (o is Transform && Placed.TryGetValue(path, out var placed)) return kind == placed && (path.StartsWith("m_Local") || o is RectTransform);

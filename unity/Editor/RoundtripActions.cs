@@ -23,6 +23,52 @@ namespace F2U
         public List<SuppressedEntry> LastSuppressed { get; private set; } = new List<SuppressedEntry>();
         public List<SwapPlan> LastReplaces { get; private set; } = new List<SwapPlan>();
         public event Action<List<SuppressedEntry>, List<SwapPlan>> SyncDiagnosticsUpdated;
+        public event Action<string, string, Object> Completed;
+        int lastWrites;
+        string lastSyncIssue;
+        readonly List<(int pass, int planned, int issues, string note)> outsidePlans = new List<(int, int, int, string)>();
+        readonly List<string> generationWarnings = new List<string>();
+        readonly Dictionary<Object, List<RenderNotice>> renderLimits = new Dictionary<Object, List<RenderNotice>>();
+        public List<RenderNotice> LastRenderNotices { get; private set; } = new List<RenderNotice>();
+        public string LastResultIssue { get; private set; }
+        public Object LastOutput { get; private set; }
+        public List<object> LastFontIssues { get; private set; } = new List<object>();
+
+        void ReportResult(string label, Object output = null)
+        {
+            var path = output != null ? AssetDatabase.GetAssetPath(output) : null;
+            var limits = LastRenderNotices = renderLimits.Where(kv => kv.Key != null).SelectMany(kv => kv.Value).ToList();
+            var notes = "";
+            if (output != null && generationWarnings.Count > 0)
+            {
+                notes += "\n\nDuring generation (before sync)\n" + string.Join("\n", generationWarnings);
+            }
+            notes += RenderNotice.Block(limits);
+            if (outsidePlans.Count > 0)
+            {
+                var peak = outsidePlans.Max(x => x.planned);
+                var issues = outsidePlans.Max(x => x.issues);
+                if (peak > 0) label += " (includes plans outside selection)";
+                var scope = new List<string>();
+                if (peak > 0) scope.Add($"{peak} planned writes");
+                if (issues > 0) scope.Add($"{issues} issues");
+                // Plans can repeat as the document settles. Group identical reports and never add their counts.
+                notes += "\n\nElsewhere in the document, " + string.Join(", ", scope) + " (peak per pass)\n"
+                    + string.Join("\n", outsidePlans.GroupBy(x => x.note).Select(g =>
+                        (g.Count() == 1 ? "Pass " : "Passes ") + string.Join(", ", g.Select(x => x.pass)) + "\n" + g.Key));
+            }
+            if (limits.Count > 0 || (output != null && generationWarnings.Count > 0)) label += " with warnings";
+            var detail = string.IsNullOrEmpty(path) ? label : label + "\n" + path;
+            LastOutput = output;
+            LastResultIssue = null;
+            if (!string.IsNullOrEmpty(lastSyncIssue))
+            {
+                LastResultIssue = label + ". " + lastSyncIssue + (string.IsNullOrEmpty(path) ? "" : "\n" + path) + notes;
+                onError?.Invoke(LastResultIssue);
+                return;
+            }
+            Completed?.Invoke(label, detail + notes, output);
+        }
 
         public RoundtripActions(
             Workspace w,
@@ -105,6 +151,9 @@ namespace F2U
             }
             return result;
         }
+
+        internal static List<TreeNode> GeneratableRoots(IReadOnlyList<TreeNode> nodes, Func<string, TreeNode> findNode)
+            => TopMostNodes(nodes, findNode).FindAll(FigmaTreePane.CanGenerateNode);
 
         public Task<bool> SetBulkWholeRule(IReadOnlyList<TreeNode> nodes, string sentinel, bool on, string label, Func<string, TreeNode> findNode)
         {
@@ -236,15 +285,9 @@ namespace F2U
             using var hold = RoundtripWindow.Hold();
             if (nodes == null || nodes.Count == 0 || string.IsNullOrEmpty(w.CurrentDoc)) return 0;
 
-            var roots = TopMostNodes(nodes, findNode);
-            var eligible = new List<TreeNode>(roots.Count);
-            var skipped = new List<string>();
-            foreach (var n in roots)
-            {
-                if (n == null) continue;
-                if (FigmaTreePane.CanGenerateNode(n)) eligible.Add(n);
-                else skipped.Add(n.name ?? n.id ?? "?");
-            }
+            var eligible = GeneratableRoots(nodes, findNode);
+            var skipped = TopMostNodes(nodes, findNode).Where(n => !FigmaTreePane.CanGenerateNode(n))
+                .Select(n => n.name ?? n.id).ToList();
             if (eligible.Count == 0)
             {
                 if (skipped.Count > 0) onError?.Invoke("Skipped (ineligible): " + string.Join(", ", skipped));
@@ -258,8 +301,11 @@ namespace F2U
             var group = Undo.GetCurrentGroup();
             w.SweepDead();
             var made = new List<Object>(eligible.Count);
+            var generatedRoots = new List<object>(eligible.Count);
             var seen = new HashSet<string>();
             var failed = new List<string>();
+            generationWarnings.Clear();
+            lastSyncIssue = null;
 
             for (var i = 0; i < eligible.Count; i++)
             {
@@ -270,8 +316,9 @@ namespace F2U
                 try
                 {
                     if (!string.IsNullOrEmpty(into)) await GenerateInto(0, n.id, n.name, into, made);
-                    else await GenerateOne(0, n.id, n.name, made, seen, RoundtripSettings.Generated);
+                    else await GenerateOne(n, made, seen, RoundtripSettings.Generated, group);
                     if (made.Count == beforeCount) skipped.Add(n.name ?? n.id ?? "?");
+                    else generatedRoots.Add(n.id);
                 }
                 catch (Exception ex)
                 {
@@ -283,9 +330,9 @@ namespace F2U
             if (made.Count > 0)
             {
                 RoundtripWindow.LogGesture("bulk-generate", made.Count);
-                busy.SetLabel("Syncing");
+                busy.SetLabel("Syncing document");
                 await YieldFrame();
-                await Sync(group, true, label => busy.SetLabel(label));
+                await Sync(group, true, label => busy.SetLabel(label), generationRoots: generatedRoots);
                 w.WritePending(RoundtripSettings.Records);
                 Undo.CollapseUndoOperations(group);
                 Journal.Collapse(group);
@@ -293,13 +340,23 @@ namespace F2U
                 if (reloadCallback != null) await reloadCallback(true);
             }
 
+            var summary = $"Generated {made.Count} ({lastWrites} writes)";
             if (failed.Count > 0 || skipped.Count > 0)
             {
                 var parts = new List<string>(2);
                 if (failed.Count > 0) parts.Add("Failed: " + string.Join("; ", failed));
                 if (skipped.Count > 0) parts.Add("Skipped: " + string.Join(", ", skipped));
-                onError?.Invoke(string.Join(" | ", parts));
+                if (made.Count == 0)
+                {
+                    if (!string.IsNullOrEmpty(lastSyncIssue)) parts.Add(lastSyncIssue);
+                    onError?.Invoke(string.Join(" | ", parts));
+                    return 0;
+                }
+                // Keep font rows directly under the issue heading for the result popover.
+                if (!string.IsNullOrEmpty(lastSyncIssue)) parts.Insert(0, lastSyncIssue);
+                lastSyncIssue = string.Join("\n", parts);
             }
+            ReportResult(summary, made.LastOrDefault());
             return made.Count;
         }
 
@@ -351,9 +408,42 @@ namespace F2U
 
         public Task AddComponentType(TreeNode n, string key, string addr)
         {
-            RoundtripWindow.LogGesture("add-component", new List<object> { key, addr });
-            var add = new List<List<object>> { new List<object> { key, "", addr, "" } };
-            return SetRows("Add Component", add, null);
+            return AddComponentTypes(new[] { (node: n, key) }, addr);
+        }
+
+        public async Task AddComponentTypes(IEnumerable<(TreeNode node, string key)> choices, string addr)
+        {
+            var selected = choices.Where(c => c.node != null && !string.IsNullOrEmpty(c.key))
+                .GroupBy(c => c.key).Select(g => g.First()).ToList();
+            if (selected.Count == 0) return;
+            var current = w.CurrentDoc;
+            var version = w.WorkspaceVersion;
+            using var busy = state.EnterBusy("Adding component", BusyDomain.Rule);
+            try
+            {
+                var query = new Dictionary<string, object> {
+                    ["node"] = selected[0].node.id, ["projection"] = "component-rules",
+                    ["selection"] = selected.Select(c => (object)new List<object> { c.node.id, c.key }).ToList(),
+                };
+                var reply = Checked(await Kernel.Run("fields", reqFactory(query)));
+                if (!reply.At("ok").Flag()) return;
+                if (current != w.CurrentDoc || version != w.WorkspaceVersion)
+                {
+                    onError?.Invoke("The document changed while adding the component. Select the layers again.");
+                    return;
+                }
+                var add = new List<List<object>>();
+                foreach (var entry in reply.At("groups").Arr())
+                {
+                    var key = entry.At("key").Str();
+                    RoundtripWindow.LogGesture("add-component", new List<object> { key, addr });
+                    foreach (var type in entry.At("types").Arr().Select(x => x.Str()).Append(addr).Distinct())
+                        add.Add(new List<object> { key, "", type, "" });
+                }
+                if (add.Count == 0) throw new InvalidDataException("Could not read the existing component rules.");
+                await SetRows("Add Component", add, null);
+            }
+            catch (Exception e) { onError?.Invoke(e.Message); }
         }
 
         public Task RemoveComponentType(List<object> row)
@@ -362,31 +452,46 @@ namespace F2U
             return SetRows("Remove Component", null, new List<List<object>> { row });
         }
 
-        public void SaveRules()
+        public bool SaveRules()
         {
-            var currentTarget = RoundtripSettings.WriteTargetOf(w.CurrentDoc);
+            var paths = EditorState.PendingRulePaths();
+            if (paths.Count == 0) return true;
             var wrote = false;
-            foreach (var p in w.pending.ToList())
-                if (p.path == currentTarget || RoundtripSettings.Tables.Contains(p.path))
-                    wrote |= w.WritePending(p.path);
-            w.FlushPendingToDisk();
-            if (wrote) AssetDatabase.Refresh();
-            RoundtripWindow.Changed();
+            try
+            {
+                foreach (var path in paths)
+                {
+                    var reason = EditorState.SaveBlockReason(path);
+                    if (reason != null) throw new InvalidOperationException(path + "\n" + reason);
+                }
+                foreach (var path in paths) wrote |= w.WritePending(path);
+                w.FlushPendingToDisk();
+                if (EditorState.HasRulePending())
+                    throw new IOException("Some rule tables are still pending. Check file permissions.");
+            }
+            catch (Exception ex)
+            {
+                onError?.Invoke("Could not save rules. " + ex.Message);
+                return false;
+            }
+            finally
+            {
+                if (wrote) AssetDatabase.Refresh();
+            }
+            RoundtripWindow.RulesSaved();
+            Completed?.Invoke($"Saved {paths.Count} rule " + (paths.Count == 1 ? "table" : "tables"), string.Join("\n", paths), null);
+            return true;
         }
 
         public void DiscardPending()
         {
-            var discarded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var p in w.pending.ToList())
-                if (p != null && !string.IsNullOrEmpty(p.path) && !RoundtripSettings.IsRecords(p.path))
-                {
-                    discarded.Add(p.path.Replace('\\', '/'));
-                    w.SetPending(p.path, null);
-                }
-            if (discarded.Count > 0)
-                Journal.instance.edits.RemoveAll(e => e != null && !string.IsNullOrEmpty(e.path) && discarded.Contains(e.path.Replace('\\', '/')));
+            var discarded = EditorState.PendingRulePaths();
+            if (discarded.Count == 0) return;
+            foreach (var path in discarded) w.SetPending(path, null);
+            Journal.instance.edits.RemoveAll(e => e != null && discarded.Any(p => RoundtripSettings.SamePath(p, e.path)));
             w.Commit();
             _ = reloadCallback?.Invoke(false);
+            Completed?.Invoke($"Discarded edits to {discarded.Count} rule " + (discarded.Count == 1 ? "table" : "tables"), string.Join("\n", discarded), null);
         }
 
         static Task YieldFrame()
@@ -413,18 +518,26 @@ namespace F2U
             var group = Undo.GetCurrentGroup();
             w.SweepDead();
             var made = new List<Object>();
-            if (into != null) await GenerateInto(0, n.id, n.name, into, made);
-            else await GenerateOne(0, n.id, n.name, made, new HashSet<string>(), folder ?? RoundtripSettings.Generated);
-            if (made.Count == 0) return null;
-            busy.SetLabel("Syncing");
+            generationWarnings.Clear();
+            lastSyncIssue = null;
+            if (!string.IsNullOrEmpty(into)) await GenerateInto(0, n.id, n.name, into, made);
+            else await GenerateOne(n, made, new HashSet<string>(), folder ?? RoundtripSettings.Generated, group);
+            if (made.Count == 0)
+            {
+                if (string.IsNullOrEmpty(lastSyncIssue)) onError?.Invoke("No object generated for " + n.name + ". Check the layer and its rules.");
+                return null;
+            }
+            busy.SetLabel("Syncing document");
             await YieldFrame();
-            var usedUndo = await Sync(group, true, label => busy.SetLabel(label));
+            var usedUndo = await Sync(group, true, label => busy.SetLabel(label), generationRoots: new List<object> { n.id });
             w.WritePending(RoundtripSettings.Records);
             if (usedUndo) Undo.CollapseUndoOperations(group);
             Journal.Collapse(group);
             busy.SetLabel("Reloading");
             if (reloadCallback != null) await reloadCallback(true);
-            return made[made.Count - 1];
+            var output = made[made.Count - 1];
+            ReportResult((string.IsNullOrEmpty(into) ? "Generated " : "Added ") + n.name + $" ({lastWrites} writes)", output);
+            return output;
         }
 
         public async Task RunSync(int group = -1, bool fresh = false)
@@ -437,6 +550,7 @@ namespace F2U
                 await Sync(group, fresh, label => busy.SetLabel(label));
                 busy.SetLabel("Reloading");
                 if (reloadCallback != null) await reloadCallback(false);
+                ReportResult(lastWrites == 0 && string.IsNullOrEmpty(lastSyncIssue) ? "No changes" : $"Synced {lastWrites} properties");
             }
             catch (Exception e)
             {
@@ -457,7 +571,8 @@ namespace F2U
                 await Sync(-1, true, label => busy.SetLabel(label), confirm);
                 busy.SetLabel("Reloading");
                 if (reloadCallback != null) await reloadCallback(true);
-                return true;
+                ReportResult("Prefab swap, " + lastWrites + " writes");
+                return string.IsNullOrEmpty(lastSyncIssue);
             }
             catch (Exception e)
             {
@@ -467,25 +582,33 @@ namespace F2U
             }
         }
 
-        static string UnrenderedReport(List<(string why, Leaf leaf)> unrendered)
-        {
-            if (unrendered.Count == 0) return null;
-            return "Figma Unity Roundtrip sync: " + unrendered.Count + " value(s) written but not rendered\n"
-                + string.Join("\n", unrendered.Select(u => "  " + u.leaf.Unity + ": " + u.why));
-        }
-
-        static string DroppedReport(List<(string why, Leaf leaf)> dropped)
+        static string DroppedReport(List<(string why, Leaf leaf)> dropped, IReadOnlyDictionary<string, Object> resolved)
         {
             if (dropped.Count == 0) return null;
+            string Location(Leaf leaf)
+            {
+                var id = leaf.Unity;
+                if (!string.IsNullOrEmpty(id) && resolved.TryGetValue(id, out var target) && target != null)
+                {
+                    var node = target is Component component ? component.transform : (target as GameObject)?.transform;
+                    if (node != null)
+                        return AnimationUtility.CalculateTransformPath(node, null) + " / " + leaf.Property;
+                }
+                return (leaf.at ?? id) + " / " + leaf.Property;
+            }
             var lines = dropped.GroupBy(d => d.why).OrderByDescending(g => g.Count()).Select(g =>
-                "  " + g.Key + " x" + g.Count() + " (" + string.Join(", ", g.Take(3).Select(d => d.leaf.Unity + " " + d.leaf.Property)) + (g.Count() > 3 ? ", ..." : "") + ")");
+                g.Key + "\n" + string.Join("\n", g.Take(3).Select(d => "  " + Location(d.leaf))) +
+                (g.Count() > 3 ? "\n  " + (g.Count() - 3) + " more" : ""));
             return "Figma Unity Roundtrip sync: " + dropped.Count + " planned write(s) not made in Unity\n" + string.Join("\n", lines);
         }
 
         Dictionary<string, object> Checked(Dictionary<string, object> answer)
         {
             if (!answer.At("ok").Flag() && !answer.At("superseded").Flag())
-                onError?.Invoke(answer.At("error").Str() ?? Json.Write(answer));
+            {
+                lastSyncIssue = answer.At("error").Str() ?? Json.Write(answer);
+                onError?.Invoke(lastSyncIssue);
+            }
             return answer;
         }
 
@@ -565,6 +688,12 @@ namespace F2U
                     {
                         importer.textureType = TextureImporterType.Sprite;
                         importer.spriteImportMode = SpriteImportMode.Single;
+                        // Figma's image matrix addresses the full bitmap, transparent margins included.
+                        var settings = new TextureImporterSettings();
+                        importer.ReadTextureSettings(settings);
+                        settings.spriteMeshType = SpriteMeshType.FullRect;
+                        importer.SetTextureSettings(settings);
+                        importer.maxTextureSize = Mathf.Max(importer.maxTextureSize, 4096);
                         importer.SaveAndReimport();
                     }
                     written++;
@@ -601,28 +730,136 @@ namespace F2U
             }
         }
 
-        async Task<bool> Sync(int group = -1, bool fresh = false, Action<string> setStatus = null, HashSet<string> confirmSwaps = null)
+        int ExtendGeneratedPrefabs(IEnumerable<TargetOp> ops, Dictionary<string, Object> resolved)
         {
+            var targets = new List<(string path, GameObject go, Type type, float? alpha)>();
+            foreach (var op in ops)
+            {
+                if (op?.composite == true && op.kind == "set-prop" && op.value is double opacity &&
+                    opacity >= 0 && opacity <= 1 && resolved.TryGetValue(op.target, out var objOpacity) &&
+                    objOpacity is Component graphic && graphic is IFigmaGroupOpacity surface &&
+                    surface.NeedsGroupOpacity((float)opacity))
+                {
+                    var owner = graphic.gameObject;
+                    var asset = AssetDatabase.GetAssetPath(owner);
+                    if (asset.StartsWith("Assets/", StringComparison.Ordinal) &&
+                        asset.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase) &&
+                        !PrefabUtility.IsPartOfPrefabInstance(owner))
+                        targets.Add((asset, owner, graphic.GetType(), (float)opacity));
+                }
+                if (op == null || op.kind != "add-components") continue;
+                if (!resolved.TryGetValue(op.target, out var obj) || !(obj is GameObject go))
+                    throw new InvalidDataException($"Component target is no longer available: {op.target}");
+                var path = AssetDatabase.GetAssetPath(go);
+                if (string.IsNullOrEmpty(path) || !path.StartsWith("Assets/", StringComparison.Ordinal) ||
+                    !path.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase) ||
+                    PrefabUtility.IsPartOfPrefabInstance(go))
+                    throw new InvalidOperationException($"Cannot extend a nested or read-only target: {go.name}");
+                foreach (var addr in op.components ?? new List<object>())
+                {
+                    var type = Apply.TypeOf(addr.Str());
+                    if (type == null || type.IsAbstract || !typeof(Component).IsAssignableFrom(type))
+                        throw new InvalidDataException($"Unknown component type {addr} on {go.name}");
+                    if (go.GetComponent(type) == null) targets.Add((path, go, type, null));
+                }
+            }
+            if (targets.Count == 0) return 0;
+            // Preserve pending property edits before opening the prefab asset.
+            AssetDatabase.SaveAssets();
+            const string label = "Figma Unity Roundtrip Add Components";
+            var added = 0;
+            foreach (var group in targets.GroupBy(t => t.path))
+            {
+                var path = group.Key;
+                var original = AssetDatabase.LoadAssetAtPath<GameObject>(path);
+                var before = File.ReadAllText(path);
+                var contents = PrefabUtility.LoadPrefabContents(path);
+                int count = 0;
+                try
+                {
+                    var extended = new HashSet<GameObject>();
+                    // Explicitly requested components always take precedence.
+                    foreach (var item in group.OrderBy(item => item.alpha.HasValue))
+                    {
+                        var target = Apply.Counterpart(original.transform, item.go.transform, contents.transform);
+                        if (target == null || target.name != item.go.name || PrefabUtility.IsPartOfPrefabInstance(target))
+                            throw new InvalidOperationException($"Component target changed in {path}: {item.go.name}");
+                        if (item.alpha.HasValue)
+                        {
+                            if (target.GetComponent(item.type) is IFigmaGroupOpacity surface &&
+                                surface.NeedsGroupOpacity(item.alpha.Value))
+                            {
+                                surface.SetGroupOpacity(item.alpha.Value);
+                                count++;
+                            }
+                            continue;
+                        }
+                        if (target.GetComponent(item.type) != null) continue;
+                        if (Apply.AddComponentSafe(target.gameObject, item.type) == null)
+                            throw new InvalidOperationException($"Could not add {item.type.Name} to {item.go.name} in {path}");
+                        extended.Add(target.gameObject);
+                        count++;
+                    }
+                    foreach (var go in extended) Apply.ConfigureGeneratedInput(go, false);
+                    if (count == 0) continue;
+                    PrefabUtility.SaveAsPrefabAsset(contents, path, out var saved);
+                    if (!saved) throw new IOException("Could not save " + path);
+                }
+                finally { PrefabUtility.UnloadPrefabContents(contents); }
+                w.Change(label, path, File.ReadAllText(path), before: before);
+                added += count;
+            }
+            return added;
+        }
+
+        async Task<bool> Sync(int group = -1, bool fresh = false, Action<string> setStatus = null, HashSet<string> confirmSwaps = null, List<object> generationRoots = null, string componentRoot = null)
+        {
+            Dictionary<string, object> SyncRequest(Dictionary<string, object> extra)
+            {
+                var request = reqFactory(extra);
+                if (!string.IsNullOrEmpty(componentRoot))
+                {
+                    request["componentRoot"] = componentRoot;
+                }
+                return request;
+            }
+
             using var hold = RoundtripWindow.Hold();
             using var trace = new SyncTrace();
+            lastWrites = 0;
+            lastSyncIssue = null;
+            outsidePlans.Clear();
+            renderLimits.Clear();
+            LastFontIssues = new List<object>();
+            generationRoots ??= new List<object>();
             trace.Mark("sync-start");
             List<Leaf> leaves = null;
             var lastSuppressed = new List<SuppressedEntry>();
             var lastReplaces = new List<SwapPlan>();
             string faultReport = null;
-            var totalWritten = 0;
             var allPassesUsedUndo = true;
             for (var pass = 0; pass < 3; pass++)
             {
-                setStatus?.Invoke(pass == 0 ? "Syncing" : $"Syncing {pass + 1}/3");
+                setStatus?.Invoke(pass == 0 ? "Syncing document" : $"Syncing document {pass + 1}/3");
                 trace.Mark("pass-start", pass);
-                var first = Checked(await Kernel.Run("sync", reqFactory(fresh || pass > 0 ? new Dictionary<string, object> { ["refresh"] = true } : null)));
+                var resolveRequest = new Dictionary<string, object> { ["projection"] = "targets" };
+                if (fresh || pass > 0) resolveRequest["refresh"] = true;
+                var first = Checked(await Kernel.Run("sync", SyncRequest(resolveRequest)));
                 if (!first.At("ok").Flag()) return allPassesUsedUndo;
-                leaves = first.At("leaves").Arr().ConvertAll(Leaf.Read);
-                var firstOps = first.At("ops").Arr().Select(TargetOp.Read).Where(x => x != null).ToList();
                 var needs = first.At("needs").Arr().Select(x => x.Str()).ToList();
-                var resolved = Apply.ResolveAll(needs.Concat(leaves.Select(l => l.Unity)).Concat(OpTargetGids(firstOps)));
-                var answer = Checked(await Kernel.Run("sync", reqFactory(new Dictionary<string, object> { ["objects"] = Apply.Objects(resolved) })));
+                var resolved = Apply.ResolveAll(needs);
+                Dictionary<string, object> ApplyRequest(bool refresh = false)
+                {
+                    var request = new Dictionary<string, object>
+                    {
+                        ["objects"] = Apply.Objects(resolved),
+                        ["generationRoots"] = generationRoots,
+                        ["projection"] = "apply",
+                    };
+                    if (refresh) request["refresh"] = true;
+                    return SyncRequest(request);
+                }
+                var answer = Checked(await Kernel.Run("sync", ApplyRequest()));
                 if (!answer.At("ok").Flag()) return allPassesUsedUndo;
                 for (var ask = 0; ask < 3; ask++)
                 {
@@ -633,18 +870,24 @@ namespace F2U
                         .Where(g => g != null && !resolved.ContainsKey(g)).Distinct());
                     if (more.Count == 0) break;
                     foreach (var kv in more) resolved[kv.Key] = kv.Value;
-                    answer = Checked(await Kernel.Run("sync", reqFactory(new Dictionary<string, object> { ["objects"] = Apply.Objects(resolved) })));
+                    answer = Checked(await Kernel.Run("sync", ApplyRequest()));
                     if (!answer.At("ok").Flag()) return allPassesUsedUndo;
                 }
 
+                var additions = ExtendGeneratedPrefabs(answer.At("ops").Arr().Select(TargetOp.Read), resolved);
+                if (additions != 0)
+                {
+                    lastWrites += additions;
+                    w.Commit();
+                    if (pass == 2) throw new InvalidOperationException("New components need another sync to resolve their properties.");
+                    // Saving an asset invalidates references to its old objects.
+                    // Re-read the pairs and replan before writing any properties.
+                    continue;
+                }
                 var imageWrites = WriteImageAssets(answer.At("imageAssets").Arr());
                 if (imageWrites > 0)
                 {
-                    answer = Checked(await Kernel.Run("sync", reqFactory(new Dictionary<string, object>
-                    {
-                        ["refresh"] = true,
-                        ["objects"] = Apply.Objects(resolved),
-                    })));
+                    answer = Checked(await Kernel.Run("sync", ApplyRequest(true)));
                     if (!answer.At("ok").Flag()) return allPassesUsedUndo;
                 }
 
@@ -652,7 +895,13 @@ namespace F2U
                 var ops = answer.At("ops").Arr().Select(TargetOp.Read).Where(x => x != null).ToList();
                 var suppressed = answer.At("suppressed").Arr().Select(SuppressedEntry.Read).Where(x => x != null).ToList();
                 var replaces = answer.At("replaces").Arr().Select(SwapPlan.Read).Where(x => x != null).ToList();
-                faultReport = FaultReport.Of(answer, "sync");
+                faultReport = FaultReport.Generation(answer, out var outside, out var fonts);
+                if (!string.IsNullOrEmpty(outside))
+                {
+                    var report = answer.At("generationReport");
+                    outsidePlans.Add((pass + 1, report.At("outsideWrites").Int(), report.At("outside").Arr().Count, outside));
+                }
+                LastFontIssues = fonts;
                 var factsByNode = answer.At("facts") as Dictionary<string, object>;
                 var passUndo = true;
                 var passGroup = group;
@@ -670,7 +919,7 @@ namespace F2U
                 var invalidatedTargetGids = new HashSet<string>(StringComparer.Ordinal);
                 var structuralChanges = 0;
                 var cleared = 0;
-                var unrendered = new List<(string why, Leaf leaf)>();
+                var materializedLeaves = leaves;
                 var dynamicChanged = 0;
 
                 var writtenDelta = answer.At("writtenDelta");
@@ -708,6 +957,7 @@ namespace F2U
                                             if (t == null || t == typeof(RectTransform) || t == typeof(Transform) || t == typeof(GameObject)) continue;
                                             try { Apply.AddComponentSafe(go, t); } catch (Exception ex) { Debug.LogWarning($"create-go {op.name}: component {addr}: {ex.Message}"); }
                                         }
+                                        Apply.ConfigureGeneratedInput(go, true);
                                         if (passUndo) Undo.RegisterCreatedObjectUndo(go, "Figma Unity Roundtrip Sync");
                                         if (!string.IsNullOrEmpty(op.unity)) { bySeed[op.unity] = go; resolved[op.unity] = go; }
                                         if (!string.IsNullOrEmpty(op.seed)) bySeed[op.seed] = go;
@@ -725,6 +975,14 @@ namespace F2U
                                             break;
                                         }
                                         var go = (GameObject)PrefabUtility.InstantiatePrefab(asset, parentGo.transform);
+                                        foreach (var addr in op.components ?? new List<object>())
+                                        {
+                                            var type = Apply.TypeOf(addr.Str());
+                                            if (type != null && go.GetComponent(type) == null)
+                                            {
+                                                Apply.AddComponentSafe(go, type);
+                                            }
+                                        }
                                         if (passUndo) Undo.RegisterCreatedObjectUndo(go, "Figma Unity Roundtrip Sync");
                                         if (!string.IsNullOrEmpty(op.unity)) { bySeed[op.unity] = go; resolved[op.unity] = go; }
                                         if (!string.IsNullOrEmpty(op.seed)) bySeed[op.seed] = go;
@@ -822,6 +1080,7 @@ namespace F2U
                             }
                             if (leaves.Count == 0 && opLeaves.Count > 0) leaves = opLeaves;
 
+                            materializedLeaves = opLeaves;
                             ExecutePropertyLeaves(opLeaves, opByLeaf, factsByNode, resolved, batch, scratch,
                                 preWrite, writtenLeaves, dropped, dynamicChecks, clears, overrideWrites,
                                 suppressed, writtenAdd, writtenRemove);
@@ -848,9 +1107,27 @@ namespace F2U
                         }
                     }
 
-                    foreach (var g in leaves.GroupBy(l => (l.resolution as Land.LandedResolution)?.target).Where(g => g.Key is IFigmaMirror))
-                        foreach (var why in ((IFigmaMirror)g.Key).Unsupported())
-                            unrendered.Add((why, g.First()));
+                    // Only materialized leaves carry the Unity target. Recheck each touched mirror
+                    // once per pass, replacing earlier limits if a later pass resolves them.
+                    foreach (var g in materializedLeaves.GroupBy(l => (l.resolution as Land.LandedResolution)?.target))
+                    {
+                        if (g.Key == null) continue;
+                        var cause = g.First();
+                        RenderNotice Note(string why)
+                        {
+                            var tr = (g.Key as Component)?.transform;
+                            return new RenderNotice {
+                                layer = g.Key.name, source = cause.at ?? cause.Key, target = cause.Unity, reason = why,
+                                context = tr?.parent != null && tr.parent != tr.root ? tr.parent.name + " / " + g.Key.name : g.Key.name,
+                                root = tr?.root.name, asset = tr != null ? tr.root.GetInstanceID() : g.Key.GetInstanceID(),
+                            };
+                        }
+                        if (g.Key is IFigmaMirror mirror)
+                            renderLimits[g.Key] = mirror.Unsupported().Select(Note).ToList();
+                        else if (g.Any(l => l.Property == "m_fontColor" &&
+                            PaintExtractPure.TryTextGradient(l.value, out _, out _, out _, out _)))
+                            renderLimits[g.Key] = new List<RenderNotice> { Note("Linear text gradient reduced to its average color") };
+                    }
 
                     var verifyPool = new Dictionary<Object, SerializedObject>();
                     try
@@ -893,7 +1170,7 @@ namespace F2U
                 lastSuppressed = suppressed;
                 lastReplaces = replaces;
 
-                faultReport = string.Join("\n", new[] { faultReport, DroppedReport(dropped), UnrenderedReport(unrendered) }.Where(x => x != null));
+                faultReport = string.Join("\n", new[] { faultReport, DroppedReport(dropped, resolved) }.Where(x => x != null));
                 if (faultReport.Length == 0) faultReport = null;
 
                 var passWritten = imageWrites + structuralChanges + writtenLeaves.Count + dynamicChanged + cleared;
@@ -907,17 +1184,18 @@ namespace F2U
                 w.Commit();
 
                 if (passWritten == 0) break;
-                totalWritten += passWritten;
+                lastWrites += passWritten;
             }
 
-            if (totalWritten > 0)
+            if (lastWrites > 0)
                 AssetDatabase.SaveAssets();
 
             LastSuppressed = lastSuppressed;
             LastReplaces = lastReplaces;
             SyncDiagnosticsUpdated?.Invoke(LastSuppressed, LastReplaces);
 
-            trace.Mark("sync-end", count: totalWritten);
+            lastSyncIssue = faultReport;
+            trace.Mark("sync-end", count: lastWrites);
             if (faultReport != null) Debug.LogWarning(faultReport);
             onSyncLeaves?.Invoke(leaves);
             return allPassesUsedUndo;
@@ -945,6 +1223,7 @@ namespace F2U
                 .Concat(scratch.Objects.SelectMany(t => targetLeaves.Where(l => placed.Contains(l) && (l.resolution as Land.LandedResolution)?.target == (Object)t)));
             Transform last = null;
             var seenTargets = new HashSet<(Object target, string at)>();
+            var claimedMaterials = new HashSet<string>(targetLeaves.Where(l => l.Property == "m_sharedMaterial").Select(l => l.Unity));
             foreach (var l in order.ToList())
             {
                 var r = l.resolution as Land.LandedResolution;
@@ -956,7 +1235,14 @@ namespace F2U
                 if (r == null || r.typeRule) continue;
                 if (r.Broken)
                 {
-                    if (Land.VisibleFault(l)) dropped.Add((r.fault + (string.IsNullOrEmpty(r.detail) ? "" : ": " + r.detail), l));
+                    if (Land.VisibleFault(l))
+                    {
+                        var gradient = r.fault == LeafFault.Value && l.Property == "m_fontColor" &&
+                            l.value.At("layers").Arr().Any(p => p.At("visible") as bool? != false &&
+                                p.At("type").Str()?.StartsWith("GRADIENT_", StringComparison.Ordinal) == true);
+                        dropped.Add((gradient ? "A text gradient cannot be written to a single font color" :
+                            r.fault + (string.IsNullOrEmpty(r.detail) ? "" : ": " + r.detail), l));
+                    }
                     continue;
                 }
                 if (r.driven)
@@ -994,6 +1280,15 @@ namespace F2U
                 var p = batch.Find(l.Unity, l.Property);
                 if (p == null) { dropped.Add(("no writable property", l)); continue; }
                 preWrite[l] = Apply.Read(p);
+                if (l.Property == "m_fontAsset" && !claimedMaterials.Contains(l.Unity))
+                {
+                    var material = TmpCompanion.DefaultMaterialChange(p, r.value, out var replacement);
+                    if (material != null)
+                    {
+                        dynamicChecks.Add((p.serializedObject.targetObject, material.propertyPath, Apply.Read(material)));
+                        material.objectReferenceValue = replacement;
+                    }
+                }
                 p.serializedObject.CopyFromSerializedProperty(r.value);
                 var targetObject = p.serializedObject.targetObject;
                 var isPrefabMod = op != null ? op.kind == "set-mod" : (targetObject != null && PrefabUtility.IsPartOfPrefabInstance(targetObject));
@@ -1259,17 +1554,25 @@ namespace F2U
             return t;
         }
 
-        async Task<(Dictionary<string, object> answer, string recordsFile, string recordsText)> AskAdd(int doc, string id, string name, string into, bool refresh)
+        async Task<(Dictionary<string, object> answer, string recordsFile, string recordsText)> AskAdd(int doc, string id, string name, string into, bool refresh, string componentRoot = null)
         {
             var docs = w.KernelDocs();
             var docPath = doc >= 0 && doc < docs.Count ? docs[doc] as string : w.CurrentDoc;
             var recordsFile = RoundtripSettings.RecordsFile(docPath);
             var ask = new Dictionary<string, object> { ["doc"] = (double)doc, ["node"] = id, ["into"] = into, ["refresh"] = refresh };
+            if (!string.IsNullOrEmpty(componentRoot))
+            {
+                ask["componentRoot"] = componentRoot;
+            }
             RoundtripWindow.LogGesture("add", ask);
             var answer = Checked(await Kernel.Run("add", reqFactory(ask)));
             if (!answer.At("ok").Flag()) return (null, recordsFile, null);
             var addFaults = FaultReport.Of(answer, "add " + name);
-            if (addFaults != null) Debug.LogWarning(addFaults);
+            if (addFaults != null)
+            {
+                generationWarnings.Add(addFaults);
+                Debug.LogWarning(addFaults);
+            }
             if (answer.At("added").Arr().Count == 0) return (answer, recordsFile, null);
             var records = w.RowsAt(recordsFile);
             var fresh = answer.At("records").Arr().Select(r => r.Arr()).Where(r => r.Count == 4).ToList();
@@ -1278,13 +1581,108 @@ namespace F2U
             return (answer, recordsFile, Workspace.PairsText(records, Workspace.TableOf(w.TextOf(recordsFile))));
         }
 
-        async Task<Dictionary<string, object>> GenerateOne(int doc, string id, string name, List<Object> made, HashSet<string> seen, string folder)
+        /// <summary>
+        /// 先生成画板声明的组件并注册成员绑定，再为画板创建嵌套预制体实例
+        /// </summary>
+        async Task GenerateOne(TreeNode node, List<Object> made, HashSet<string> seen, string folder, int group)
         {
-            var (answer, recordsFile, recordsText) = await AskAdd(doc, id, name, Apply.Holder, made.Count > 0);
-            if (recordsText == null) return answer;
+            var recipe = w.PrefabRule("prefabExports", node.key);
+            foreach (var item in recipe.At("components").Arr())
+            {
+                var key = item.Str();
+                if (string.IsNullOrEmpty(key) || !seen.Add(key))
+                {
+                    continue;
+                }
+                if (w.GeneratedBindings().Any(rows => rows.Any(r => r.Arr()[0].Str() == key)))
+                {
+                    continue;
+                }
+                var fields = w.PrefabRule("prefabComponents", key) as List<object>;
+                if (fields == null)
+                {
+                    throw new InvalidOperationException("Missing prefab component rule: " + key);
+                }
+                await GenerateAsset(null, key, made, folder, group, key, fields);
+            }
+            await GenerateAsset(node.id, recipe.At("name").Str() ?? node.name, made, folder, group);
+        }
+
+        /// <summary>
+        /// 将组件成员和属性映射到本次保存的Unity对象，包含嵌套预制体中的成员
+        /// </summary>
+        static List<object> BindGeneratedComponent(Dictionary<string, object> answer, string componentRoot, List<object> fields,
+            Dictionary<string, GameObject> created, string path)
+        {
+            var members = new Dictionary<string, GameObject>();
+            var rows = new List<object>();
+            foreach (var entry in answer.At("added").Arr())
+            {
+                foreach (var part in new[] { entry }.Concat(entry.At("places").Arr()).Concat(entry.At("members").Arr()))
+                {
+                    var key = part.At("bindingKey").Str();
+                    if (string.IsNullOrEmpty(key) || !created.TryGetValue(part.At("unity").Str(), out var go))
+                    {
+                        continue;
+                    }
+                    var member = PrefabUtility.GetCorrespondingObjectFromSourceAtPath(go, path);
+                    if (member != null)
+                    {
+                        members.Add(key, member);
+                    }
+                }
+                var own = entry.At("bindingKey").Str();
+                if (string.IsNullOrEmpty(own) || !members.TryGetValue(own, out var obj))
+                {
+                    throw new InvalidOperationException("Missing generated prefab member: " + entry.At("key").Str());
+                }
+                rows.Add(new List<object> { own, "", Apply.Gid(obj), "" });
+            }
+            foreach (var field in fields)
+            {
+                var rule = field.Arr();
+                if (!IsRow(rule))
+                {
+                    throw new InvalidOperationException("Invalid prefab component field: " + Json.Write(field));
+                }
+                var relative = rule[0].Str();
+                var key = string.IsNullOrEmpty(relative) ? componentRoot : componentRoot + "/" + relative;
+                var target = members.TryGetValue(key, out var member) ? Apply.GetPartByAddr(member, rule[2].Str()) : null;
+                if (target == null)
+                {
+                    throw new InvalidOperationException("Missing generated prefab target: " + key + " " + rule[2].Str());
+                }
+                if (!rows.Any(r => r.Arr()[0].Str() == key))
+                {
+                    rows.Add(new List<object> { key, "", Apply.Gid(member), "" });
+                }
+                rows.Add(new List<object> { key, rule[1], Apply.Gid(target), rule[3] });
+            }
+            return rows;
+        }
+
+        async Task GenerateAsset(string id, string name, List<Object> made, string folder, int group,
+            string componentRoot = null, List<object> fields = null)
+        {
+            var (answer, recordsFile, recordsText) = await AskAdd(0, id, name, Apply.Holder, made.Count > 0, componentRoot);
+            if (recordsText == null)
+            {
+                if (componentRoot != null)
+                {
+                    throw new InvalidOperationException("Cannot generate prefab component: " + componentRoot);
+                }
+                return;
+            }
+            Dictionary<string, GameObject> created = null;
+            List<object> bindings = null;
+            if (componentRoot != null)
+            {
+                name = answer.At("added").Arr()[0].At("name").Str() ?? name;
+                created = new Dictionary<string, GameObject>();
+            }
 
             var holder = new GameObject(name);
-            var content = Apply.Add(answer, recordsText, holder.transform, out var objects, out var kernels, out var problem);
+            var content = Apply.Add(answer, recordsText, holder.transform, out var objects, out var kernels, out var problem, created: created);
             if (content == null || objects.Count == 0)
             {
                 Object.DestroyImmediate(holder);
@@ -1321,6 +1719,10 @@ namespace F2U
                     throw new InvalidOperationException("Failed to save prefab asset at " + path);
                 Undo.RegisterCreatedObjectUndo(asset, "Figma Unity Roundtrip Generate");
                 content = Apply.ToAsset(content, places, path);
+                if (componentRoot != null)
+                {
+                    bindings = BindGeneratedComponent(answer, componentRoot, fields, created, path);
+                }
             }
             finally
             {
@@ -1333,7 +1735,17 @@ namespace F2U
             files.Add(path);
             w.Change("Figma Unity Roundtrip Generate", recordsFile, content, assets: files);
             made.Add(asset);
-            return answer;
+            if (componentRoot != null)
+            {
+                await Sync(group, true, componentRoot: componentRoot);
+                var table = Workspace.TableOf(w.TextOf(recordsFile));
+                var generated = table.At("prefabBindings") as Dictionary<string, object> ?? new Dictionary<string, object>();
+                generated[componentRoot] = bindings;
+                table["prefabBindings"] = generated;
+                var temporary = new HashSet<string>(answer.At("records").Arr().Select(r => r.Arr()[0].Str()));
+                var records = Workspace.RowsOf(table).Where(r => !temporary.Contains(r[0].Str()));
+                w.Change("Figma Unity Roundtrip Bind Component", recordsFile, Workspace.PairsText(records, table));
+            }
         }
 
         static Task EnsureTmp()

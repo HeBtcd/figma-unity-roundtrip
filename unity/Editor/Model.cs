@@ -137,15 +137,38 @@ namespace F2U
     class SuppressedEntry
     {
         public string kind, source, attr, target, tattr, by, reason;
-        public int rank, winnerRank;
+        public string rank, winnerRank;
+
+        // The core compares name specificity first, then rule table order.
+        // Display both in the same one-based order as the editor.
+        static string Priority(object value)
+        {
+            if (value is List<object> p && p.Count == 2 && p[0] is double && p[1] is double)
+                return $"match {p[0].Int() + 1}, table {p[1].Int() + 1}";
+            return value is double ? $"rank {value.Int()}" : null;
+        }
+
+        public string Explanation
+        {
+            get
+            {
+                if (!string.IsNullOrEmpty(reason)) return reason;
+                if (kind == "shadowed")
+                {
+                    var winner = string.IsNullOrEmpty(by) ? "Higher priority rule" : by;
+                    return rank != null && winnerRank != null
+                        ? $"{winner} ({winnerRank}) takes precedence over {rank}"
+                        : $"{winner} takes precedence";
+                }
+                if (kind == "inherited") return "Inherited from the source component";
+                return string.IsNullOrEmpty(by) ? kind : "by " + by;
+            }
+        }
 
         public static SuppressedEntry Read(object v)
         {
             if (!(v is Dictionary<string, object>)) return null;
             var byVal = v.At("by");
-            string byStr = byVal as string;
-            if (byStr == null && byVal is List<object> byList)
-                byStr = string.Join(", ", byList.Select(x => x is string s ? s : Json.Write(x)));
             return new SuppressedEntry
             {
                 kind = v.At("kind").Str(),
@@ -153,10 +176,10 @@ namespace F2U
                 attr = v.At("attr").Str(),
                 target = v.At("target").Str(),
                 tattr = v.At("tattr").Str(),
-                by = byStr,
+                by = Leaf.Sources(byVal),
                 reason = v.At("reason").Str(),
-                rank = v.At("rank").Int(),
-                winnerRank = v.At("winnerRank").Int(),
+                rank = Priority(v.At("rank")),
+                winnerRank = Priority(v.At("winnerRank")),
             };
         }
     }
@@ -206,9 +229,39 @@ namespace F2U
         }
     }
 
+    sealed class RenderNotice
+    {
+        public string layer, context, source, target, reason, root;
+        public int asset;
+        public string Raw => layer + " (" + target + ")  " + reason;
+        public string Topic
+        {
+            get
+            {
+                // Group by the property a designer can inspect. Keep the
+                // complete diagnostic and target identity for each example.
+                var s = reason ?? "";
+                bool Is(string prefix) => s.StartsWith(prefix, StringComparison.Ordinal);
+                if (Is("effects[")) return "Effects";
+                if (Is("stroke") || Is("dashPattern") || Is("border weights")) return "Strokes";
+                if (Is("fillPaints[") || Is("Multiple image fills")) return "Fills";
+                if (Is("mask geometry")) return "Masks";
+                if (Is("Linear text gradient")) return "Text gradients";
+                if (Is("fillGeometry") || Is("mixed windingRule") || Is("booleanOperation")) return "Vector paths";
+                return s;
+            }
+        }
+        public static string Block(IEnumerable<RenderNotice> rows)
+        {
+            var lines = rows.Select(r => r.Raw).Distinct().ToList();
+            return lines.Count == 0 ? "" : "\n\nRendering limits (non-blocking)\n" + string.Join("\n", lines);
+        }
+    }
+
     class TargetOp
     {
         public string kind;
+        public bool composite;
         public string seed, key, name, parent, after, unity, template;
         public string target, from, to, toAssetGuid;
         public int siblingIndex;
@@ -225,6 +278,7 @@ namespace F2U
             return new TargetOp
             {
                 kind = v.At("kind").Str(),
+                composite = v.At("composite").Flag(),
                 seed = v.At("seed").Str(),
                 key = v.At("key").Str(),
                 name = v.At("name").Str(),
@@ -267,14 +321,28 @@ namespace F2U
         public Sketch sketch;
     }
 
+    class DesignPage
+    {
+        public string id, name;
+        public List<string> roots;
+    }
+
     class Doc
     {
-        public string source, name, id;
+        public string source, name, id, assetDir;
+        public List<DesignPage> pages = new List<DesignPage>();
         public List<Frame> frames = new List<Frame>();
 
         public static Doc Read(object v) => new Doc
         {
             source = v.At("source").Str(),
+            assetDir = v.At("assetDir").Str(),
+            pages = v.At("pages").Arr().ConvertAll(p => new DesignPage
+            {
+                id = p.At("id").Str(),
+                name = p.At("name").Str(),
+                roots = p.At("roots").Arr().ConvertAll(r => r.Str()),
+            }),
             name = v.At("name").Str(),
             id = v.At("id").Str(),
             frames = v.At("frames").Arr().ConvertAll(f => new Frame
@@ -288,7 +356,7 @@ namespace F2U
 
     class TreeNode
     {
-        public string id, key, name, type, parent, state, unity, frame, skip, role;
+        public string id, key, name, type, parent, state, unity, frame, skip, role, characters;
         public string pass, corrKind;
         public SwapInfo swap;
         public bool isInternal;
@@ -296,18 +364,27 @@ namespace F2U
         public List<object> pair;
         public int depth;
         public bool visible = true;
+        public List<string> assetKeys = new List<string>();
         public bool inComponent;
         public bool inPairedComponent;
         public float x, y, w, h;
         public List<string> names = new List<string>();
         public List<string> scopes = new List<string>();
+        public List<(string kind, string label)> scopeLabels = new List<(string, string)>();
         public List<string> reaches = new List<string>();
         public List<TreeNode> children = new List<TreeNode>();
+        public string pageId;
+        public Sketch localSketch;
 
-        public static List<TreeNode> ReadAll(object answer)
+        public static List<TreeNode> ReadAll(object answer, Doc doc = null)
         {
             var all = new List<TreeNode>();
             var byId = new Dictionary<string, TreeNode>();
+            var pages = new Dictionary<string, string>();
+            if (doc != null)
+                foreach (var page in doc.pages)
+                    foreach (var root in page.roots)
+                        if (!string.IsNullOrEmpty(root)) pages[root] = page.id;
             foreach (var v in answer.At("nodes").Arr())
             {
                 var rect = v.At("rect").Arr();
@@ -316,6 +393,8 @@ namespace F2U
                     id = v.At("id").Str(),
                     key = v.At("key").Str(),
                     name = v.At("name").Str(),
+                    assetKeys = v.At("assetKeys").Arr().ConvertAll(x => x.Str()),
+                    characters = v.At("characters").Str(),
                     type = v.At("type").Str(),
                     parent = v.At("parent").Str(),
                     unity = v.At("unity").Str(),
@@ -337,6 +416,7 @@ namespace F2U
                     h = rect.Count > 3 ? (float)rect[3].Num() : 0,
                     names = v.At("names").Arr().ConvertAll(x => x.At("key").Str()),
                     scopes = v.At("names").Arr().ConvertAll(x => x.At("at").Str()),
+                    scopeLabels = v.At("names").Arr().ConvertAll(x => (x.At("kind").Str(), x.At("label").Str())),
                     reaches = v.At("names").Arr().ConvertAll(x => x.At("reach").Str()),
                 };
                 n.state = n.unity != null ? "paired" : "unpaired";
@@ -352,11 +432,28 @@ namespace F2U
                     n.inPairedComponent = p.inPairedComponent || (p.inComponent && p.state == "paired");
                 }
             }
+            // Sections organize canvases. Fit the actual screen to the viewport
+            // and keep hit testing in the same coordinates as the screen.
             foreach (var n in all)
             {
-                var top = n;
-                while (top.parent != null && byId.TryGetValue(top.parent, out var p)) top = p;
-                n.frame = top.id;
+                if (n.parent != null && byId.TryGetValue(n.parent, out var p))
+                {
+                    n.pageId = p.pageId;
+                    n.frame = p.type == "SECTION" && n.type == "FRAME" ? n.id : p.frame;
+                }
+                else
+                {
+                    pages.TryGetValue(n.id, out n.pageId);
+                    n.frame = n.id;
+                }
+            }
+            for (var i = all.Count - 1; i >= 0; --i)
+            {
+                var n = all[i];
+                if (n.frame == null || !byId.TryGetValue(n.frame, out var top) || top.parent == null) continue;
+                top.localSketch ??= new Sketch { w = top.w, h = top.h };
+                n.x -= top.x;
+                n.y -= top.y;
             }
             return all;
         }
@@ -401,6 +498,7 @@ namespace F2U
             {
                 pair = new List<object> { p.At("key"), f.At("path"), p.At("unity"), p.At("property") },
                 declared = p.At("declared") as List<object>,
+                contributors = Leaf.Sources(p.At("contributors")),
                 value = p.At("value"),
                 clear = p.At("clear").Flag(),
             }),
@@ -426,6 +524,14 @@ namespace F2U
     class Leaf
     {
         public List<object> pair, declared;
+        public string contributors;
+
+        public static string Sources(object value)
+        {
+            if (!(value is List<object> sources)) return value as string;
+            return string.Join(", ", sources.Select(x =>
+                x is List<object> pair && pair.Count == 2 ? $"{pair[0]} · {pair[1]}" : x as string ?? Json.Write(x)));
+        }
         public string at;
         public object value;
         public FrameBox frame;
@@ -441,6 +547,7 @@ namespace F2U
         {
             pair = v.At("pair").Arr(),
             declared = v.At("declared") as List<object>,
+            contributors = Sources(v.At("contributors")),
             at = v.At("at").Str(),
             value = v.At("value"),
             box = v.At("box") as List<object>,
@@ -537,9 +644,44 @@ namespace F2U
             ["sealed"] = "inside a bound prefab; absorbed by the prefab's own implementation",
         };
 
+        // Unplaced dependency definitions are expected. Leave them in the
+        // raw ledger and keep actual instances and unresolved assets visible.
+        static List<object> Actionable(List<object> faults) =>
+            faults.Where(f => f.At("kind").Str() != "unplaced" || !f.At("templateOnly").Flag()).ToList();
+
         public static string Of(Dictionary<string, object> answer, string command)
+            => Describe(Actionable(answer.At("faults").Arr()), command);
+
+        // Generation ends with a real document-wide sync. Split the final
+        // report for the operator without filtering the plan or its ledger.
+        public static string Generation(Dictionary<string, object> answer, out string other, out List<object> fonts)
         {
-            var faults = answer.At("faults").Arr();
+            other = null;
+            fonts = new List<object>();
+            var report = answer.At("generationReport");
+            if (!(report.At("local") is List<object> local) || !(report.At("outside") is List<object> outside)
+                || local.Count + outside.Count != answer.At("faults").Arr().Count)
+                return Of(answer, "sync");
+            local = Actionable(local);
+            outside = Actionable(outside);
+            var writes = report.At("outsideWrites").Int();
+            if (writes != 0 || outside.Count != 0)
+            {
+                other = "Elsewhere in the document";
+                if (writes != 0) other += $" ({writes} planned writes)";
+                if (outside.Count != 0) other += "\n" + Describe(outside, "sync");
+            }
+            fonts = report.At("fonts").Arr();
+            if (fonts.Count == 0) return Describe(local, "sync");
+            var heading = fonts.Count == 1 ? "1 font needs mapping" : $"{fonts.Count} fonts need mapping";
+            var additional = local.Count - fonts.Sum(f => f.At("count").Int());
+            if (additional > 0) heading += $" and {additional} other issues";
+            var list = fonts.Select(f => f.At("family").Str() + " / " + f.At("style").Str() + "  ×" + f.At("count").Int());
+            return heading + "\n" + string.Join("\n", list) + "\n" + Describe(local, "sync");
+        }
+
+        static string Describe(List<object> faults, string command)
+        {
             if (faults.Count == 0) return null;
             var groups = faults.GroupBy(x => x.At("kind").Str() ?? "?").OrderByDescending(g => g.Count()).ThenBy(g => g.Key);
             var lines = groups.Select(g =>

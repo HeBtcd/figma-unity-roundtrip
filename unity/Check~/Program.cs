@@ -80,6 +80,7 @@ namespace F2U
             public void SetNumber(double v) => V = v;
             public void SetBool(bool v) => V = v;
             public void SetString(string v) => V = v;
+            public bool SetReference(object v) { V = v; return v == null || v is Dictionary<string, object>; }
             public void SetMember(int i) => V = N[i];
             public void SetColor(double r, double g, double b, double a) => V = new Dictionary<string, object> { ["r"] = r, ["g"] = g, ["b"] = b, ["a"] = a };
             public void SetVector(double[] c) { var d = new Dictionary<string, object>(); for (var i = 0; i < c.Length; i++) d[N[i]] = c[i]; V = d; }
@@ -182,6 +183,8 @@ namespace F2U
             CheckJson(check);
             CheckVectorAndEffects(check);
             CheckGradientSplit(check);
+            CheckOverlappingFill(check);
+            CheckSurfaceImage(check);
             CheckTmpAndArgs(check);
             CheckGidsAndFold(check);
             Console.WriteLine("PureFixLaws: Json, VectorMath, EffectMath, GradientMesh, TmpRichText, KernelArgs, Gids, EditorFold verified");
@@ -222,6 +225,31 @@ namespace F2U
             check(threwCtrl, "Json.Parse must reject unescaped control chars");
         }
 
+        static void CheckSurfaceImage(Action<bool, string> check)
+        {
+            var image = Json.Parse("{\"type\":\"IMAGE\",\"image\":{\"hash\":\"a\"},\"sprite\":{\"guid\":\"asset\",\"$ref\":\"21300000\"}}");
+            var hidden = Json.Parse("{\"type\":\"IMAGE\",\"image\":{\"hash\":\"b\"},\"visible\":false}");
+            var gradient = Json.Parse("{\"type\":\"GRADIENT_LINEAR\"}");
+            var layers = new List<object> { gradient, hidden, image };
+            var paints = new Dictionary<string, object> { ["layers"] = layers };
+            check(PaintExtractPure.TryGetSurfaceImage(paints, out var hash, out var sprite) &&
+                hash == "a" && sprite == image.At("sprite"), "Surface must use the visible image reference alongside other paints");
+            layers.Remove(image);
+            check(PaintExtractPure.TryGetSurfaceImage(paints, out hash, out sprite) && hash == null && sprite == null,
+                "Replacing an image with a gradient and a hidden image must clear the texture");
+            layers.Clear();
+            check(PaintExtractPure.TryGetSurfaceImage(paints, out hash, out sprite) && hash == null && sprite == null,
+                "An empty fill must clear the texture");
+            layers.Add(Json.Parse("{\"type\":\"IMAGE\",\"imageHash\":\"b\"}"));
+            check(PaintExtractPure.TryGetSurfaceImage(paints, out hash, out sprite) && hash == "b" && sprite == null,
+                "A missing sprite must retain its image identity for diagnostics");
+            layers.Add(image);
+            check(!PaintExtractPure.TryGetSurfaceImage(paints, out _, out _),
+                "A single surface cannot select a texture from two different visible images");
+            check(!PaintExtractPure.TryGetSurfaceImage(null, out _, out _),
+                "A malformed paint payload must not clear the sprite");
+        }
+
         static void CheckVectorAndEffects(Action<bool, string> check)
         {
             var ml4 = FigmaVectorMath.MiterLimitFromAngle(2.0 * Math.Asin(0.25) * 180.0 / Math.PI);
@@ -239,6 +267,27 @@ namespace F2U
             check(FigmaEffectMath.TrySpreadRect(0, 0, 10, 10, -2, out var sx0, out var sy0, out var sx1, out var sy1)
                 && sx0 == 2 && sy0 == 2 && sx1 == 8 && sy1 == 8,
                 "TrySpreadRect must shrink rect cleanly");
+        }
+
+        static void CheckOverlappingFill(Action<bool, string> check)
+        {
+            double Area(bool evenOdd, params double[][] paths)
+            {
+                if (!FigmaVectorMath.TryOverlappingFill(new List<double[]>(paths), evenOdd, out var v, out var t)) return -1;
+                var sum = 0.0;
+                for (int i = 0; i < t.Length; i += 3)
+                {
+                    int a = 2*t[i], b = 2*t[i+1], c = 2*t[i+2];
+                    sum += Math.Abs((v[b]-v[a])*(v[c+1]-v[a+1]) - (v[b+1]-v[a+1])*(v[c]-v[a])) / 2;
+                }
+                return sum;
+            }
+            var a = new double[]{ 0,0, 8,0, 8,8, 0,8 };
+            var b = new double[]{ 4,0, 12,0, 12,8, 4,8 };
+            check(Area(false, a,b) == 96 && Area(true, a,b) == 64, "overlapping rectangles honor winding");
+            check(Area(false, new double[]{0,0,12,0,12,3,0,3}, new double[]{0,62,12,62,12,65,0,65},
+                new double[]{4,63,4,1,12,1,12,63}) == 544, "joined bracket fill");
+            check(Area(true, new double[]{0,0,8,8,0,8,8,0}) == 32, "interior crossing splits a band");
         }
 
         static void CheckGradientSplit(Action<bool, string> check)
@@ -260,6 +309,23 @@ namespace F2U
 
         static void CheckTmpAndArgs(Action<bool, string> check)
         {
+            var deps = (Dictionary<string, object>)Json.Parse("{\"faults\":[{\"kind\":\"unplaced\",\"templateOnly\":true,\"source\":\"master:icon\"}]}");
+            check(FaultReport.Of(deps, "sync") == null, "unplaced definition needs no placement");
+            deps.At("faults").Arr().Add(Json.Parse("{\"kind\":\"unplaced\",\"source\":\"master:real\"}"));
+            check(FaultReport.Of(deps, "sync")?.Contains("master:real") == true, "real unplaced objects still warn regardless of name");
+            var covered = Json.Parse("{\"layers\":[{\"type\":\"SOLID\"},{\"type\":\"GRADIENT_LINEAR\",\"gradientStops\":[{\"position\":0,\"color\":{\"g\":1,\"a\":1}}]}]}");
+            check(PaintExtractPure.TryTextGradient(covered, out _, out var green, out _, out _)
+                && green == 1, "opaque top gradient hides lower fills");
+            var translucent = Json.Parse("{\"layers\":[{\"type\":\"SOLID\"},{\"type\":\"GRADIENT_LINEAR\",\"gradientStops\":[{\"position\":0,\"color\":{\"a\":0.6}}]}]}");
+            check(!PaintExtractPure.TryTextGradient(translucent, out _, out _, out _, out _),
+                "transparent top gradient must not erase lower fills");
+            var ramp = Json.Parse("{\"layers\":[{\"type\":\"GRADIENT_LINEAR\",\"opacity\":0.6,\"gradientStops\":[{\"position\":0.2,\"color\":{\"r\":1}},{\"position\":0.8,\"color\":{\"b\":1}}]}]}");
+            check(PaintExtractPure.TryTextGradient(ramp, out var red, out _, out var blue, out var alpha)
+                && Math.Abs(red-0.5) < 1e-6 && Math.Abs(blue-0.5) < 1e-6 && Math.Abs(alpha-0.6) < 1e-6,
+                "text ramp integral includes both clamped ends");
+            var styleRef = Json.Parse("{\"textStyleId\":\"S:1\",\"fillStyleId\":\"S:2\",\"fontSize\":24}");
+            check(TmpRichText.TryBuildTags(styleRef, out var opening, out _) && opening == "<size=24>",
+                "style references do not suppress resolved text runs");
             var payload = Json.Parse("{\"characters\":\"a<b c d\",\"runs\":[{\"start\":4,\"end\":5,\"style\":{\"fontSize\":24.0}},{\"start\":6,\"end\":7,\"style\":{\"fontWeight\":700.0}}]}");
             var formatted = TmpRichText.Format("text.figma", payload, out var unsupported);
             check(!unsupported && formatted == "a<noparse><</noparse>b <size=24>c</size> <b>d</b>",
@@ -335,6 +401,18 @@ namespace F2U
 
         static void CheckTreeAndFields(Action<bool, string> check)
         {
+            var pages = Doc.Read(Json.Parse(@"{""pages"":[{""id"":""p"",""name"":""Work"",""roots"":[""s""]}]}"));
+            var preview = TreeNode.ReadAll(Json.Parse(@"{""nodes"":[
+                {""id"":""s"",""type"":""SECTION"",""rect"":[0,0,900,600]},
+                {""id"":""t"",""parent"":""s"",""type"":""SECTION"",""rect"":[10,12,700,400]},
+                {""id"":""f"",""parent"":""t"",""type"":""FRAME"",""rect"":[45,80,300,250]},
+                {""id"":""g"",""parent"":""f"",""type"":""FRAME"",""rect"":[49,88,250,200]},
+                {""id"":""l"",""parent"":""g"",""type"":""TEXT"",""rect"":[51,92,9,10]}
+            ]}"), pages);
+            check(preview[4].pageId == "p" && preview[4].frame == "f", "nested layer inherits page and screen");
+            check(preview[2].x == 0 && preview[2].localSketch.w == 300 && preview[4].x == 6 && preview[4].y == 12,
+                "screen and hit rectangles share the same local origin");
+            check(preview[2].parent == "t" && preview[1].children[0] == preview[2], "framing leaves structure intact");
             var treeJson = Json.Parse("{\"nodes\":[{\"id\":\"1:0\",\"key\":\"D;1:0\",\"name\":\"Root\",\"type\":\"FRAME\",\"parent\":null,\"unity\":\"GlobalObjectId_V1-2-a-1-0\",\"skip\":null,\"pass\":\"D;1:0\",\"corrKind\":\"rule\",\"swap\":{\"from\":\"compA\",\"to\":\"compB\",\"toAssetGuid\":\"0123456789abcdef0123456789abcdef\",\"owned\":true,\"keepCount\":3,\"dropCount\":1},\"internal\":true,\"overrideCount\":4,\"faultCount\":2,\"suppressedCount\":5,\"depth\":0,\"visible\":true,\"rect\":[0,0,100,50],\"names\":[]}]}");
             var nodes = TreeNode.ReadAll(treeJson);
             check(nodes.Count == 1, "tree node count");
@@ -352,6 +430,15 @@ namespace F2U
 
         static void CheckTargetOpsAndDiagnostics(Action<bool, string> check)
         {
+            var effects = new RenderNotice { layer = "Icon", target = "G1", reason = "effects[0].radius 3" };
+            var second = new RenderNotice { layer = "Icon", target = "G2", reason = "effects[1].radius 2" };
+            var stroke = new RenderNotice { layer = "Icon", target = "G1", reason = "strokeAlign INSIDE" };
+            var report = RenderNotice.Block(new[] { effects, second, stroke, effects });
+            check(effects.Topic == second.Topic && effects.Topic != stroke.Topic &&
+                report.Contains(effects.Raw) && report.Contains(second.Raw) && report.Contains(stroke.Raw) &&
+                report.IndexOf(effects.Raw, StringComparison.Ordinal) == report.LastIndexOf(effects.Raw, StringComparison.Ordinal),
+                "render report groups repeated properties and retains distinct layer IDs");
+            check(RenderNotice.Block(Array.Empty<RenderNotice>()) == "", "no render notices");
             var opsJson = Json.Parse("{\"ops\":["
                 + "{\"kind\":\"create-go\",\"seed\":\"D;1:1\",\"key\":\"D;1:1\",\"name\":\"Card\",\"parent\":\"P\",\"unity\":\"U1\",\"components\":[\"type:builtin:UnityEngine.Animator\"]},"
                 + "{\"kind\":\"instantiate-prefab\",\"seed\":\"D;1:2\",\"key\":\"D;1:2\",\"name\":\"Btn\",\"parent\":\"U1\",\"unity\":\"U2\",\"template\":\"0123456789abcdef0123456789abcdef\",\"places\":[]},"

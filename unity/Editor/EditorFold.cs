@@ -118,7 +118,7 @@ namespace F2U
             !string.IsNullOrEmpty(SelectedNodeId) && ById.TryGetValue(SelectedNodeId, out var n) ? n : null;
 
         public bool CanGenerate =>
-            SelectedNode != null && string.IsNullOrEmpty(SelectedNode.unity) && SelectedNode.state != "paired" && SelectedNode.skip == null;
+            SelectedNode != null && string.IsNullOrEmpty(SelectedNode.unity) && SelectedNode.state != "paired" && SelectedNode.skip == null && SelectedNode.pass == null;
 
         public PagerEntry CurrentPagerItem =>
             PagerIndex >= 0 && PagerIndex < PagerItems.Count ? PagerItems[PagerIndex] : null;
@@ -152,7 +152,7 @@ namespace F2U
             switch (cmd.Kind)
             {
                 case EditorCmdKind.DocOpened:
-                    return ResetDoc(nextTick, cmd.DocPath, s.KeyStates);
+                    return ResetDoc(nextTick, cmd.DocPath, EmptyKeyFaults);
                 case EditorCmdKind.DocClosed:
                     return ResetDoc(nextTick, null, EmptyKeyFaults);
                 case EditorCmdKind.StatusLoaded:
@@ -195,9 +195,12 @@ namespace F2U
                     if (string.IsNullOrEmpty(cmd.NodeId))
                     {
                         n.SelectedNodeId = null;
-                        if (cmd.JumpRight) n.UserBrowsingTarget = false;
-                        n.ActiveTargetKey = null;
-                        n.ActiveHostAssetPath = null;
+                        if (cmd.JumpRight || !s.UserBrowsingTarget)
+                        {
+                            n.UserBrowsingTarget = false;
+                            n.ActiveTargetKey = null;
+                            n.ActiveHostAssetPath = null;
+                        }
                         return n;
                     }
                     n.SelectedNodeId = cmd.NodeId;

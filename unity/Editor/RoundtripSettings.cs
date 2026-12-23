@@ -392,6 +392,10 @@ namespace F2U
             return SanitizeFileToken(name, "figma");
         }
 
+        // The document rule survives switching the active write target to a shared table.
+        public static string DocumentRule(string docPath) => string.IsNullOrEmpty(docPath)
+            ? null : instance.bindings + "/" + DocIdentityKey(docPath) + ".json";
+
         public static string WriteTargetOf(string docPath)
         {
             if (string.IsNullOrEmpty(docPath)) return null;
@@ -399,7 +403,7 @@ namespace F2U
                 && instance.writeTarget.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase)
                 && instance.tables.Any(r => SamePath(r, instance.writeTarget)))
                 return instance.writeTarget;
-            return instance.bindings + "/" + DocIdentityKey(docPath) + ".json";
+            return DocumentRule(docPath);
         }
 
         public static void MigrateLegacyDocFilesIfNeeded(string docPath)
@@ -411,7 +415,7 @@ namespace F2U
                 return;
 
             var legacyRule = instance.bindings + "/" + legacy + ".json";
-            var newWriteTarget = WriteTargetOf(docPath);
+            var newWriteTarget = DocumentRule(docPath);
             CopyIfMissing(legacyRule, newWriteTarget);
             CopyIfMissing(instance.records + "/" + legacy + ".json", RecordsFile(docPath));
 
@@ -466,8 +470,8 @@ namespace F2U
                 if (list.Any(x => SamePath(x, p))) return;
                 list.Add(p);
             }
-            var docRule = instance.bindings + "/" + DocIdentityKey(docPath) + ".json";
-            if (File.Exists(docRule)) AddIf(docRule);
+            // Presence is checked by Workspace, including new, unsaved rules.
+            AddIf(DocumentRule(docPath));
             foreach (var t in instance.tables) AddIf(t);
             return list;
         }
@@ -493,7 +497,7 @@ namespace F2U
         }
 
         public static bool IsRecords(string path) =>
-            path != null && path.Replace('\\', '/').StartsWith(instance.records + "/");
+            path != null && path.Replace('\\', '/').StartsWith(instance.records.TrimEnd('/', '\\') + "/", StringComparison.OrdinalIgnoreCase);
 
         public static string RecordsFile(string docPath)
         {

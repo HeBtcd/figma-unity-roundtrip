@@ -287,6 +287,7 @@ namespace F2U
                     {
                         var nextEpoch = Interlocked.Increment(ref monotonicEpoch);
                         var didChange = BuildDidChangePayload(ws, nextEpoch, reqRefresh, invalidated);
+                        if (reqRefresh && (command == "sync" || command == "add")) didChange["verifyExports"] = true;
                         didChangeJson = Json.Write(didChange);
                         session.MarkWorkspaceSynced(wsVersion, curDoc, nextEpoch);
                         if (reqRefresh) payload.Remove("refresh");
@@ -469,6 +470,13 @@ namespace F2U
                 var args = string.IsNullOrEmpty(adapter)
                     ? KernelArgs.Join(cli, "--serve")
                     : KernelArgs.Join(cli, "--serve", "--adapter", adapter);
+                // Resolved instances and reconciliation can exceed V8's default
+                // heap on full design files. This is a ceiling, not a reservation.
+                // Keep explicit Node settings and leave small machines alone.
+                var nodeOptions = Environment.GetEnvironmentVariable("NODE_OPTIONS") ?? "";
+                var heapMb = Math.Min(10240, UnityEngine.SystemInfo.systemMemorySize / 3);
+                if (heapMb > 4096 && !nodeOptions.Replace('_', '-').Contains("--max-old-space-size"))
+                    args = "--max-old-space-size=" + heapMb + " " + args;
                 try
                 {
                     var p = Process.Start(new ProcessStartInfo

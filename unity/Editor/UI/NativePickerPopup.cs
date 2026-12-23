@@ -38,31 +38,48 @@ namespace F2U
 
         public void Close()
         {
-            veil?.RemoveFromHierarchy();
+            var old = veil;
             veil = null;
+            old?.RemoveFromHierarchy();
         }
 
-        public void Show(Vector2 worldAnchor, IReadOnlyList<Entry> entries, Action<Entry> onPick, Func<string, Entry?> customEntryBuilder = null)
+        public void Show(Vector2 worldAnchor, IReadOnlyList<Entry> entries, Action<Entry> onPick, Func<string, Entry?> customEntryBuilder = null, string caption = null, VisualElement options = null)
         {
             Close();
             if (root == null) return;
 
-            veil = new VisualElement { focusable = true };
+            var current = veil = new VisualElement { focusable = true, name = "f2u-picker-veil" };
             veil.AddToClassList("f2u-veil");
             veil.RegisterCallback<PointerDownEvent>(e =>
             {
                 if (e.target == veil) Close();
             });
-            veil.RegisterCallback<DetachFromPanelEvent>(_ => { if (veil != null) Close(); });
+            veil.RegisterCallback<DetachFromPanelEvent>(_ => { if (veil == current) Close(); });
 
             var box = new VisualElement { name = "f2u-picker-box" };
             box.AddToClassList("f2u-popup");
             var minW = Mathf.Max(180f, EditorGUIUtility.singleLineHeight * 12f);
-            box.style.minWidth = minW;
+            box.style.minWidth = Mathf.Min(minW, root.contentRect.width * 0.8f);
+            box.style.width = Mathf.Min(Mathf.Max(minW, EditorGUIUtility.singleLineHeight * 28f), root.contentRect.width - 8f);
+            if (!string.IsNullOrEmpty(caption))
+            {
+                var heading = new Label(caption) { tooltip = caption };
+                heading.AddToClassList("f2u-name");
+                heading.style.unityFontStyleAndWeight = FontStyle.Bold;
+                heading.style.marginLeft = 4;
+                heading.style.marginBottom = 3;
+                box.Add(heading);
+            }
 
+            if (options != null) box.Add(options);
             var search = new ToolbarSearchField { name = "f2u-picker-search" };
             search.AddToClassList("f2u-search");
             search.style.flexGrow = 0f;
+            // The toolbar's horizontal flex basis would collapse the search
+            // field in this vertical popup, clipping a single matching row.
+            search.style.flexBasis = StyleKeyword.Auto;
+            search.style.flexShrink = 0f;
+            search.style.height = NativeUi.RowHeight;
             box.Add(search);
 
             var filtered = entries.ToList();
@@ -78,14 +95,22 @@ namespace F2U
                     var img = NativeUi.TextureIcon(null);
                     var title = new Label();
                     title.AddToClassList("f2u-name");
+                    title.style.maxWidth = Length.Percent(72);
+                    title.style.flexShrink = 0;
                     var sub = new Label();
                     sub.AddToClassList("f2u-muted");
                     row.Add(img);
                     row.Add(title);
                     row.Add(sub);
+                    object pressed = null;
+                    row.RegisterCallback<PointerDownEvent>(e => pressed = e.button == 0 ? row.userData : null, TrickleDown.TrickleDown);
+                    row.RegisterCallback<PointerCancelEvent>(_ => pressed = null);
                     row.RegisterCallback<PointerUpEvent>(e =>
                     {
-                        if (e.button == 0 && row.userData is Entry picked)
+                        var original = pressed;
+                        pressed = null;
+                        if (current == veil && e.button == 0 && original != null
+                            && ReferenceEquals(original, row.userData) && row.userData is Entry picked)
                         {
                             Close();
                             onPick?.Invoke(picked);
@@ -107,7 +132,12 @@ namespace F2U
                 },
             };
             list.AddToClassList("f2u-scroll");
+            list.style.flexGrow = 0f;
+            list.style.minHeight = NativeUi.RowHeight + 4f;
             box.Add(list);
+            var empty = new Label { name = "f2u-picker-empty" };
+            empty.AddToClassList("f2u-detail");
+            box.Add(empty);
 
             void ApplyFilter(string q)
             {
@@ -129,8 +159,15 @@ namespace F2U
                 }
                 var estRows = Mathf.Clamp(filtered.Count, 1, 14);
                 list.style.height = estRows * NativeUi.RowHeight + 4f;
+                empty.text = entries.Count == 0 ? "No matching assets available" : "No results for this search";
+                empty.style.display = filtered.Count == 0 ? DisplayStyle.Flex : DisplayStyle.None;
+                list.style.display = filtered.Count > 0 ? DisplayStyle.Flex : DisplayStyle.None;
                 list.RefreshItems();
-                if (filtered.Count > 0) list.SetSelectionWithoutNotify(new[] { 0 });
+                if (filtered.Count > 0)
+                {
+                    list.SetSelectionWithoutNotify(new[] { 0 });
+                    list.ScrollToItem(0);
+                }
                 else list.ClearSelection();
             }
 
@@ -174,6 +211,7 @@ namespace F2U
             box.style.top = local.y;
             box.RegisterCallback<GeometryChangedEvent>(_ =>
             {
+                if (veil != current) return;
                 var r = root.contentRect;
                 var bw = box.layout.width;
                 var bh = box.layout.height;
@@ -183,7 +221,7 @@ namespace F2U
             });
 
             root.Add(veil);
-            search.schedule.Execute(() => search.Focus());
+            search.schedule.Execute(() => { if (veil == current) (search.Q("unity-text-input") ?? (VisualElement)search).Focus(); });
         }
     }
 }

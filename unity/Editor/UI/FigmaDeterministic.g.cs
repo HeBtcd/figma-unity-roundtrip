@@ -42,7 +42,12 @@ namespace F2U
 
         public static bool TryGet(string type, out CompiledPath[] paths)
         {
-            if (!string.IsNullOrEmpty(type) && Table.TryGetValue(type, out paths)) return true;
+            if (!string.IsNullOrEmpty(type))
+            {
+                if (Table.TryGetValue(type, out paths)) return true;
+                if (type == "REGULAR_POLYGON" && Table.TryGetValue("POLYGON", out paths)) return true;
+                if (type == "ROUNDED_RECTANGLE" && Table.TryGetValue("RECTANGLE", out paths)) return true;
+            }
             paths = null;
             return false;
         }

@@ -2,7 +2,8 @@
   "name": "F2U.Editor",
   "rootNamespace": "F2U",
   "references": [
-    "F2U.Runtime"
+    "F2U.Runtime",
+    "UnityEngine.UI"
   ],
   "includePlatforms": [
     "Editor"

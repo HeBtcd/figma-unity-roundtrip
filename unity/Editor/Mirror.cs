@@ -4,7 +4,7 @@ using System.Globalization;
 
 namespace F2U
 {
-    enum MirrorShape { Number, Integer, Bool, String, Enum, Color, Vector, List, Struct, Other }
+    enum MirrorShape { Number, Integer, Bool, String, Enum, Color, Vector, List, Struct, Reference, Other }
 
     interface IMirrorSlot
     {
@@ -19,6 +19,7 @@ namespace F2U
         void SetMember(int index);
         void SetColor(double r, double g, double b, double a);
         void SetVector(double[] components);
+        bool SetReference(object value);
     }
 
     static class Mirror
@@ -35,6 +36,9 @@ namespace F2U
             void Wrong(string want) => errors.Add($"{at}: expected {want}, got {Describe(v)}");
             switch (slot.Shape)
             {
+                case MirrorShape.Reference:
+                    if (!slot.SetReference(v)) Wrong("a resolved asset reference");
+                    return;
                 case MirrorShape.Number:
                     if (v is double d) slot.SetNumber(d); else Wrong("a number");
                     return;

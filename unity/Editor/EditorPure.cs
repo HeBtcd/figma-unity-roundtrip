@@ -50,6 +50,34 @@ namespace F2U
 
     static class PaintExtractPure
     {
+        /// <summary>
+        /// 选取图层使用的唯一可见位图引用
+        /// </summary>
+        public static bool TryGetSurfaceImage(object paints, out string hash, out object spriteRef)
+        {
+            hash = null;
+            spriteRef = null;
+            if (!(paints.At("layers") is List<object> layers))
+            {
+                return false;
+            }
+            foreach (var layer in layers)
+            {
+                if (layer.At("visible") as bool? == false || layer.At("type").Str() != "IMAGE")
+                {
+                    continue;
+                }
+                var imageHash = layer.At("image").At("hash").Str() ?? layer.At("imageHash").Str();
+                if (string.IsNullOrEmpty(imageHash) || (hash != null && hash != imageHash))
+                {
+                    return false;
+                }
+                hash = imageHash;
+                spriteRef = layer.At("sprite");
+            }
+            return true;
+        }
+
         public static bool TryExtract(object figmaValue, out bool isNone,
             out double r, out double g, out double b, out double a,
             out object imageLayer, out string imageHash, out object spriteRef)
@@ -143,6 +171,40 @@ namespace F2U
             return false;
         }
 
+        // TMP's single color cannot store a ramp. An opaque normal top fill
+        // occludes all lower layers. Keep reporting the gradient loss.
+        public static bool TryTextGradient(object value, out double r, out double g, out double b, out double a)
+        {
+            r = g = b = a = 0;
+            var fills = value.At("layers").Arr().Where(p => p.At("visible") as bool? != false).ToList();
+            if (fills.Count == 0) return false;
+            var layer = fills[fills.Count - 1];
+            if (layer.At("type").Str() != "GRADIENT_LINEAR") return false;
+            var blend = layer.At("blendMode").Str();
+            if (!string.IsNullOrEmpty(blend) && blend != "NORMAL") return false;
+            var stops = layer.At("gradientStops").Arr();
+            if (stops.Count == 0) return false;
+            if (fills.Count > 1 && ((layer.At("opacity") is double opacityTop && opacityTop < 1) ||
+                stops.Any(stop => stop.At("color").At("a") is double aTop && aTop < 1))) return false;
+            double last = 0;
+            for (int i = 0; i < stops.Count; i++)
+            {
+                var stop = stops[i];
+                if (!(stop.At("position") is double at) || at < last || at > 1 || stop.At("color") == null) return false;
+                double next = i + 1 < stops.Count ? stops[i+1].At("position").Num() : 1;
+                double weight = (next - last) / 2 + (i == 0 ? at/2 : 0) + (i + 1 == stops.Count ? (1-at)/2 : 0);
+                Rgba(stop.At("color"), out var red, out var green, out var blue, out var alpha);
+                a += alpha * weight;
+                r += red * alpha * weight;
+                g += green * alpha * weight;
+                b += blue * alpha * weight;
+                last = at;
+            }
+            if (a > 0) { r /= a; g /= a; b /= a; }
+            if (layer.At("opacity") is double opacity) a *= opacity;
+            return true;
+        }
+
         public static void Rgba(object c, out double r, out double g, out double b, out double a)
         {
             r = c.At("r").Num();
@@ -170,7 +232,7 @@ namespace F2U
 
         static readonly HashSet<string> SupportedStyleKeys = new HashSet<string>
         {
-            "fills", "fillPaints", "fontSize", "fontWeight", "fontName", "letterSpacing", "lineHeight", "textCase", "textDecoration", "hyperlink", "styleID",
+            "fills", "fillPaints", "fontSize", "fontWeight", "fontName", "letterSpacing", "lineHeight", "textCase", "textDecoration", "hyperlink", "styleID", "textStyleId", "fillStyleId",
         };
 
         public static string Esc(string s) => (s ?? "").Replace("<", "<noparse><</noparse>");

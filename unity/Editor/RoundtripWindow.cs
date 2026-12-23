@@ -51,6 +51,8 @@ namespace F2U
         Workspace W => Workspace.instance;
 
         TopBar topBar;
+        string exportedFile, exportDetail, reverseStatus;
+        int reversePlanSeq;
         NativePickerPopup pickerPopup;
         ToolbarPopovers popovers;
         FigmaTreePane treePane;
@@ -87,11 +89,41 @@ namespace F2U
             foreach (var w in Resources.FindObjectsOfTypeAll<RoundtripWindow>()) _ = w.Reload(true);
         }
 
+        internal static void RulesSaved()
+        {
+            // The editor already displays the pending rows. Persisting those
+            // very rows changes no source data. External edits still use Changed.
+            foreach (var w in Resources.FindObjectsOfTypeAll<RoundtripWindow>())
+            {
+                w.RefreshTopBar();
+                if (w.revalidateRunning) w.ScheduleBackgroundRevalidate();
+            }
+        }
+
         EditorFoldState Dispatch(EditorCmd cmd)
         {
+            var changedDoc = cmd.Kind == EditorCmdKind.DocOpened || cmd.Kind == EditorCmdKind.DocClosed;
+            if (changedDoc)
+            {
+                state.fieldsQ.Next();
+                state.reloadQ.Next();
+                lastLeaves = null;
+                lastKeyFaultDetails.Clear();
+                topBar?.ClearResult();
+            }
             foldLogCount++;
             foldState = EditorFold.Step(foldState, cmd);
             W.selectedNode = foldState.SelectedNodeId;
+            if (changedDoc && treePane != null)
+            {
+                treePane.SetNodes(foldState.Nodes, foldState.KeyStates, IsOwnRule);
+                treePane.Sketch.Show(null, new List<TreeNode>(), null);
+                propsPane.Clear();
+                lastInspectedTarget = null;
+                inspectorPane.Clear();
+                previewPane.ClearPreview();
+                targetPane.UnloadRoot();
+            }
             topBar?.SetError(foldState.LastError);
             RefreshTopBar();
             SyncActiveFigmaSelectionToRightPanes();
@@ -101,12 +133,13 @@ namespace F2U
         void SyncActiveFigmaSelectionToRightPanes()
         {
             targetPane?.SetActiveFigmaNode(foldState.SelectedNode);
-            inspectorPane?.SetActiveFigmaSelection(foldState.SelectedNode, foldState.SelectedFieldPath);
+            inspectorPane?.SetActiveFigmaSelection(foldState.SelectedNode, foldState.SelectedFieldPath,
+                string.IsNullOrEmpty(foldState.SelectedFieldPath) ? null : FigmaKind(foldState.SelectedFieldPath));
         }
 
         public void CreateGUI()
         {
-    
+            DisposeUnityPanes();
             var root = rootVisualElement;
             root.name = "f2u-root";
             root.focusable = true;
@@ -125,7 +158,38 @@ namespace F2U
             pickerPopup = new NativePickerPopup(root);
             popovers = new ToolbarPopovers(root, () => { RefreshTopBar(); _ = Reload(true); });
 
+            popovers.ChoosePrefab = (key, target) =>
+            {
+                if (CanEditRules)
+                    _ = actions.SetPair(new List<object> { key, "", target, "" }, true, "Choose prefab");
+            };
+
             topBar = new TopBar();
+            topBar.ErrorDismissed += () => Dispatch(EditorCmd.ClearError());
+            topBar.ResultRequested += (anchor, error, detail, output) =>
+            {
+                var syncIssue = !string.IsNullOrEmpty(error) && error == actions.LastResultIssue;
+                var isExport = string.IsNullOrEmpty(error) && detail == exportDetail && !string.IsNullOrEmpty(exportedFile);
+                Dictionary<string, TreeNode> byKey = null;
+                popovers.ShowResult(anchor, string.IsNullOrEmpty(error) ? detail : error,
+                    syncIssue ? actions.LastOutput : output, syncIssue ? actions.LastFontIssues : null,
+                    node => OnJumpToFigmaBindingRequested(node, "fontName"),
+                    isExport ? exportedFile : null,
+                    isExport ? (path => { topBar.SetDirection(false, notify: false); OpenRecentDoc(path); }) : null,
+                    actions.LastRenderNotices, keys => {
+                        byKey ??= foldState.Nodes.Where(x => x.key != null).GroupBy(x => x.key)
+                            .ToDictionary(x => x.Key, x => x.First());
+                        var ids = new List<string>();
+                        foreach (var key in keys)
+                        {
+                            if (string.IsNullOrEmpty(key)) return null;
+                            if (!byKey.TryGetValue(key, out var layer)) layer = foldState.FindNode(key);
+                            if (layer == null) return null;
+                            ids.Add(layer.id);
+                        }
+                        return () => treePane.RevealSelection(ids);
+                    });
+            };
             topBar.OpenDocRequested += ImportDoc;
             topBar.OpenDefaultDocRequested += () => OpenRecentDoc(RoundtripSettings.DefaultDocPath);
             topBar.OpenRecentRequested += OpenRecentDoc;
@@ -138,9 +202,11 @@ namespace F2U
             topBar.CloseDocRequested += CloseDoc;
             topBar.RulesRequested += anchor => popovers.Toggle(ToolbarPopoverKind.Rules, anchor);
             topBar.SaveRequested += () => actions.SaveRules();
-            topBar.DiscardRequested += () => actions.DiscardPending();
+            topBar.DiscardRequested += anchor => popovers.ShowDiscard(anchor, () => actions.DiscardPending());
             topBar.GenerateRequested += () => _ = GenerateActiveOrSelected();
             topBar.SyncRequested += () => _ = actions.RunSync();
+            topBar.ExportRequested += anchor => OpenExportPopover(anchor);
+            topBar.DirectionChanged += OnDirectionChanged;
             topBar.RightPaneToggled += SetRightPaneVisible;
             topBar.PathsRequested += anchor => popovers.Toggle(ToolbarPopoverKind.Paths, anchor);
             root.Add(topBar.Root);
@@ -183,6 +249,7 @@ namespace F2U
                 },
                 OnRulesMutated);
 
+            actions.Completed += topBar.ShowResult;
             treePane = new FigmaTreePane(dragPayloads, IsWritableRow);
             propsPane = new FigmaPropsPane(dragPayloads);
             targetPane = new UnityTargetPane(IsWritableRow);
@@ -209,6 +276,7 @@ namespace F2U
             body.SetPaneVisible(3, rightPaneVisible);
             topBar.SetRightPaneVisible(rightPaneVisible);
             root.Add(body);
+            root.Add(topBar.Status);
 
             dragController = new DragAndScopeController(
                 root,
@@ -247,11 +315,11 @@ namespace F2U
                 if (n == null || state.BlockingBusy) return;
                 if (treePane.SelectedCount > 1 && treePane.IsSelected(n.id))
                 {
-                    _ = actions.GenerateBulk(treePane.GetSelectedNodes(), foldState.FindNode);
+                    _ = GenerateActiveOrSelected();
                     return;
                 }
                 treePane.SelectNode(n.id, true);
-                _ = GenerateSelected();
+                _ = GenerateActiveOrSelected();
             };
             treePane.JumpToUnityRequested += n =>
             {
@@ -277,7 +345,7 @@ namespace F2U
             treePane.BulkGenerateRequested += nodes =>
             {
                 if (state.BlockingBusy || nodes == null || nodes.Count == 0) return;
-                _ = actions.GenerateBulk(nodes, foldState.FindNode);
+                _ = GenerateActiveOrSelected();
             };
             treePane.BulkUnpairRequested += nodes =>
             {
@@ -306,10 +374,20 @@ namespace F2U
             {
                 if (n != null) _ = actions.ConfirmSwap(n.id);
             };
+            treePane.OpenDocRequested += ImportDoc;
+            treePane.DocumentDropped += OpenRecentDoc;
+            treePane.OpenDefaultDocRequested += () => OpenRecentDoc(RoundtripSettings.DefaultDocPath);
 
+            propsPane.FieldFocusChanged += (n, field) =>
+            {
+                if (n == null || n.id != foldState.SelectedNodeId) return;
+                Dispatch(EditorCmd.SelectField(n.id, field?.path, Array.Empty<PagerEntry>()));
+                inspectorPane.ClearPager();
+            };
             propsPane.FieldSelected += (n, f) => OnFieldSelected(n, f);
             propsPane.FieldBindingSelected += (n, f, idx) => OnFieldSelected(n, f, idx);
             propsPane.UnpairRequested += (n, pair) => _ = actions.SetPair(pair, false, "Unpair");
+            propsPane.UnbindAllRequested += rows => _ = actions.SetRows("Unbind All", null, rows);
             propsPane.AddComponentRequested += OpenAddComponentPicker;
             propsPane.RemoveComponentRequested += (n, row, list) => _ = actions.RemoveComponentType(row);
             propsPane.PickRefAssetRequested += OpenRefAssetPicker;
@@ -345,7 +423,12 @@ namespace F2U
 
             inspectorPane.PagerMoved += OnPagerMoved;
             inspectorPane.UnbindRequested += row => _ = actions.SetPair(row, false, "Unpair");
+            inspectorPane.UnbindAllRequested += rows => _ = actions.SetRows("Unbind All", null, rows);
             inspectorPane.JumpToFigmaBindingRequested += OnJumpToFigmaBindingRequested;
+            inspectorPane.RuleRequested += (binding, anchor) =>
+            {
+                if (!state.BlockingBusy) popovers.ShowRuleOrigin(anchor, binding);
+            };
             inspectorPane.QuickBindRequested += OnQuickBindRequested;
             inspectorPane.ConstBindPickerRequested += OpenConstBindPicker;
             inspectorPane.ConstBindRequested += OnQuickBindConstantRequested;
@@ -364,10 +447,22 @@ namespace F2U
             state.BusyChanged -= OnBusyChanged;
             state.BusyLabelChanged -= OnBusyLabelChanged;
             Undo.undoRedoPerformed -= OnUndoRedo;
-            targetPane?.Dispose();
-            previewPane?.Dispose();
+            DisposeUnityPanes();
             if (Resources.FindObjectsOfTypeAll<RoundtripWindow>().Length <= 1)
                 SketchView.ClearPreviewCache();
+        }
+
+        /// <summary>
+        /// 切换标签会临时移除面板，窗口关闭或重建时才释放绑定和预览场景
+        /// </summary>
+        void DisposeUnityPanes()
+        {
+            state.reloadQ.Next();
+            state.fieldsQ.Next();
+            lastInspectedTarget = null;
+            inspectorPane?.Clear();
+            targetPane?.Dispose();
+            previewPane?.Dispose();
         }
 
         void OnUndoRedo()
@@ -411,6 +506,13 @@ namespace F2U
             Collect(add);
             Collect(remove);
             if (keys.Count == 0) return;
+
+            // Font and image keys live on field references, outside the node lineage.
+            if (foldState.ActiveFields.Any(field => field.refs.Any(reference => keys.Contains(reference.key))))
+            {
+                touchesFields = touchesPreview = true;
+                return;
+            }
 
             bool MatchesAnyKey(TreeNode node)
             {
@@ -609,12 +711,13 @@ namespace F2U
                         break;
                     }
 
-                    var loadedNodes = TreeNode.ReadAll(treeAns);
+                    popovers.PrefabConflicts = treeAns.At("conflicts").Arr();
+                    var loadedNodes = TreeNode.ReadAll(treeAns, foldState.ActiveDoc);
                     NativeUi.WarmTargetLabels(loadedNodes.Select(x => x.unity).Where(u => !string.IsNullOrEmpty(u)));
                     Dispatch(EditorCmd.LoadTree(loadedNodes));
 
                     treePane.SetNodeFaults(lastKeyFaultDetails, refresh: false);
-                    treePane.SetNodes(foldState.Nodes, foldState.KeyStates, IsOwnRule, pruneSelection: false);
+                    treePane.SetNodes(foldState.Nodes, foldState.KeyStates, IsOwnRule);
                     targetPane.SetPairingIndex(foldState.ByUnity, foldState.ActiveComponentTypeAddrs);
                     RefreshTopBar();
 
@@ -645,18 +748,168 @@ namespace F2U
             Repaint();
         }
 
+        string ResolveExportPrefabPath()
+        {
+            if (!string.IsNullOrEmpty(targetPane?.HostAssetPath)
+                && targetPane.HostAssetPath.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase)
+                && File.Exists(targetPane.HostAssetPath))
+                return targetPane.HostAssetPath;
+
+            var n = treePane?.FocusedNode;
+            while (n != null)
+            {
+                if (!string.IsNullOrEmpty(n.unity))
+                {
+                    var obj = Apply.Resolve(n.unity);
+                    var path = obj != null ? AssetDatabase.GetAssetPath(obj) : null;
+                    if (!string.IsNullOrEmpty(path) && path.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase))
+                        return path;
+                }
+                n = string.IsNullOrEmpty(n.parent) ? null : foldState.FindNode(n.parent);
+            }
+            return null;
+        }
+
+        string ResolvePairedUnityGidForExport()
+        {
+            var n = treePane?.FocusedNode;
+            while (n != null)
+            {
+                if (!string.IsNullOrEmpty(n.unity))
+                {
+                    var obj = Apply.Resolve(n.unity);
+                    var path = obj != null ? AssetDatabase.GetAssetPath(obj) : null;
+                    if (!string.IsNullOrEmpty(path) && path.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase))
+                        return n.unity;
+                }
+                n = string.IsNullOrEmpty(n.parent) ? null : foldState.FindNode(n.parent);
+            }
+            return null;
+        }
+
+        void OnDirectionChanged(bool reverse)
+        {
+            reverseStatus = null;
+            topBar.ClearResult();
+            if (reverse)
+            {
+                if (!rightPaneVisible) SetRightPaneVisible(true);
+                var pairedGid = ResolvePairedUnityGidForExport();
+                if (!string.IsNullOrEmpty(pairedGid))
+                    JumpToUnityTarget(pairedGid, null, null, focusProperty: false);
+                else
+                    targetPane?.SetMode(TargetPaneMode.Hierarchy);
+                var prefab = ResolveExportPrefabPath();
+                if (!string.IsNullOrEmpty(prefab))
+                    _ = UpdateReverseStatusAsync(prefab);
+            }
+            RefreshTopBar();
+        }
+
+        async Task UpdateReverseStatusAsync(string prefab)
+        {
+            var seq = ++reversePlanSeq;
+            reverseStatus = $"Checking {Path.GetFileNameWithoutExtension(prefab)}…";
+            RefreshTopBar();
+            try
+            {
+                var summary = await PlanExportSummary(prefab, ToolbarPopovers.SuggestedParentSize(prefab), false, false, false, false);
+                if (this == null || seq != reversePlanSeq || topBar == null || !topBar.IsReverseMode) return;
+                reverseStatus = $"{summary.Split('\n')[0]}";
+                RefreshTopBar();
+            }
+            catch (Exception ex)
+            {
+                if (this == null || seq != reversePlanSeq || topBar == null || !topBar.IsReverseMode) return;
+                reverseStatus = $"{Path.GetFileNameWithoutExtension(prefab)} blocked: {ex.Message}";
+                RefreshTopBar();
+            }
+        }
+
+        void OpenExportPopover(Vector2 anchor)
+        {
+            if (state.BlockingBusy) return;
+            var prefab = ResolveExportPrefabPath();
+            if (string.IsNullOrEmpty(prefab)) return;
+            popovers.ShowExport(anchor, prefab, (output, viewport, resize, wrap, reportUnused, bundle) =>
+            {
+                if (state.BlockingBusy) return;
+                _ = ExportDesign(prefab, output, viewport, resize, wrap, reportUnused, bundle);
+            }, (viewport, resize, wrap, reportUnused, bundle) =>
+                PlanExportSummary(prefab, viewport, resize, wrap, reportUnused, bundle));
+        }
+
+        Dictionary<string, object> BuildExportPayload(string prefab, Vector2 viewport, bool resize, bool wrap, bool reportUnused, bool bundle, string designFile)
+        {
+            var dependencies = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+            var sprites = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+            foreach (var asset in AssetDatabase.GetDependencies(prefab, true))
+            {
+                if (bundle && RestoreBundleFiles.TrySprite(asset, out var guid, out var id, out var ext))
+                    sprites[guid] = new Dictionary<string, object> { ["fileID"] = id, ["extension"] = ext };
+                if (asset == prefab || !asset.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase)) continue;
+                dependencies[AssetDatabase.AssetPathToGUID(asset)] = File.ReadAllText(asset);
+            }
+            var config = new Dictionary<string, object>
+            {
+                ["viewport"] = new Dictionary<string, object> { ["x"] = (double)viewport.x, ["y"] = (double)viewport.y },
+                ["figma"] = new Dictionary<string, object>
+                {
+                    ["smallSize"] = resize ? "minimum" : "reject",
+                    ["textChildren"] = wrap ? "wrap" : "reject",
+                },
+            };
+            return new Dictionary<string, object>
+            {
+                ["assetName"] = Path.GetFileNameWithoutExtension(prefab),
+                ["guid"] = AssetDatabase.AssetPathToGUID(prefab),
+                ["source"] = File.ReadAllText(prefab),
+                ["dependencies"] = dependencies,
+                ["sprites"] = sprites,
+                ["config"] = config,
+                ["reportUnused"] = reportUnused,
+                ["bundle"] = bundle,
+                ["designFile"] = designFile,
+            };
+        }
+
+        async Task<string> PlanExportSummary(string prefab, Vector2 viewport, bool resize, bool wrap, bool reportUnused, bool bundle)
+        {
+            var payload = BuildExportPayload(prefab, viewport, resize, wrap, reportUnused, bundle, Path.GetFileNameWithoutExtension(prefab) + ".design.json");
+            var answer = await Kernel.Run("plan-export", payload);
+            if (!answer.At("ok").Flag())
+                throw new InvalidDataException(answer.At("error").Str() ?? "Export plan failed.");
+            var report = answer.At("report");
+            var nodes = report.At("nodes").Int();
+            var omitted = report.At("omitted").Arr().Select(x => x.Str()).Where(x => !string.IsNullOrEmpty(x)).ToList();
+            var adj = report.At("adjustments").Arr().Count;
+            var unused = report.At("unusedOverrides").Arr().Count;
+            var headline = $"{nodes} layers";
+            if (bundle) headline += $", {report.At("images").Obj()?.Count ?? 0} standalone sprites";
+            if (adj > 0) headline += $"\nAdjustments: {adj}";
+            if (unused > 0) headline += $"\nUnused overrides: {unused}";
+            return omitted.Count > 0 ? headline + "\nExport limitations: " + string.Join(", ", omitted) : headline;
+        }
+
         void RefreshTopBar()
         {
-            hasUnsavedChanges = EditorState.PendingRuleFileCount() > 0;
-            var canGen = foldState.CanGenerate
-                || (treePane != null && treePane.SelectedCount > 1 && treePane.GetSelectedNodes().Any(FigmaTreePane.CanGenerateNode));
-            topBar?.Refresh(W, foldState.ActiveDoc, canGen, state.BlockingBusy, state.BusyLabel);
+            var paths = EditorState.PendingRulePaths();
+            hasUnsavedChanges = paths.Count > 0;
+            saveChangesMessage = "Save changes to these rule tables?\n" + string.Join("\n", paths);
+            var canExport = !string.IsNullOrEmpty(ResolveExportPrefabPath());
+            topBar?.Refresh(W, foldState.ActiveDoc, treePane, paths, state.BlockingBusy, state.BusyLabel, canExport, reverseStatus);
         }
 
         public override void SaveChanges()
         {
-            if (EditorState.HasRulePending()) actions?.SaveRules();
+            if (EditorState.HasRulePending() && actions?.SaveRules() != true) return;
             base.SaveChanges();
+        }
+
+        public override void DiscardChanges()
+        {
+            if (EditorState.HasRulePending()) actions?.DiscardPending();
+            base.DiscardChanges();
         }
 
         void PruneMissingRecentDocs()
@@ -676,14 +929,13 @@ namespace F2U
             PruneMissingRecentDocs();
             revalidateDirty = false;
             reloadFresh |= fresh;
-            var ticket = state.reloadQ.Next();
-            Func<bool> wanted = () => state.reloadQ.Current(ticket);
             Dispatch(EditorCmd.ClearError());
 
             if (string.IsNullOrEmpty(W.CurrentDoc))
             {
                 if (foldState.CurrentDoc != null || foldState.Nodes.Count > 0)
                     Dispatch(EditorCmd.CloseDoc());
+                treePane?.SetPages(null);
                 treePane?.SetNodes(foldState.Nodes, foldState.KeyStates, IsOwnRule);
                 treePane?.Sketch.Show(null, new List<TreeNode>(), null);
                 propsPane?.Clear();
@@ -697,6 +949,8 @@ namespace F2U
             if (foldState.CurrentDoc != W.CurrentDoc)
                 Dispatch(EditorCmd.OpenDoc(W.CurrentDoc));
 
+            var ticket = state.reloadQ.Next();
+            Func<bool> wanted = () => state.reloadQ.Current(ticket);
             RoundtripSettings.MigrateLegacyDocFilesIfNeeded(W.CurrentDoc);
 
             using var busy = state.EnterBusy("Loading", BusyDomain.Rule, BusyDomain.Doc, BusyDomain.Tree);
@@ -736,6 +990,7 @@ namespace F2U
                 }
                 var kinds = status.At("kinds").At("figma") as Dictionary<string, object> ?? new Dictionary<string, object>();
                 Dispatch(EditorCmd.LoadStatus(doc, kinds));
+                treePane.SetPages(doc);
             }
 
             var treeAns = await Kernel.Run("tree", Req(null), state.reloadQ, ticket);
@@ -747,7 +1002,8 @@ namespace F2U
                 return;
             }
 
-            var loadedNodes = TreeNode.ReadAll(treeAns);
+            popovers.PrefabConflicts = treeAns.At("conflicts").Arr();
+            var loadedNodes = TreeNode.ReadAll(treeAns, foldState.ActiveDoc);
             NativeUi.WarmTargetLabels(loadedNodes.Select(x => x.unity).Where(u => !string.IsNullOrEmpty(u)));
             Dispatch(EditorCmd.LoadTree(loadedNodes));
 
@@ -773,29 +1029,58 @@ namespace F2U
 
         async Task HandleNodePicked(TreeNode n, bool jumpRight, bool showBusy = true, bool refreshPreview = true, bool refreshSketch = true)
         {
-            Dispatch(EditorCmd.SelectNode(n?.id, jumpRight));
-
+            var changed = n?.id != foldState.SelectedNodeId;
+            var keepTarget = n == null && foldState.UserBrowsingTarget;
+            var ticket = state.fieldsQ.Next();
+            Dispatch(EditorCmd.SelectNode(n?.id, jumpRight && !keepTarget));
+            if (changed)
+            {
+                inspectorPane.ClearPager();
+                previewPane.ClearPreview();
+                if (jumpRight && !keepTarget)
+                {
+                    lastInspectedTarget = null;
+                    inspectorPane.Clear();
+                    targetPane.ClearTarget();
+                }
+            }
             if (n == null)
             {
                 propsPane.Clear();
-                targetPane.ClearTarget();
-                lastInspectedTarget = null;
-                inspectorPane.Clear();
-                previewPane.ClearPreview();
+                treePane.Sketch.Show(null, new List<TreeNode>(), null);
+                if (keepTarget && targetPane.SelectedGameObject != null)
+                    RenderPreviewAsync(null, targetPane.SelectedGameObject);
+                RefreshTopBar();
                 return;
             }
 
+            propsPane.BeginLoading(n);
             if (refreshSketch)
             {
                 var frame = foldState.ActiveDoc?.frames.Find(f => f.id == n.frame);
-                treePane.Sketch.Show(frame?.sketch, foldState.Nodes.Where(x => x.frame == n.frame).ToList(), n.id, W.CurrentDoc, n.frame);
+                var sketch = frame?.sketch ?? treePane.FindNode(n.frame)?.localSketch;
+                treePane.Sketch.Show(sketch, foldState.Nodes.Where(x => x.frame == n.frame).ToList(), n.id,
+                    W.CurrentDoc, n.frame, foldState.ActiveDoc?.assetDir);
             }
 
-            var ticket = state.fieldsQ.Next();
             Func<bool> wanted = () => state.fieldsQ.Current(ticket);
             Dictionary<string, object> fieldsAns;
             if (showBusy)
             {
+                if (changed && foldState.Nodes.Count > 1000)
+                {
+                    var source = await Kernel.Run("fields", Req(new Dictionary<string, object> {
+                        ["node"] = n.id, ["projection"] = "source"
+                    }), state.fieldsQ, ticket);
+                    if (!wanted() || foldState.SelectedNodeId != n.id) return;
+                    if (source.At("ok").Flag())
+                    {
+                        propsPane.ShowFields(n, Field.ReadAll(source), source.At("components"), IsOwnRule, IsWritableRow);
+                        // Source properties are readable while Unity binding marks load.
+                        // Only the resolved reply below can enable edits for this layer.
+                        propsPane.BeginLoading(n);
+                    }
+                }
                 using (state.EnterBusy("Loading", BusyDomain.Fields))
                     fieldsAns = await Kernel.Run("fields", Req(new Dictionary<string, object> { ["node"] = n.id }), state.fieldsQ, ticket);
             }
@@ -807,7 +1092,13 @@ namespace F2U
             if (!fieldsAns.At("ok").Flag())
             {
                 if (!fieldsAns.At("superseded").Flag())
-                    Dispatch(EditorCmd.ReportError(fieldsAns.At("error").Str()));
+                {
+                    var problem = fieldsAns.At("error").Str() ?? "Unable to read this layer";
+                    propsPane.ShowError(n, problem);
+                    previewPane.ClearPreview();
+                    inspectorPane.ClearPager();
+                    Dispatch(EditorCmd.ReportError(problem));
+                }
                 return;
             }
 
@@ -841,6 +1132,7 @@ namespace F2U
                 inspectorPane.ClearPager();
                 ProjectRightTarget(focusProperty: false);
             }
+            else if (lastInspectedTarget != null) ApplyInspectorMarks(lastInspectedTarget);
 
             if (refreshPreview)
                 RenderPreviewAsync(n, n.unity != null ? null : targetPane.SelectedGameObject);
@@ -848,8 +1140,8 @@ namespace F2U
 
         void OnFieldSelected(TreeNode n, Field f, int initialIndex = 0)
         {
-            if (n == null || f == null) return;
-            var pairs = f.pairs ?? new List<Leaf>();
+            if (n == null || f == null || n.id != foldState.SelectedNodeId) return;
+            var pairs = propsPane.VisiblePairs(f);
             if (pairs.Count == 0)
             {
                 Dispatch(EditorCmd.SelectField(n.id, f.path, Array.Empty<PagerEntry>()));
@@ -857,6 +1149,7 @@ namespace F2U
                 return;
             }
 
+            var tables = W.Tables();
             var entries = pairs.Select(l =>
             {
                 var declared = l.declared ?? l.pair;
@@ -864,7 +1157,8 @@ namespace F2U
                 var targetName = target != null && target.StartsWith("type:", StringComparison.Ordinal)
                     ? Apply.TypeName(target)
                     : Apply.Resolve(target)?.name ?? "?";
-                return new PagerEntry(l, target, l.Property, $"{targetName}.{l.Property}", IsWritableRow(declared));
+                var property = string.Join(".", (l.Property ?? "").Split('.').Select(ObjectNames.NicifyVariableName));
+                return new PagerEntry(l, target, l.Property, $"{f.label} → {property} ({targetName})", IsWritableRow(declared));
             }).ToList();
 
             var clampedIndex = entries.Count > 0 ? Mathf.Clamp(initialIndex, 0, entries.Count - 1) : 0;
@@ -872,13 +1166,21 @@ namespace F2U
             if (clampedIndex > 0)
                 Dispatch(EditorCmd.MovePager(clampedIndex));
 
-            var bindings = entries.Select(e => new PagerBinding
+            var bindings = entries.Select(e =>
             {
-                leaf = e.Leaf,
-                targetKey = e.TargetKey,
-                propertyPath = e.PropertyPath,
-                displayTitle = e.DisplayTitle,
-                writable = e.Writable,
+                var table = tables.FirstOrDefault(t => W.HasRow(t, e.Leaf.declared ?? e.Leaf.pair));
+                return new PagerBinding
+                {
+                    leaf = e.Leaf,
+                    targetKey = e.TargetKey,
+                    propertyPath = e.PropertyPath,
+                    displayTitle = e.DisplayTitle,
+                    ruleTable = table,
+                    ruleTitle = RoundtripSettings.IsBuiltinDefault(table) ? "Built-in"
+                        : RoundtripSettings.SamePath(table, RoundtripSettings.DocumentRule(W.CurrentDoc)) ? "Document"
+                        : Path.GetFileNameWithoutExtension(table),
+                    writable = e.Writable,
+                };
             }).ToList();
 
             inspectorPane.SetPager(bindings, clampedIndex);
@@ -1000,6 +1302,25 @@ namespace F2U
             }
 
             var marks = new List<InspectorMark>();
+            // A type rule can land on a concrete component. Use the same resolved
+            // fields as the source pane, keeping the declaration for unbinding.
+            foreach (var field in foldState.ActiveFields)
+            foreach (var leaf in propsPane.VisiblePairs(field))
+            {
+                if (string.IsNullOrEmpty(leaf.Unity) || !idMap.ContainsKey(leaf.Unity)
+                    || string.IsNullOrEmpty(leaf.Property)) continue;
+                var declared = leaf.declared ?? leaf.pair;
+                var shared = string.IsNullOrEmpty(leaf.contributors) ? "" : "\nShared: " + leaf.contributors;
+                marks.Add(new InspectorMark
+                {
+                    targetId = leaf.Unity, propPath = leaf.Property,
+                    nodeId = foldState.SelectedNodeId, fieldPath = field.path,
+                    ruleKey = declared[0] as string, declared = declared,
+                    tooltip = $"{field.label} → {leaf.Property} ({foldState.SelectedNode?.name})" + shared,
+                });
+            }
+            // Keep direct links from other layers and declarations in the type browser.
+            var effectiveCount = marks.Count;
             foreach (var table in W.Tables())
             {
                 if (RoundtripSettings.IsRecords(table)) continue;
@@ -1010,7 +1331,8 @@ namespace F2U
                     var rField = r[1] as string;
                     var rUnity = r[2] as string;
                     var rProp = r[3] as string;
-                    if (string.IsNullOrEmpty(rProp) || !idMap.ContainsKey(rUnity)) continue;
+                    if (string.IsNullOrEmpty(rProp) || string.IsNullOrEmpty(rUnity) || !idMap.ContainsKey(rUnity)) continue;
+                    if (marks.FindIndex(0, effectiveCount, m => Workspace.Same(m.declared, r)) >= 0) continue;
                     marks.Add(new InspectorMark
                     {
                         targetId = rUnity,
@@ -1045,15 +1367,57 @@ namespace F2U
                 string addr = null;
                 if (picked.value is TypeEntry te) addr = UnityTypeCatalog.ResolveAddr(te);
                 else if (picked.value is string s) addr = s;
-                if (!string.IsNullOrEmpty(addr))
-                    dragController.ChooseScope(n, anchor, k => _ = actions.AddComponentType(n, k, addr));
+                if (string.IsNullOrEmpty(addr)) return;
+                var selected = treePane.GetSelectedNodes();
+                var multi = selected.Count > 1 && selected.Any(s => s.id == n.id)
+                    && selected.All(s => s.type != "SYMBOL" && s.type != "COMPONENT" && !string.IsNullOrEmpty(s.key));
+                dragController.ChooseScope(n, anchor, k => _ = actions.AddComponentType(n, k, addr),
+                    selectedCount: multi ? selected.Count : 0,
+                    applySelected: () => _ = actions.AddComponentTypes(selected.Select(s => (s, s.key)), addr));
             });
         }
 
         void OpenRefAssetPicker(TreeNode n, string fieldPath, string refKey, VisualElement anchorEl)
         {
             var isFont = fieldPath == "fontName";
-            var filter = isFont ? "t:TMP_FontAsset t:Font" : "t:Sprite";
+            var field = foldState.ActiveFields.FirstOrDefault(f => f.path == fieldPath);
+            var tmp = isFont && field?.pairs.Any(l => l.Property == "m_fontAsset") == true;
+            var legacy = isFont && field?.pairs.Any(l => l.Property == "m_Font") == true;
+            var filter = !isFont ? "t:Sprite" : tmp && !legacy ? "t:TMP_FontAsset" : legacy && !tmp ? "t:Font" : "t:TMP_FontAsset t:Font";
+            var doc = W.CurrentDoc;
+            var write = RoundtripSettings.WriteTargetOf(doc);
+            var family = field?.value.At("family").Str();
+            var style = field?.value.At("style").Str();
+            var title = !isFont ? "Choose Sprite" : $"Choose font for {family} {style}";
+            var selection = treePane.GetSelectedNodes()
+                .Where(layer => layer.id == n.id || layer.assetKeys.Contains(refKey)).ToList();
+            if (selection.Count == 0) selection.Add(n);
+            var selectedKeys = new HashSet<string>(selection.Select(layer => $"ref:{layer.key}/{refKey}"));
+            var current = field?.refs.Where(x => x.key == refKey).SelectMany(x => x.rows).ToList();
+            var shared = !RoundtripSettings.SamePath(write, RoundtripSettings.DocumentRule(doc));
+            var local = selection.Count > 1 || current?.Count > 0;
+            var options = new VisualElement();
+            options.style.flexDirection = FlexDirection.Row;
+            options.style.flexShrink = 0;
+            var here = new UnityEditor.UIElements.ToolbarToggle {
+                text = selection.Count > 1 ? $"Selected layers ({selection.Count})" : "This layer",
+                tooltip = "Change only the selected layers that use this asset."
+            };
+            var everywhere = new UnityEditor.UIElements.ToolbarToggle {
+                text = shared ? "Shared default" : "Document default",
+                tooltip = "Change the default for this asset. Layer overrides take priority."
+            };
+            void Scope(bool single)
+            {
+                local = single;
+                here.SetValueWithoutNotify(local);
+                everywhere.SetValueWithoutNotify(!local);
+            }
+            here.RegisterValueChangedCallback(_ => Scope(true));
+            everywhere.RegisterValueChangedCallback(_ => Scope(false));
+            options.Add(here);
+            options.Add(everywhere);
+            Scope(local);
             var entries = new List<NativePickerPopup.Entry>();
             // Metadata-only enumeration: do NOT LoadAllAssetsAtPath synchronously for every asset in Assets/
             foreach (var guid in AssetDatabase.FindAssets(filter, new[] { "Assets" }))
@@ -1064,32 +1428,55 @@ namespace F2U
                 var icon = AssetDatabase.GetCachedIcon(p);
                 entries.Add(new NativePickerPopup.Entry(name, p, icon, p));
             }
-            entries.Sort((a, b) => string.Compare(a.label, b.label, StringComparison.OrdinalIgnoreCase));
+            // Rank exact family/style matches first, keeping every compatible
+            // option available. Never bind a guessed font automatically.
+            string Words(string text) => new string((text ?? "").Where(char.IsLetterOrDigit).Select(char.ToLowerInvariant).ToArray());
+            var key = Words(family);
+            var fullKey = key + Words(style);
+            int Rank(string name)
+            {
+                if (key.Length == 0) return 0;
+                var token = Words(name);
+                if (token == fullKey || token == fullKey + "sdf") return 0;
+                if (token.StartsWith(fullKey, StringComparison.Ordinal)) return 1;
+                if (token == key || token == key + "sdf") return 2;
+                return token.StartsWith(key, StringComparison.Ordinal) ? 3 : 4;
+            }
+            entries = entries.OrderBy(e => Rank(e.label)).ThenBy(e => e.label, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(e => e.detail, StringComparer.Ordinal).ToList();
 
             var rect = anchorEl.worldBound;
             pickerPopup.Show(new Vector2(rect.xMin, rect.yMax), entries, picked =>
             {
                 if (!(picked.value is string assetPath) || string.IsNullOrEmpty(assetPath)) return;
+                if (!CanEditRules || foldState.SelectedNodeId != n.id || doc != W.CurrentDoc
+                    || !RoundtripSettings.SamePath(write, RoundtripSettings.WriteTargetOf(doc))) return;
                 // Load ONLY the single chosen asset lazily
                 var assets = AssetDatabase.LoadAllAssetsAtPath(assetPath);
                 var chosen = isFont
-                    ? assets.FirstOrDefault(a => a != null && (a is Font || a.GetType().Name.Contains("FontAsset")))
-                    : assets.OfType<Sprite>().FirstOrDefault() ?? AssetDatabase.LoadMainAssetAtPath(assetPath);
-                if (chosen != null)
-                    _ = actions.SetPair(new List<object> { refKey, "", Apply.Gid(chosen), "" }, true, "Pair Asset");
-            });
+                    ? assets.FirstOrDefault(a => a != null && ((a is Font && (!tmp || legacy))
+                        || (a.GetType().Name == "TMP_FontAsset" && (!legacy || tmp))))
+                    : assets.OfType<Sprite>().FirstOrDefault();
+                if (chosen == null)
+                {
+                    Dispatch(EditorCmd.ReportError("No compatible asset found in " + assetPath));
+                    return;
+                }
+                var keys = local ? selectedKeys : new HashSet<string> { refKey };
+                var replace = W.RowsAt(write).Where(row => row.Count == 4 && keys.Contains(row[0] as string)
+                    && string.IsNullOrEmpty(row[1] as string) && string.IsNullOrEmpty(row[3] as string)).ToList();
+                var asset = Apply.Gid(chosen);
+                var add = keys.OrderBy(k => k, StringComparer.Ordinal)
+                    .Select(k => new List<object> { k, "", asset, "" }).ToList();
+                _ = actions.SetRows("Pair Asset", add, replace);
+            }, caption: title, options: options);
         }
 
         void ImportDoc()
         {
             var picked = EditorUtility.OpenFilePanel("Open Figma Document", "", "zip,json");
             if (string.IsNullOrEmpty(picked) || !Workspace.IsDoc(picked)) return;
-            if (W.OpenDoc(picked))
-            {
-                RoundtripSettings.MigrateLegacyDocFilesIfNeeded(W.CurrentDoc);
-                Dispatch(EditorCmd.OpenDoc(W.CurrentDoc));
-                _ = Reload();
-            }
+            OpenDocFromOp(picked);
         }
 
         void CloseDoc()
@@ -1110,12 +1497,7 @@ namespace F2U
                 Dispatch(EditorCmd.ReportError("Missing document: " + docPath));
                 return;
             }
-            if (W.OpenDoc(abs))
-            {
-                RoundtripSettings.MigrateLegacyDocFilesIfNeeded(W.CurrentDoc);
-                Dispatch(EditorCmd.OpenDoc(W.CurrentDoc));
-                _ = Reload();
-            }
+            OpenDocFromOp(abs);
         }
 
         void SetNodeSentinel(TreeNode n, string sentinel, bool on, string resolvedOffKey, string label)
@@ -1205,14 +1587,15 @@ namespace F2U
             var field = !string.IsNullOrEmpty(fieldPath)
                 ? foldState.ActiveFields?.FirstOrDefault(x => string.Equals(x.path, fieldPath, StringComparison.Ordinal))
                 : null;
-            if (field != null && field.pairs != null && field.pairs.Count > 0)
+            var visible = field == null ? null : propsPane.VisiblePairs(field);
+            if (visible != null && visible.Count > 0)
             {
                 var idx = leaf != null
-                    ? field.pairs.FindIndex(l => ReferenceEquals(l, leaf)
+                    ? visible.FindIndex(l => ReferenceEquals(l, leaf)
                         || (string.Equals(l.Unity, leaf.Unity, StringComparison.Ordinal)
                             && string.Equals(l.Property, leaf.Property, StringComparison.Ordinal)))
                     : 0;
-                OnFieldSelected(n, field, idx >= 0 ? idx : 0);
+                if (idx >= 0) OnFieldSelected(n, field, idx);
                 return;
             }
             if (leaf != null && !string.IsNullOrEmpty(leaf.Unity))
@@ -1333,8 +1716,7 @@ namespace F2U
                 || string.IsNullOrEmpty(fieldPath) || string.IsNullOrEmpty(targetKey) || string.IsNullOrEmpty(propPath))
                 return;
 
-            if (!string.IsNullOrEmpty(inspectorPane.GetLockReason(targetKey, propPath)))
-                return;
+            if (!inspectorPane.AcceptsActiveField(targetKey, propPath)) return;
 
             var restrict = RestrictsOwnPrefabScope(n, targetKey);
             Func<int, bool> legal = i =>
@@ -1423,21 +1805,86 @@ namespace F2U
             }, legal);
         }
 
-        Task GenerateActiveOrSelected()
+        async Task ExportDesign(string prefab, string output, Vector2 viewport, bool resize, bool wrap, bool reportUnused, bool bundle = false)
         {
-            if (state.BlockingBusy || string.IsNullOrEmpty(W.CurrentDoc)) return Task.CompletedTask;
-            if (treePane != null && treePane.SelectedCount > 1)
-                return actions?.GenerateBulk(treePane.GetSelectedNodes(), foldState.FindNode) ?? Task.CompletedTask;
-            if (foldState.CanGenerate)
-                return GenerateSelected();
-            return Task.CompletedTask;
+            using var hold = Hold();
+            using var busy = state.EnterBusy("Exporting", BusyDomain.Unity);
+            Dispatch(EditorCmd.ClearError());
+            try
+            {
+                output = Path.GetFullPath(output);
+                if (!output.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+                    throw new IOException("Choose a new .json file.");
+                if (File.Exists(output) || File.Exists(output + ".meta"))
+                    throw new IOException("This asset already exists. Choose a new file name.");
+                var folder = Path.GetDirectoryName(output);
+                var manifestPath = bundle ? Path.Combine(folder, "manifest.json") : null;
+                if (manifestPath != null && File.Exists(manifestPath))
+                    throw new IOException("manifest.json already exists in this folder.");
+
+                var payload = BuildExportPayload(prefab, viewport, resize, wrap, reportUnused, bundle, Path.GetFileName(output));
+                var answer = await Kernel.Run("export-design", payload);
+                if (this == null || rootVisualElement.panel == null) return;
+                var content = answer.At("content").Str();
+                if (!answer.At("ok").Flag() || string.IsNullOrEmpty(content))
+                    throw new InvalidDataException(answer.At("error").Str() ?? "No design returned.");
+
+                var report = answer.At("report");
+                var images = report.At("images").Obj();
+                RestoreBundleFiles.Write(output, content, manifestPath, answer.At("manifest"), images, payload.At("sprites").Obj());
+                var changes = report.At("adjustments").Arr();
+                var unused = report.At("unusedOverrides").Arr();
+                var summary = $"Exported {report.At("nodes").Int()} layers to {Path.GetFileName(output)}";
+                if (manifestPath != null) summary += $" with manifest and {images?.Count ?? 0} sprites";
+                if (changes.Count > 0) summary += $"\nAdjustments: {changes.Count}";
+                if (unused.Count > 0) summary += $"\nUnused overrides: {unused.Count}";
+                var details = summary + "\n" + output + (manifestPath != null ? "\n" + manifestPath : "")
+                    + "\n\nExport limitations\n" + string.Join(", ", report.At("omitted").Arr().Select(x => x.Str()));
+                if (changes.Count > 0 || unused.Count > 0)
+                {
+                    var log = Path.Combine(Kernel.WorkDirectory, "LastExport.json");
+                    Directory.CreateDirectory(Kernel.WorkDirectory);
+                    try
+                    {
+                        File.WriteAllText(log, Json.Write(new Dictionary<string, object> { ["output"] = output, ["report"] = report }));
+                        details += "\n\nAdjustment report\n" + log;
+                    }
+                    catch (IOException) { details += "\n\n" + Json.Write(report); }
+                }
+                exportedFile = output;
+                exportDetail = details;
+                reverseStatus = null;
+                topBar.ShowResult(summary, details, null);
+                RefreshTopBar();
+            }
+            catch (Exception ex)
+            {
+                Dispatch(EditorCmd.ReportError("Could not export design. " + ex.Message));
+            }
         }
 
-        async Task GenerateSelected()
+        async Task GenerateActiveOrSelected()
         {
-            var n = SelectedNode();
-            if (n == null || !foldState.CanGenerate) return;
+            if (state.BlockingBusy || string.IsNullOrEmpty(W.CurrentDoc) || treePane == null) return;
+            var selected = treePane.GetSelectedNodes();
+            var roots = RoundtripActions.GeneratableRoots(selected, foldState.FindNode);
+            if (roots.Count == 0) return;
+            try
+            {
+                if (selected.Count > 1) await actions.GenerateBulk(selected, foldState.FindNode);
+                else await GenerateSelected(roots[0]);
+            }
+            catch (Exception ex)
+            {
+                Debug.LogException(ex);
+                Dispatch(EditorCmd.ReportError("Generation failed. " + ex.Message));
+            }
+        }
+
+        async Task GenerateSelected(TreeNode n)
+        {
             var asset = await actions.GeneratePrefab(n, into: foldState.FindNode(n.parent)?.unity);
+            if (treePane == null || !treePane.IsSelected(n.id) || treePane.SelectedCount != 1) return;
             if (asset is GameObject genGo)
             {
                 var gid = Apply.Gid(genGo);
@@ -1552,10 +1999,12 @@ namespace F2U
                         }
                         return;
                     case KeyCode.R:
+                        if (topBar.IsReverseMode) { e.StopPropagation(); return; }
                         if (!state.BlockingBusy && !string.IsNullOrEmpty(W.CurrentDoc)) _ = actions?.RunSync();
                         e.StopPropagation();
                         return;
                     case KeyCode.G:
+                        if (topBar.IsReverseMode) { e.StopPropagation(); return; }
                         _ = GenerateActiveOrSelected();
                         e.StopPropagation();
                         return;
@@ -1601,38 +2050,15 @@ namespace F2U
             {
                 case KeyCode.P:
                 {
-                    if (CanEditRules)
-                    {
-                        if (treePane != null && treePane.SelectedCount > 1)
-                        {
-                            var sel = treePane.GetSelectedNodes();
-                            var on = !FigmaTreePane.AreAllSelectedPassThrough(sel);
-                            _ = actions?.SetBulkWholeRule(sel, "pass", on, on ? "Pass-through" : "Remove Pass-through", foldState.FindNode);
-                        }
-                        else
-                        {
-                            var n = foldState.SelectedNode;
-                            if (n != null && n.names.Count > 0)
-                            {
-                                var on = FigmaTreePane.IsPassThrough(n);
-                                if (!on) ApplyNodeScopeWithChoice(n, "pass");
-                                else
-                                {
-                                    var key = FigmaTreePane.ResolvePassKey(n);
-                                    if (!string.IsNullOrEmpty(key))
-                                        _ = actions?.SetPair(new List<object> { key, "", "pass", "" }, false, "Remove Pass-through");
-                                }
-                            }
-                        }
-                    }
+                    if (CanEditRules) treePane?.ToggleSelectedPass();
                     e.StopPropagation();
                     return;
                 }
                 case KeyCode.X:
                 {
-                    if (CanEditRules)
+                    if (CanEditRules && treePane != null && treePane.SelectedCount > 0)
                     {
-                        if (treePane != null && treePane.SelectedCount > 1)
+                        if (treePane.SelectedCount > 1)
                         {
                             var sel = treePane.GetSelectedNodes();
                             var on = !FigmaTreePane.AreAllSelectedExcluded(sel);
@@ -1640,7 +2066,7 @@ namespace F2U
                         }
                         else
                         {
-                            var n = foldState.SelectedNode;
+                            var n = treePane.FocusedNode;
                             if (n != null && n.names.Count > 0)
                             {
                                 var on = FigmaTreePane.IsExcluded(n);
@@ -1677,8 +2103,50 @@ namespace F2U
             if (!W.OpenDoc(path)) return false;
             RoundtripSettings.MigrateLegacyDocFilesIfNeeded(W.CurrentDoc);
             Dispatch(EditorCmd.OpenDoc(W.CurrentDoc));
-            _ = Reload();
+            _ = LoadPickedDocument(W.CurrentDoc);
             return true;
+        }
+
+        /// <summary>
+        /// 打开ZIP时只自动同步已有生成记录的预制体，新建预制体由用户手动触发
+        /// </summary>
+        async Task LoadPickedDocument(string path)
+        {
+            try
+            {
+                await Reload(true);
+                if (path != W.CurrentDoc || !path.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)
+                    || !string.IsNullOrEmpty(CurrentError) || foldState.ActiveDoc == null)
+                {
+                    return;
+                }
+                foreach (var frame in foldState.ActiveDoc.frames)
+                {
+                    var root = foldState.FindNode(frame.id);
+                    if (root == null || !W.PrefabRule("prefabExports", root.key).At("auto").Flag())
+                    {
+                        continue;
+                    }
+                    if (string.IsNullOrEmpty(root.unity) || Apply.Resolve(root.unity) == null)
+                    {
+                        continue;
+                    }
+                    if (W.RowsReadOnlyAt(RoundtripSettings.RecordsFile(path))
+                        .Any(row => row[0].Str() == root.key && row[2].Str() == root.unity))
+                    {
+                        await actions.RunSync(-1, true);
+                    }
+                    if (path != W.CurrentDoc)
+                    {
+                        return;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Dispatch(EditorCmd.ReportError(ex.Message));
+                Debug.LogException(ex);
+            }
         }
 
         internal void CloseDocFromOp() => CloseDoc();

@@ -399,7 +399,6 @@ namespace F2U
             emptyStateBox.Add(emptyResetBtn);
             Root.Add(emptyStateBox);
 
-            Root.RegisterCallback<DetachFromPanelEvent>(_ => Dispose());
             UpdateVisibility();
         }
 

@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using UnityEditor;
 
@@ -131,19 +132,55 @@ namespace F2U
 
         public static bool Writable(string path) => Unwritable(path) == null;
 
-        public static string Unwritable(string path)
+        public static string Unwritable(string path) => RuleBlockReason(path, saving: false);
+
+        internal static string SaveBlockReason(string path) => RuleBlockReason(path, saving: true);
+
+        static bool ValidRule(Dictionary<string, object> table) =>
+            table.At("pairs") is List<object> pairs && pairs.All(r =>
+                r is List<object> row && row.Count == 4 && row.All(v => v is string) && ((string)row[2]).Length > 0);
+
+        static string ReadForSave(string path)
         {
-            if (path == null || !path.StartsWith("Assets/")) return "Read-only package file";
+            // Preflight write access without truncating anything in a multi-file save.
+            using var file = File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.Read);
+            using var reader = new StreamReader(file);
+            return reader.ReadToEnd();
+        }
+
+        static string RuleBlockReason(string path, bool saving)
+        {
+            if (path == null || !path.StartsWith("Assets/", StringComparison.Ordinal)) return "Outside Assets (read-only)";
+            if (path.Split('/').Any(s => string.IsNullOrWhiteSpace(s) || s == "." || s == ".."
+                || s.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)) return "Invalid rule table path";
+            if (!path.EndsWith(".json", StringComparison.OrdinalIgnoreCase)) return "Expected a JSON rule table";
             if (RoundtripSettings.IsRecords(path)) return "Generated record file, not a rule table";
-            if (!System.IO.File.Exists(path)) return null;
-            if ((System.IO.File.GetAttributes(path) & System.IO.FileAttributes.ReadOnly) != 0) return "File is read-only";
             try
             {
-                if (Workspace.instance.TableAt(path) == null) return "Unable to parse rule table";
+                var w = Workspace.instance;
+                var pending = w.FindPending(path);
+                var exists = File.Exists(path);
+                if (Directory.Exists(path)) return "Rule table path is a directory";
+                if (exists && (File.GetAttributes(path) & FileAttributes.ReadOnly) != 0) return "File is read-only";
+                if (!exists && pending == null && !RoundtripSettings.SamePath(path, RoundtripSettings.DocumentRule(w.CurrentDoc)))
+                    return "Missing rule file";
+                if (saving)
+                {
+                    // TableAt prefers pending edits. Check the file being replaced independently.
+                    var disk = exists ? ReadForSave(path) : null;
+                    if (exists && !ValidRule(Workspace.TableOf(disk))) return "Unable to parse rule table on disk";
+                    if (pending == null) return "No pending rule edits";
+                    if (pending.remove && string.IsNullOrEmpty(pending.ruleBaseHash)) return "Cannot verify file for deletion";
+                    if (pending.remove && exists && File.Exists(path + ".meta")) ReadForSave(path + ".meta");
+                    if (!string.IsNullOrEmpty(pending.ruleBaseHash) && pending.ruleBaseHash != Workspace.RuleHash(disk)
+                        && disk != w.ContentOf(path)) return "Rule table changed on disk. Review the file before saving.";
+                }
+                if (pending?.remove != true && (pending != null || exists) && !ValidRule(w.TableAt(path)))
+                    return "Unable to parse rule table";
             }
-            catch (Exception ex) when (ex is System.IO.IOException || ex is UnauthorizedAccessException)
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is InvalidOperationException)
             {
-                return "Unable to read file: " + ex.Message;
+                return "Unable to access file: " + ex.Message;
             }
             return null;
         }
@@ -157,6 +194,8 @@ namespace F2U
                 return null;
             }
             var target = RoundtripSettings.WriteTargetOf(doc);
+            // Read the latest rows before editing, even if Unity has not imported an external change yet.
+            if (!string.IsNullOrEmpty(target) && w.FindPending(target) == null) w.ForgetTable(target);
             var why = Unwritable(target);
             if (why != null)
             {
@@ -167,18 +206,25 @@ namespace F2U
             return target;
         }
 
-        public static int PendingRuleFileCount()
+        // The counter, preview, save and discard must all act on the same files.
+        // Pending also contains edits to generated assets and to other documents.
+        internal static List<string> PendingRulePaths()
         {
             var w = Workspace.instance;
-            var currentTarget = RoundtripSettings.WriteTargetOf(w.CurrentDoc);
-            return w.pending
-                .Where(p => p != null && !string.IsNullOrEmpty(p.path) && !RoundtripSettings.IsRecords(p.path)
-                    && (RoundtripSettings.SamePath(p.path, currentTarget) || RoundtripSettings.Tables.Any(r => RoundtripSettings.SamePath(p.path, r))))
+            if (w.pending.Count == 0) return new List<string>();
+            var docRule = RoundtripSettings.DocumentRule(w.CurrentDoc);
+            return w.pending.Where(p => p != null && !string.IsNullOrEmpty(p.path))
                 .Select(p => p.path.Replace('\\', '/'))
+                .Where(path => path.EndsWith(".json", StringComparison.OrdinalIgnoreCase)
+                    && !RoundtripSettings.IsRecords(path)
+                    && (RoundtripSettings.SamePath(path, docRule)
+                        || RoundtripSettings.Tables.Any(t => RoundtripSettings.SamePath(t, path))))
                 .Distinct(StringComparer.OrdinalIgnoreCase)
-                .Count();
+                .OrderBy(path => path, StringComparer.OrdinalIgnoreCase)
+                .ToList();
         }
 
+        public static int PendingRuleFileCount() => PendingRulePaths().Count;
         public static bool HasRulePending() => PendingRuleFileCount() > 0;
     }
 }

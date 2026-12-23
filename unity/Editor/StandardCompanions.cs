@@ -28,6 +28,37 @@ namespace F2U
 
     sealed class TmpCompanion : IRoundtripCompanion, IRoundtripLockReasonProvider
     {
+        // A SerializedProperty write bypasses TMP's font setter. Carry only
+        // the prior font's default atlas material along to the new font.
+        // Never claim a custom preset or create a new instance override.
+        internal static SerializedProperty DefaultMaterialChange(SerializedProperty font, SerializedProperty next, out Object replacement)
+        {
+            replacement = null;
+            if (font.propertyType != SerializedPropertyType.ObjectReference || next == null
+                || next.propertyType != SerializedPropertyType.ObjectReference) return null;
+            var owner = font.serializedObject.targetObject;
+            if (owner == null || !owner.GetType().Name.StartsWith("TextMeshPro", StringComparison.Ordinal)
+                || PrefabUtility.IsPartOfPrefabInstance(owner)) return null;
+            var material = font.serializedObject.FindProperty("m_sharedMaterial");
+            if (material == null || material.propertyType != SerializedPropertyType.ObjectReference
+                || RoundtripCompanions.IsLocked(owner, material.propertyPath)) return null;
+
+            Object DefaultOf(Object asset)
+            {
+                if (asset == null) return null;
+                using var data = new SerializedObject(asset);
+                var property = data.FindProperty("material");
+                return property?.propertyType == SerializedPropertyType.ObjectReference ? property.objectReferenceValue : null;
+            }
+
+            var current = material.objectReferenceValue;
+            if (current == null && material.objectReferenceInstanceIDValue != 0) return null;
+            if (current != null && current != DefaultOf(font.objectReferenceValue)) return null;
+            replacement = DefaultOf(next.objectReferenceValue);
+            if (replacement == null || replacement == current) return null;
+            return material;
+        }
+
         static readonly Dictionary<string, string> HAlign = new Dictionary<string, string>
         {
             ["LEFT"] = "Left",
@@ -81,6 +112,11 @@ namespace F2U
                 case "m_fontColor":
                 {
                     if (figmaKind != "paints" || prop.propertyType != SerializedPropertyType.Color) return false;
+                    if (PaintExtractPure.TryTextGradient(figmaValue, out var r, out var g, out var b, out var a))
+                    {
+                        prop.colorValue = new Color((float)r, (float)g, (float)b, (float)a);
+                        return true;
+                    }
                     if (!PaintFacts.TryExtract(figmaValue, out var isNone, out var color, out var img, out _, out _) || img != null)
                     {
                         reason = "figma";
@@ -268,6 +304,39 @@ namespace F2U
 
         public bool TryConvert(string figmaKind, object figmaValue, Object target, string propertyPath, SerializedProperty prop, out string reason)
         {
+            // Normalize optional paint fields only at the Unity boundary.
+            // Array elements can be reused when an image becomes a solid.
+            object Paint(object item)
+            {
+                if (!(item is Dictionary<string, object> paint)) return item;
+                return new Dictionary<string, object>(paint)
+                {
+                    ["imageScaleMode"] = paint.At("imageScaleMode").Str() ?? paint.At("scaleMode").Str() ?? "FILL",
+                    ["sprite"] = paint.At("sprite"),
+                };
+            }
+            if (propertyPath == "fillPaints" && figmaValue is Dictionary<string, object> stack &&
+                stack.At("layers") is List<object> layers)
+                figmaValue = new Dictionary<string, object>(stack) { ["layers"] = layers.ConvertAll(Paint) };
+            else if (propertyPath == "strokePaints" && figmaValue is List<object> strokes)
+                figmaValue = strokes.ConvertAll(Paint);
+            if (figmaKind == "paints" && propertyPath == "sprite" && prop.propertyType == SerializedPropertyType.ObjectReference)
+            {
+                if (!PaintExtractPure.TryGetSurfaceImage(figmaValue, out var hash, out var spriteRef))
+                {
+                    reason = "figma";
+                    return false;
+                }
+                var sprite = hash == null ? null : Apply.Asset(spriteRef) as Sprite;
+                if (hash != null && sprite == null)
+                {
+                    reason = "image:" + hash;
+                    return false;
+                }
+                prop.objectReferenceValue = sprite;
+                reason = null;
+                return true;
+            }
             var errors = Mirror.Write(new Apply.PropertySlot(prop), figmaValue, propertyPath);
             reason = errors.Count == 0 ? null : "mirror: " + string.Join("; ", errors);
             return errors.Count == 0;

@@ -517,6 +517,7 @@ namespace F2U
                         case SerializedPropertyType.String: return MirrorShape.String;
                         case SerializedPropertyType.Enum: return MirrorShape.Enum;
                         case SerializedPropertyType.Color: return MirrorShape.Color;
+                        case SerializedPropertyType.ObjectReference: return MirrorShape.Reference;
                         case SerializedPropertyType.Vector2: case SerializedPropertyType.Vector3: case SerializedPropertyType.Vector4: return MirrorShape.Vector;
                         case SerializedPropertyType.Generic: return p.isArray ? MirrorShape.List : MirrorShape.Struct;
                         default: return MirrorShape.Other;
@@ -549,6 +550,15 @@ namespace F2U
             }
 
             public IMirrorSlot Field(string name) => new PropertySlot(p.FindPropertyRelative(name));
+            public bool SetReference(object value)
+            {
+                if (value == null) { p.objectReferenceValue = null; return true; }
+                if (string.IsNullOrEmpty(value.At("guid").Str()) || value.At("$ref") == null) return false;
+                var asset = Asset(value);
+                if (asset == null) return false;
+                p.objectReferenceValue = asset;
+                return p.objectReferenceValue == asset;
+            }
             public IMirrorSlot Element(int index) => new PropertySlot(p.GetArrayElementAtIndex(index));
             public void Resize(int count) => p.arraySize = count;
             public void SetNumber(double value) { if (p.propertyType == SerializedPropertyType.Integer) p.longValue = (long)value; else p.doubleValue = value; }
@@ -682,7 +692,7 @@ namespace F2U
         static float Part(object v, string key, float fallback) => v.At(key) is double d ? (float)d : fallback;
         static int PartInt(object v, string key, int fallback) => v.At(key) is double d ? (int)System.Math.Round(d) : fallback;
 
-        static Object Asset(object v)
+        internal static Object Asset(object v)
         {
             var guid = v.At("guid").Str();
             var id = v.At("$ref") is double n ? ((long)n).ToString(CultureInfo.InvariantCulture) : v.At("$ref").Str();
@@ -781,6 +791,34 @@ namespace F2U
             if (IsUiGraphic(t) && go.GetComponent<CanvasRenderer>() == null)
                 go.AddComponent<CanvasRenderer>();
             return go.AddComponent(t);
+        }
+
+        // A decorative stroke in front of a control must not steal its clicks.
+        // For generated objects only, make the explicit handler's rectangle
+        // the hit target, even when all the visible art is on children.
+        internal static void ConfigureGeneratedInput(GameObject go, bool newObject)
+        {
+            var selectable = go.GetComponent<UnityEngine.UI.Selectable>();
+            var interactive = selectable != null ||
+                go.GetComponent<UnityEngine.EventSystems.IPointerClickHandler>() != null ||
+                go.GetComponent<UnityEngine.EventSystems.IPointerDownHandler>() != null ||
+                go.GetComponent<UnityEngine.EventSystems.IDragHandler>() != null ||
+                go.GetComponent<UnityEngine.EventSystems.IScrollHandler>() != null ||
+                go.GetComponent<UnityEngine.EventSystems.IPointerEnterHandler>() != null;
+            var graphic = go.GetComponent<UnityEngine.UI.Graphic>();
+            if (!interactive)
+            {
+                if (newObject && graphic != null) graphic.raycastTarget = false;
+                return;
+            }
+            if (graphic == null)
+            {
+                var image = go.AddComponent<UnityEngine.UI.Image>();
+                image.color = Color.clear;
+                graphic = image;
+            }
+            graphic.raycastTarget = true;
+            if (selectable != null && selectable.targetGraphic == null) selectable.targetGraphic = graphic;
         }
 
         static int ClassIdOf(System.Type t)
@@ -933,12 +971,12 @@ namespace F2U
             return c;
         }
 
-        public static string Add(Dictionary<string, object> answer, string records, Transform holder, out List<GameObject> made, out List<string> kernels, out string problem, Dictionary<string, GameObject> known = null)
+        public static string Add(Dictionary<string, object> answer, string records, Transform holder, out List<GameObject> made, out List<string> kernels, out string problem, Dictionary<string, GameObject> known = null, Dictionary<string, GameObject> created = null)
         {
             made = new List<GameObject>();
             kernels = new List<string>();
             var problems = new List<string>();
-            var byKernel = known != null ? new Dictionary<string, GameObject>(known) : new Dictionary<string, GameObject>();
+            var byKernel = created ?? (known != null ? new Dictionary<string, GameObject>(known) : new Dictionary<string, GameObject>());
             foreach (var entry in answer.At("added").Arr())
             {
                 var parentGid = entry.At("parent").Str();
@@ -963,6 +1001,7 @@ namespace F2U
                         if (mine == null) { problems.Add($"{member.At("key").Str()}: no counterpart in the copy; not made"); continue; }
                         made.Add(mine.gameObject);
                         kernels.Add(member.At("unity").Str());
+                        byKernel[member.At("unity").Str()] = mine.gameObject;
                     }
                 }
                 else if (template != null)
@@ -991,13 +1030,15 @@ namespace F2U
                 {
                     go = new GameObject(entry.At("name").Str() ?? "node", typeof(RectTransform));
                     go.transform.SetParent(parent.transform, false);
-                    foreach (var addr in entry.At("components").Arr().Select(x => x.Str()))
-                    {
-                        var t = TypeOf(addr);
-                        if (t == null || t == typeof(RectTransform) || t == typeof(Transform) || t == typeof(GameObject)) continue;
-                        try { AddComponentSafe(go, t); } catch (System.Exception e) { problems.Add($"{entry.At("key").Str()}: component {addr} not added: {e.Message}"); }
-                    }
                 }
+                foreach (var addr in entry.At("components").Arr().Select(x => x.Str()))
+                {
+                    var t = TypeOf(addr);
+                    if (t == null || t == typeof(RectTransform) || t == typeof(Transform) || t == typeof(GameObject)) continue;
+                    if ((template != null || copy != null) && go.GetComponent(t) != null) continue;
+                    try { AddComponentSafe(go, t); } catch (System.Exception e) { problems.Add($"{entry.At("key").Str()}: component {addr} not added: {e.Message}"); }
+                }
+                if (template == null && copy == null) ConfigureGeneratedInput(go, true);
                 var kernelId = entry.At("unity").Str();
                 byKernel[kernelId] = go;
                 made.Add(go);

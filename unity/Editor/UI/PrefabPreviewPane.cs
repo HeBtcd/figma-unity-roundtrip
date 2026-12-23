@@ -49,8 +49,6 @@ namespace F2U
             warnIcon.style.display = DisplayStyle.None;
             status.Add(warnIcon);
             Add(status);
-
-            RegisterCallback<DetachFromPanelEvent>(_ => Dispose());
         }
 
         void EnsureLifecycleHooks()
@@ -63,6 +61,7 @@ namespace F2U
 
         public void Dispose()
         {
+            ticket.Next();
             if (lifecycleHooked)
             {
                 AssemblyReloadEvents.beforeAssemblyReload -= Dispose;

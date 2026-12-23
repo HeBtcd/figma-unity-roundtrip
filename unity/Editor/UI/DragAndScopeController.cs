@@ -457,7 +457,8 @@ namespace F2U
             return null;
         }
 
-        public void ChooseScope(TreeNode n, Vector2 at, Action<string> write, Func<int, bool> legal = null)
+        public void ChooseScope(TreeNode n, Vector2 at, Action<string> write, Func<int, bool> legal = null,
+            int selectedCount = 0, Action applySelected = null)
         {
             if (n == null || n.names.Count == 0) return;
             var levels = Enumerable.Range(0, n.names.Count).Where(i => legal == null || legal(i)).ToList();
@@ -475,6 +476,7 @@ namespace F2U
 
             var box = new VisualElement { name = "f2u-scope-box" };
             box.AddToClassList("f2u-scopes");
+            box.style.flexDirection = FlexDirection.Column;
             veil.Add(box);
 
             var local = root.WorldToLocal(at);
@@ -489,9 +491,22 @@ namespace F2U
             });
 
             var nodes = allNodes();
+            if (selectedCount > 1 && applySelected != null)
+            {
+                var selected = new Button(() => { CloseScope(); applySelected(); })
+                {
+                    text = $"Selected layers ({selectedCount})",
+                    tooltip = "Add to these layers only. Other instances keep their existing rules.",
+                };
+                selected.AddToClassList("f2u-scope");
+                selected.style.height = 25;
+                selected.style.unityTextAlign = TextAnchor.MiddleLeft;
+                box.Add(selected);
+            }
             var order = levels
                 .Select(i => (
                     key: n.names[i],
+                    index: i,
                     component: i < n.scopes.Count && n.scopes[i] == "component",
                     type: i < n.scopes.Count && n.scopes[i] == "type",
                     count: nodes.Count(x => x.names.Contains(n.names[i]))))
@@ -501,14 +516,40 @@ namespace F2U
             foreach (var c in order)
             {
                 var key = c.key;
+                var info = c.index < n.scopeLabels.Count ? n.scopeLabels[c.index] : default;
+                var caption = c.type ? "All " + key.ToLowerInvariant() + " layers" :
+                    !c.component ? "This layer" :
+                    info.kind == "set" ? "All variants" :
+                    info.kind == "variant" ? "This variant" : "This component";
+                var subject = c.component ? (string.IsNullOrEmpty(info.label) ? ComponentOf(nodes, key) : info.label) : null;
                 var chip = new Button(() => { CloseScope(); write(key); })
                 {
                     name = "f2u-scope-" + (c.component ? "comp" : c.type ? "type" : "own") + "-" + key,
-                    tooltip = c.component ? ComponentOf(nodes, key) : c.type ? key : n.name,
+                    tooltip = (subject ?? (c.type ? key : n.name)) + "\n" + c.count +
+                        (c.count == 1 ? " matching layer in this document" : " matching layers in this document"),
                 };
                 chip.AddToClassList("f2u-scope");
                 chip.Add(NativeUi.Icon(c.component ? "Prefab Icon" : c.type ? "FilterByType" : "GameObject Icon"));
-                chip.Add(new Label(c.count.ToString()));
+                var title = new Label(caption);
+                title.style.minWidth = 108;
+                title.style.unityTextAlign = TextAnchor.MiddleLeft;
+                chip.Add(title);
+                var detail = new Label(subject ?? "");
+                detail.style.flexGrow = 1;
+                detail.style.flexShrink = 1;
+                detail.style.maxWidth = 220;
+                detail.style.overflow = Overflow.Hidden;
+                detail.style.textOverflow = TextOverflow.Ellipsis;
+                detail.style.unityTextAlign = TextAnchor.MiddleLeft;
+                chip.Add(detail);
+                var linked = nodes.Count(x => !string.IsNullOrEmpty(x.unity) && x.names.Contains(key));
+                var count = new Label(linked > 0 && linked < c.count ? $"{linked} linked / {c.count}" : c.count.ToString());
+                count.tooltip = $"{linked} linked to Unity out of {c.count} matching layers in this document";
+                count.style.minWidth = 36;
+                count.style.unityTextAlign = TextAnchor.MiddleRight;
+                chip.Add(count);
+                chip.style.justifyContent = Justify.FlexStart;
+                chip.style.height = 25;
                 chip.RegisterCallback<PointerEnterEvent>(_ => LitKeyChanged?.Invoke(key));
                 chip.RegisterCallback<PointerLeaveEvent>(_ => LitKeyChanged?.Invoke(null));
                 box.Add(chip);
