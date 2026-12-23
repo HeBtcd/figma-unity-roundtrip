@@ -1,12 +1,15 @@
 # figma-unity-roundtrip
 
-`figma-unity-roundtrip` is a table-driven Figma-to-Unity UI generation and non-destructive roundtrip sync toolset for Unity uGUI and Prefabs (`MIT` license, Node.js `>= 22.15`).
+`figma-unity-roundtrip` provides Figma-to-Unity UI generation, non-destructive sync and two independent, lossy tree translations (`MIT` license, Node.js `>= 22.15`).
+
+See [Core algebra and translation](CORE.md) for the programmatic API, compatibility policies and supported fields.
 
 ## Architecture
 
 | Path | Role |
 | --- | --- |
-| `core/` | Pure domain-free reconciliation kernel (`reconcile.mjs`), rule-table parser (`rows.mjs`), and tests including `override-oracle.test.mjs` (reads adapter path from `F2U_ADAPTER`, defaulting to `node_modules/figma-adapter/translator/translator.bundle.mjs`) |
+| `core/` | Pure tree composition, binding and slot resolution (`reconcile.mjs`), rule-table parser (`rows.mjs`), and tests including `override-oracle.test.mjs` (reads adapter path from `F2U_ADAPTER`, defaulting to `node_modules/figma-adapter/translator/translator.bundle.mjs`) |
+| `shell/recipes/` | Directional static uGUI and Figma mappings and an offline reader for self-contained Prefab YAML |
 | `shell/` | Command dispatcher (`cli.mjs`), workspace/project context (`context.mjs`, `model.mjs`), field flattening (`mu.mjs`), and sync orchestration (`unity-sync.mjs`) |
 | `backend/unity/` | Unity YAML, GlobalObjectId (`ids.mjs`), cell, value, and project view modules (`unityfile.mjs`, `view.mjs`) |
 | `frontend/figma/` | Figma document session, identity, declarations, and zip handling |
@@ -18,18 +21,61 @@
 
 ## CLI Usage
 
-`shell/cli.mjs` reads one JSON request from `stdin`, optionally loads an adapter module via `--adapter <path>` or `F2U_ADAPTER`, executes one command (`status`, `tree`, `fields`, `sync`, `add`, `preview`), and writes one JSON response line to `stdout`:
+`shell/cli.mjs` reads one JSON request from `stdin`, optionally loads an adapter module via `--adapter <path>` or `F2U_ADAPTER`, executes one command (`translate`, `status`, `tree`, `fields`, `sync`, `add`, `preview`, `render-ir`), and writes one JSON response line to `stdout`.
 
 ```sh
 node shell/cli.mjs --adapter node_modules/figma-adapter/translator/translator.bundle.mjs
 ```
 
+## Export a screen with component slots
+
+Use the Figma development plugin at `node_modules/figma-adapter/plugin/manifest.json` from this checkout. Export the screen frames as a Roundtrip ZIP. The plugin captures the live children of slotted instances, including empty slots, and retains the component IDs for prefab and property bindings. Open the ZIP in the Unity Roundtrip window, load the project's mapping table, then generate the selected frames. Keep the generated records alongside the prefabs for subsequent syncs.
+
+### Generate nested prefabs from a ZIP
+
+Opening a ZIP from Open or Recent never creates a prefab. Select a frame and click **Generate Prefab** to create the frame and its configured dependencies. Use the frame address (file key and node ID) and the component key from the ZIP. The following example shows the structure of the two optional sections.
+
+```json
+{
+  "prefabExports": {
+    "fileKey;10:1": { "name": "Store", "auto": true, "components": ["cardKey"] }
+  },
+  "prefabComponents": {
+    "cardKey": [
+      ["", "visible", "type:1", "m_IsActive"],
+      ["20:3", "size.x", "type:224", "m_SizeDelta.x"]
+    ]
+  },
+  "pairs": []
+}
+```
+
+Each field row declares the member ID relative to the component (empty for its root), Figma field, Unity component type and serialized property. Nested member IDs use semicolons. The component definition must be present on the ZIP's internal dependencies page. Generation first creates the component prefab and syncs its defaults, then binds its saved members and generates the frame with nested instances. Regular project rules still supply Common prefabs and artwork mappings.
+
+The tool stores the generated Unity IDs under `prefabBindings` in the document's Records file. Keep this file with the outputs. With `"auto": true`, reopening the ZIP syncs a recorded frame only if its prefab still exists. Omit `auto` to sync manually. For a clean build, the source ZIP and project table suffice with the project's existing Common assets.
+
+### Import artwork automatically
+
+For a masked or layered illustration, map the instance's `componentPreview` field to the Sprite property of its Unity image. Include the source component's PNG preview in the Roundtrip ZIP. Generate and Sync use an explicit `asset:<componentKey>` mapping first. Otherwise, for generated objects and their mapped members, Unity imports the component preview as a single Sprite in the configured output folder under `Images/Figma_<sha1>.png`. Equal images share a file. Changed pixels produce a new content hash on the next export and sync. Missing previews are reported. Ordinary `componentId` bindings still require an explicit asset mapping.
+
+### Recover slots from an older export
+
+Older compact ZIPs can omit the inserted children entirely. To recover one, use a local copy saved from the same Figma file and revision. In a working directory outside the Unity Assets folder, extract the original ZIP and run the following from the f2u root:
+
+```sh
+node --input-type=module -e "import {fig2design} from './node_modules/figma-adapter/translator/translator.bundle.mjs'; fig2design(process.argv[1], process.argv[2])" "<local-copy.fig>" "<work>/fig/design.json"
+node scripts/restore-export-slots.mjs "<extracted>/design.json" "<work>/fig/design.json" "<work>/recovered/design.json"
+```
+
+Package the recovered `design.json` at the root of a new ZIP with the source images, rasters and previews. Preserve `_origin.fileKey` so existing mappings still resolve.
+
 ## Setup & Verification
 
 To enable the optional `F2U_FIGMA_GRAPH` runtime assembly (`F2U.FigmaGraph`, `unity/Runtime/FigmaGraph/F2U.FigmaGraph.asmdef`) in a Unity project, add `"com.roundtrip.figma-graph": "https://github.com/HeBtcd/figma-graph.git"` to the host project's `Packages/manifest.json`. Without it, `com.roundtrip` compiles cleanly with `F2U.FigmaGraph` constrained off. Likewise, `F2U.Editor.Simulator` (`unity/Editor/SimulatorBridge/F2U.Editor.Simulator.asmdef`) activates only when `com.hebtcd.editor-simulator` is installed.
 
+The OL3 checkout includes its pinned adapter sources and built plugin and translator under `node_modules`. Run the checks against those tracked copies. A fresh `npm ci` installs the upstream adapter version from the lockfile and replaces OL3's adapter changes.
+
 ```sh
-npm ci --ignore-scripts
 npm test
 npm run check:adapter
 npm run check:editor
