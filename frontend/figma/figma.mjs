@@ -16,6 +16,7 @@ export const DECLARATIONS = {
   'size.x': 'px.width',
   'size.y': 'px.height',
   'fillPaints': 'paints',
+  'sprite': 'paints',
   'strokePaints': 'any',
   'strokeWeight': 'px.width',
   'strokeAlign': 'any',
@@ -37,6 +38,7 @@ export const DECLARATIONS = {
   'maxLines': 'unit',
   'textTruncation': 'any',
   'componentId': 'ref.component',
+  'componentPreview': 'ref.component',
   'textData.characters': 'text.figma',
   'textData.characterStyleIDs': 'styleids',
   'textData.styleOverrideTable': 'styletable',
@@ -77,6 +79,10 @@ export function cellsOf(node) {
   put('name', node.name);
   put('visible', node.visible);
   put('opacity', node.opacity);
+  if (node.clipsContent === undefined && typeof node.frameMaskDisabled === 'boolean')
+    put('clipsContent', !node.frameMaskDisabled, { derived: true });
+  if (node.frameMaskDisabled === undefined && typeof node.clipsContent === 'boolean')
+    put('frameMaskDisabled', !node.clipsContent, { derived: true });
   for (const k of ['m00', 'm01', 'm02', 'm10', 'm11', 'm12'])
     put(`transform.${k}`, node.transform?.[k]);
   if (node.transform && typeof node.transform === 'object') {
@@ -101,12 +107,16 @@ export function cellsOf(node) {
   put('paddingBottom', node.paddingBottom);
   put('cornerRadius', node.cornerRadius);
   put('rectangleCornerRadii', node.rectangleCornerRadii);
-  put('fillPaints', paints(node.fillPaints ?? node.fills));
+  const fp = node.fillPaints ?? node.fills;
+  const fillPaints = paints(fp);
+  put('fillPaints', fillPaints);
   put('strokePaints', paints(node.strokePaints ?? node.strokes));
   put('effects', effects(node.effects));
   put('fillGeometry', geoms(node.fillGeometry));
-  const fp = node.fillPaints ?? node.fills;
-  if (Array.isArray(fp)) fp.forEach((p, i) => put(`fillPaints.${i}`, [paint(p)]));
+  if (Array.isArray(fp)) {
+    put('sprite', fillPaints, { derived: true });
+    fp.forEach((p, i) => put(`fillPaints.${i}`, [paint(p)]));
+  }
   const sp = node.strokePaints ?? node.strokes;
   if (Array.isArray(sp)) sp.forEach((p, i) => put(`strokePaints.${i}`, [paint(p)]));
   if (Array.isArray(node.effects)) node.effects.forEach((ef, i) => put(`effects.${i}`, effect(ef)));
@@ -116,6 +126,7 @@ export function cellsOf(node) {
   put('textAlignVertical', node.textAlignVertical);
   if (node.type === 'TEXT') put('fontName', node.fontName);
   put('componentId', node.componentId);
+  put('componentPreview', node.componentId, { derived: true });
   if (node.type === 'TEXT' || node.textData !== undefined) {
     put('textData.characters', node.textData?.characters ?? node.characters);
     put('textData.characterStyleIDs', node.textData?.characterStyleIDs);
@@ -142,12 +153,13 @@ export const PRINTED_UNLESS = [
   ['dashPattern', [], 'strokePaints'],
   ['rectangleCornerRadiiIndependent', false, 'cornerRadius'],
   ['mixedFields', [], 'name'],
+  ['componentExternal', false, 'componentId'],
   ['symbolData', { symbolOverrides: [] }, 'componentId'],
   ['derivedSymbolData', [], 'componentId'],
   ['componentExternal', false, 'componentId'],
 ];
 
-const STRUCTURE = new Set(['id', 'type', 'children']);
+const STRUCTURE = new Set(['id', 'type', 'children', '_childrenExpanded']);
 const DECOMPOSED = new Set(['transform', 'size', 'textData', 'fills', 'strokes']);
 
 const RGBA0 = { r: 0, g: 0, b: 0, a: 0 };

@@ -23,9 +23,10 @@ const namesOf = (node, scope) => {
   const out = [{ key: node.address, at: 'own' }];
   for (const c of scope) {
     const r = relKey(node.address, c.addr);
-    out.push({ key: componentName(c.token, r), at: 'component', token: c.token });
-    if (c.node.componentSet !== undefined)
-      out.push({ key: componentName(c.node.componentSet, r), at: 'component', token: c.node.componentSet });
+    const variant = c.node.componentSet !== undefined;
+    out.push({ key: componentName(c.token, r), at: 'component', token: c.token, scopeKind: variant ? 'variant' : 'component' });
+    if (variant)
+      out.push({ key: componentName(c.node.componentSet, r), at: 'component', token: c.node.componentSet, scopeKind: 'set' });
   }
   out.push({ key: node.type, at: 'type' });
   return out;
@@ -69,6 +70,18 @@ const indexDoc = doc => {
   return index;
 };
 
+// Build a private source tree for a configured dependency. Never expose its
+// internal canvas as normal page content or mutate the cached document.
+export function componentWorkspace(ws, key, docIndex) {
+  const owner = ws.sessions[docIndex];
+  const master = owner?.index.all.find(e => e.internal && isMasterType(e.node) && e.node.component === key);
+  if (!master) throw new Error(`Missing component definition: ${key}`);
+  const doc = { ...owner.doc, pages: [{ children: [master.node] }] };
+  const index = indexDoc(doc);
+  const authoritative = new Map([[key, index.all[0]]]);
+  return { ...ws, sessions: [{ ...owner, doc, index }], byName: index.byName, authoritative };
+}
+
 const docMemo = new Map();
 const stampMemo = new Map();
 const statOf = p => {
@@ -94,13 +107,14 @@ const stamp = (p, { trustCache = false } = {}) => {
 export function workspace({ work, docs = [], fresh = false, adapter = null, trustCache = false }) {
   const adapterKey = adapter?.path ?? (adapter?.resolveDesign || adapter?.fig2design ? 'custom' : 'none');
   const memoKey = JSON.stringify([work, adapterKey, ...(docs ?? []).map(d => [d, stamp(d, { trustCache: trustCache && !fresh })])]);
-  let loaded = fresh ? null : docMemo.get(memoKey);
-  if (!loaded) {
-    loaded = loadDocs(work, docs, adapter);
-    docMemo.clear();
-    docMemo.set(memoKey, loaded);
-  }
-  return loaded;
+  const cached = fresh ? null : docMemo.get(memoKey);
+  if (cached && cached.resolveDesign === adapter?.resolveDesign && cached.fig2design === adapter?.fig2design
+      && (trustCache || cached.value.sessions.every(s => !/\.zip$/i.test(s.session.source)
+        || fs.existsSync(path.join(s.session.outDirectory, 'doc', 'design.json'))))) return cached.value;
+  const value = loadDocs(work, docs, adapter);
+  docMemo.clear();
+  docMemo.set(memoKey, { value, resolveDesign: adapter?.resolveDesign, fig2design: adapter?.fig2design });
+  return value;
 }
 
 function loadDocs(work, docs, adapter = null) {

@@ -21,7 +21,13 @@ const runsOf = ctx => {
   if (Array.isArray(segs) && segs.length) {
     return segs.filter(s => typeof s?.start === 'number' && typeof s?.end === 'number' && s.end > s.start)
       .sort((a, b) => a.start - b.start)
-      .map(s => ({ start: s.start, end: s.end, style: isObj(s.style) ? s.style : {} }));
+      .map(s => {
+        const style = isObj(s.style) ? { ...s.style } : {};
+        // TMP uses the resolved paints. A Figma style reference is metadata, not a TMP tag.
+        if (typeof style.fillStyleId === 'string' && Array.isArray(style.fillPaints ?? style.fills))
+          delete style.fillStyleId;
+        return { start: s.start, end: s.end, style };
+      });
   }
   return null;
 };

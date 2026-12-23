@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { cellsOf, kindOf } from '../frontend/figma/figma.mjs';
 import { valueOf } from '../backend/unity/value.mjs';
 import { parseGid, gidOf, GID_FILE, GID_REF, parentOf, goOf } from '../backend/unity/unityfile.mjs';
@@ -10,6 +11,7 @@ import { rowsAt, whole } from './context.mjs';
 const PATH_SECTION = {
   'name': 'Identity',
   'componentId': 'Identity',
+  'componentPreview': 'Fill',
   'textData.characters': 'Content',
   'styledTextSegments': 'Content',
   'textData.characterStyleIDs': 'Content',
@@ -54,6 +56,7 @@ const PATH_SECTION = {
 const PATH_LABEL = {
   'name': 'Name',
   'componentId': 'Component',
+  'componentPreview': 'Component Preview',
   'textData.characters': 'Characters',
   'styledTextSegments': 'Text Runs',
   'textData.characterStyleIDs': 'Style IDs',
@@ -135,6 +138,9 @@ export const refOf = (ctx, key) => {
 };
 
 const frameOf = (ctx, e, target, step = () => null, w = null, opts = null) => {
+  // A generated standalone asset has no parent canvas. Its owning section's
+  // frame and the artboard's location in that section are design-time layout.
+  if (opts?.assetRoot) return { x: null, w };
   const g = parseGid(target);
   const held = ctx.held[target];
   const f = !held && g ? ctx.unityFile(g.guid) : null;
@@ -170,7 +176,7 @@ const composed = (ctx, e, target, cells, opts = null) => {
     const t = mul(w, of(Object.fromEntries(K.map(k => [k, out.get(`transform.${k}`)]))));
     for (const k of K) out.set(`transform.${k}`, t[k]);
   }
-  if (!e.parent) { out.set('transform.m02', 0); out.set('transform.m12', 0); }
+  if (!e.parent || opts?.assetRoot) { out.set('transform.m02', 0); out.set('transform.m12', 0); }
   return out;
 };
 
@@ -199,7 +205,29 @@ const imageDefaultOf = (ctx, e, hash, opts) => {
   if (!session || typeof rel !== 'string' || rel.length === 0) return undefined;
   const sourcePath = sourceImageOf(session, rel);
   if (!sourcePath) return undefined;
-  const ext = path.extname(rel).toLowerCase();
+  return generatedImageOf(ctx, hash, sourcePath, opts);
+};
+
+// A component used as an image may include a mask or several paint layers.
+// Use its own exported preview, never the enclosing frame or a child fill.
+const componentImageOf = (ctx, e, opts) => {
+  if (!opts?.imageDefault || !e.node.componentId || !e.node.component) return undefined;
+  const session = sessionOf(ctx, e);
+  const preview = session?.previews?.[session.ident.address(e.node.componentId)];
+  if (!preview) return undefined;
+  const base = session.source.toLowerCase().endsWith('.zip')
+    ? path.join(session.outDirectory, 'doc') : path.dirname(session.source);
+  const sourcePath = path.resolve(preview);
+  if (!sourcePath.startsWith(path.resolve(base, 'previews') + path.sep)
+    || path.extname(sourcePath).toLowerCase() !== '.png' || !fs.statSync(sourcePath, { throwIfNoEntry: false })?.isFile()) return undefined;
+  const hash = 'Figma_' + createHash('sha1').update(fs.readFileSync(sourcePath)).digest('hex');
+  const sprite = generatedImageOf(ctx, hash, sourcePath, opts);
+  if (!sprite && opts.imageDefaults?.has(hash)) return { pendingImage: true };
+  return sprite;
+};
+
+const generatedImageOf = (ctx, hash, sourcePath, opts) => {
+  const ext = path.extname(sourcePath).toLowerCase();
   if (!['.png', '.jpg', '.jpeg'].includes(ext)) return undefined;
   const root = `${ctx.req.generated ?? 'Assets/Roundtrip/Generated'}`.replace(/\\/g, '/').replace(/\/+$/, '');
   if (root !== 'Assets' && !root.startsWith('Assets/')) return undefined;
@@ -215,16 +243,41 @@ const imageDefaultOf = (ctx, e, hash, opts) => {
   return undefined;
 };
 
+// An asset is often reused with different content. Keep an exception attached
+// to the layer AND the source asset, so changing either retires the exception.
+const localAssetKey = (e, key) => `ref:${e.node.address}/${key}`;
+const lookupAsset = (ctx, e, key) => refOf(ctx, localAssetKey(e, key)) ?? refOf(ctx, key);
+
+export function sourceAssetKeys(node) {
+  const keys = new Set();
+  const font = node.fontName;
+  if (font?.family) keys.add(`font:${font.family}/${font.style ?? ''}`);
+  for (const paints of [node.fillPaints, node.strokePaints]) {
+    if (Array.isArray(paints)) for (const p of paints) {
+      const hash = p?.image?.hash ?? p?.imageHash;
+      if (typeof hash === 'string') keys.add(`image:${hash}`);
+    }
+  }
+  return keys.size ? [...keys] : undefined;
+}
+
 const assets = (ctx, e, cells, opts = null) => ({
-  cells, asset: refOf(ctx, assetRefKey(e.node.component)), component: assetRefKey(e.node.component),
-  font: k => refOf(ctx, k), image: hash => refOf(ctx, `image:${hash}`) ?? imageDefaultOf(ctx, e, hash, opts),
+  cells, component: assetRefKey(e.node.component),
+  font: k => lookupAsset(ctx, e, k), image: hash => lookupAsset(ctx, e, `image:${hash}`) ?? imageDefaultOf(ctx, e, hash, opts),
 });
 
 export const valueAt = (ctx, e, field, target, cells = new Map(cellsOf(e.node).map(x => [x.path, x.v])), opts = null) => {
   if (!cells.has(field)) return {};
   const out = {};
   const own = field.startsWith('transform.') ? composed(ctx, e, target, cells, opts) : cells;
-  const v = valueOf(kindOf(field), own.get(field), assets(ctx, e, own, opts));
+  const kind = kindOf(field);
+  const refs = assets(ctx, e, own, opts);
+  if (kind === 'ref.component') {
+    refs.asset = refOf(ctx, refs.component);
+    if (!refs.asset && field === 'componentPreview') refs.asset = componentImageOf(ctx, e, opts);
+    if (refs.asset?.pendingImage) return refs.asset;
+  }
+  const v = valueOf(kind, own.get(field), refs);
   if (v.missing === undefined) out.value = v.v;
   else out.missing = v.missing;
   const box = /^(transform|size)\./.test(field) ? frameOf(ctx, e, target, () => null, null, opts).x?.node.size : null;
@@ -241,10 +294,22 @@ export const valueAt = (ctx, e, field, target, cells = new Map(cellsOf(e.node).m
 
 const refsOf = (ctx, e, c, cells) => {
   const keys = [];
-  if (c.path === 'componentId' && e.node.component) keys.push(assetRefKey(e.node.component));
+  if (c.decl === 'ref.component' && e.node.component) keys.push(assetRefKey(e.node.component));
   const ask = k => { keys.push(k); return undefined; };
   valueOf(kindOf(c.path), c.v, { cells, component: assetRefKey(e.node.component), font: ask, image: hash => ask(`image:${hash}`) });
-  return [...new Set(keys)].map(key => ({ key, label: refLabelOf(e, key), rows: rowsAt(ctx, key).filter(whole) }));
+  return [...new Set(keys)].map(key => ({
+    key, label: refLabelOf(e, key),
+    rows: [...rowsAt(ctx, localAssetKey(e, key)), ...rowsAt(ctx, key)].filter(whole),
+  }));
+};
+
+// The binding is anchored at m00 but writes the complete linear transform.
+// Use the same mirror decomposition as Land.cs, in the layer's own coordinates.
+const rotationDisplay = cells => {
+  const { m00, m01, m10, m11 } = valueOf('rotation', null, { cells }).v;
+  const mirror = m00 * m11 - m01 * m10 < 0 ? -1 : 1;
+  const degrees = -Math.atan2(mirror * m10, mirror * m00) * 180 / Math.PI;
+  return `${Number(degrees.toFixed(4))}°`;
 };
 
 export const fieldsOf = (ctx, e, ls, extra = {}) => {
@@ -257,7 +322,9 @@ export const fieldsOf = (ctx, e, ls, extra = {}) => {
   return all.map(c => ({
     path: c.path,
     value: c.v,
-    ...(c.path === 'componentId' && componentLabelOf(e) ? { displayValue: componentLabelOf(e) } : {}),
+    ...(c.decl === 'ref.component' && componentLabelOf(e) ? { displayValue: componentLabelOf(e) } : {}),
+    ...(c.path === 'transform.m00' ? { displayValue: rotationDisplay(cells) } : {}),
+    ...(c.path === 'fontName' && c.v?.family ? { displayValue: [c.v.family, c.v.style].filter(Boolean).join(' / ') } : {}),
     kind: kindOf(c.path),
     ...displayOf(c.path),
     overrideSource: srcMap?.get(c.path) ?? (c.synthetic ? 'synthetic' : 'own'),
@@ -267,6 +334,7 @@ export const fieldsOf = (ctx, e, ls, extra = {}) => {
       property: l.declared[3],
       value: l.value,
       declared: l.declared,
+      ...(l.contributors ? { contributors: l.contributors } : {}),
       ...(l.clear ? { clear: true } : {}),
     })),
     suppressed: suppByPath?.get(c.path) ?? [],

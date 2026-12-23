@@ -1,5 +1,6 @@
 import fs from 'node:fs';
-import { workspace, projectView, framesOf, relOf } from './model.mjs';
+import path from 'node:path';
+import { workspace, componentWorkspace, projectView, framesOf, relOf, isInternalPage } from './model.mjs';
 export { relOf };
 import { FAMILIES, DEFAULT_FAMILY, targetText, parseGid, GID_FILE, fileModel } from '../backend/unity/unityfile.mjs';
 import { parseRows, tablesOf } from '../core/rows.mjs';
@@ -44,7 +45,13 @@ export const isObject = (ctx, u) => {
 
 export const contextOf = (req, opts = {}) => {
   const trustCache = opts?.trustCache === true && req.refresh !== true;
-  const ws = workspace({ work: req.work, docs: req.docs ?? [], fresh: req.refresh === true, adapter: opts?.adapter ?? null, trustCache });
+  // Target-only refreshes invalidate the Unity view, file and plan caches.
+  // A zip is self-contained. Rehash it even if its stat is unchanged, but
+  // keep the resolved source graph when the complete export is identical.
+  const verify = !trustCache && opts.verifyExports === true && req.docs?.every(d => /\.zip$/i.test(d));
+  const source = workspace({ work: req.work, docs: req.docs ?? [], fresh: req.refresh === true && !verify,
+    adapter: opts?.adapter ?? null, trustCache });
+  const ws = req.componentRoot ? componentWorkspace(source, req.componentRoot, req.doc ?? 0) : source;
   let view = projectView(req.project, req.work, req.packages, req.refresh === true, { trustCache });
   let rowEntry;
   const rc = opts?.rowCache;
@@ -119,7 +126,11 @@ export const memberOfDef = (def, n) => {
   if (rel === null) return null;
   if (rel === '') return def;
   const want = `${def.node.address.split(';')[0]};${rel}`;
-  return (def.scope?.all ?? []).find(x => x.node.address === want) ?? null;
+  // indexDoc registers the node's own address before any component aliases.
+  // An alias with the same spelling is not necessarily the defining node.
+  const scope = def.scope;
+  const candidates = scope?.byName ? scope.byName.get(want) : scope?.all;
+  return candidates?.find(x => x.node.address === want) ?? null;
 };
 
 export const defines = (ctx, e, n) => {
@@ -131,6 +142,10 @@ export const defines = (ctx, e, n) => {
 
 export const docsOf = ctx => ctx.ws.sessions.map(({ session, doc, index }) => ({
   source: session.source, id: session.documentId, name: session.file, nodes: index.all.length,
+  assetDir: /\.zip$/i.test(session.source) ? path.join(session.outDirectory, 'doc') : path.dirname(session.source),
+  pages: doc.pages.filter(p => !isInternalPage(p)).map(p => ({
+    id: p.id, name: p.name, roots: (p.children ?? []).map(c => c.id),
+  })),
   ...(session.fileKey ? { fileKey: session.fileKey } : {}),
   ...(session.noIdentity ? { noIdentity: true } : {}),
   frames: framesOf(doc).map(f => ({ id: f.id, name: f.name, w: f.size?.x ?? 0, h: f.size?.y ?? 0,

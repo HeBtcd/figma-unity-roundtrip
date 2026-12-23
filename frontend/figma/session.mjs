@@ -83,6 +83,59 @@ export function designJsonOf(sourcePath, documentDirectory, opts = {}) {
   return designPath;
 }
 
+// Some plugin snapshots expose the same instance leaf through two parents.
+// Keep both placements. The parent id is stable across reordering, whereas
+// a sibling index would silently bind edits to a different occurrence.
+function qualifyPlacements(design) {
+  const first = new Map(), repeated = new Map();
+  function collect(node, parent) {
+    const id = node.id;
+    if (typeof id === "string" && id.includes(";") && !node.children?.length && parent?.id) {
+      const entry = { node, parent: parent.id };
+      if (!first.has(id)) first.set(id, entry);
+      else {
+        if (!repeated.has(id)) repeated.set(id, [first.get(id)]);
+        repeated.get(id).push(entry);
+      }
+    }
+    for (const child of node.children ?? []) collect(child, node);
+  }
+  collect(design.document, null);
+  for (const [id, group] of repeated) {
+    // Distinct data for one id, or duplicate siblings, remain real conflicts.
+    if (new Set(group.map(x => x.parent)).size !== group.length ||
+        new Set(group.map(x => JSON.stringify(x.node))).size !== 1) continue;
+    for (const { node, parent } of group) {
+      node.sourceLayerId = id;
+      node.id = id + "@" + encodeURIComponent(parent);
+      if (design.rasters?.[id]) design.rasters[node.id] = design.rasters[id];
+      if (design._restOverrides?.[id]) design._restOverrides[node.id] = design._restOverrides[id];
+    }
+  }
+}
+
+// The plugin can export the actual instance tree. Expanding those nodes a
+// second time from the master loses slot contents, nested overrides and scale.
+// Keep the plugin data intact and derive only the missing layout for the UI.
+function placeSnapshot(root) {
+  const visit = (node, [a, b, tx, c, d, ty]) => {
+    const { m00: p = 1, m01: q = 0, m02: x = 0, m10: r = 0, m11: s = 1, m12: y = 0 } = node.transform ?? {};
+    const xx = a*p + b*r, xy = a*q + b*s, X = a*x + b*y + tx;
+    const yx = c*p + d*r, yy = c*q + d*s, Y = c*x + d*y + ty;
+    if (node.size && !node.absoluteBoundingBox) {
+      const { x: w, y: h } = node.size;
+      node.absoluteBoundingBox = {
+        x: X + Math.min(0, xx*w) + Math.min(0, xy*h),
+        y: Y + Math.min(0, yx*w) + Math.min(0, yy*h),
+        width: Math.abs(xx*w) + Math.abs(xy*h),
+        height: Math.abs(yx*w) + Math.abs(yy*h),
+      };
+    }
+    for (const child of node.children ?? []) visit(child, [xx, xy, X, yx, yy, Y]);
+  };
+  visit(root, [1, 0, 0, 0, 1, 0]);
+}
+
 export function documentOf(designJsonPath, opts = {}) {
   const design = read(designJsonPath);
   const meta = { origin: design._origin, figName: design._fig?.meta?.file_name, docName: design.document?.name };
@@ -125,7 +178,8 @@ export function documentOf(designJsonPath, opts = {}) {
     collectRestOvs(design.document);
     for (const [k, v] of ovByNodeId) restOverrides.set(k, v);
   }
-  const resolvedDoc = resolveDesign(design);
+  const expanded = !design._fig && design.document && meta.origin?.kind === "plugin" && meta.origin.expandInstances === true;
+  const resolvedDoc = expanded ? design : resolveDesign(design);
   if (design.rasters && !resolvedDoc.rasters) resolvedDoc.rasters = design.rasters;
   if (design.unsupported && !resolvedDoc.unsupported) resolvedDoc.unsupported = design.unsupported;
   if (restOverrides.size > 0 && resolvedDoc.document) {
@@ -141,6 +195,10 @@ export function documentOf(designJsonPath, opts = {}) {
     resolvedDoc._restOverrides = Object.fromEntries(
       [...restOverriddenFields.entries()].map(([id, fields]) => [id, { fields, values: restOverrides.get(id) ?? {} }])
     );
+  }
+  if (expanded) {
+    qualifyPlacements(resolvedDoc);
+    placeSnapshot(resolvedDoc.document);
   }
   if (design.components && !resolvedDoc.components) resolvedDoc.components = design.components;
   if (design.componentSets && !resolvedDoc.componentSets) resolvedDoc.componentSets = design.componentSets;

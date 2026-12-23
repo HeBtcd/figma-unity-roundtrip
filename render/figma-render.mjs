@@ -204,7 +204,8 @@ function matchOverride(o, members, matched) {
 }
 
 function materialize(member, instId, ctx, depth, seen, warnings) {
-  const pseudo = structuredClone(member);
+  // Overrides replace top-level properties. Descendants get their own copies below.
+  const pseudo = { ...member };
   const src = member.id;
   pseudo.id = `${instId};${src}`;
   pseudo.sourceId = src;
@@ -419,7 +420,8 @@ export function renderDocument(docJson, nodeId = null) {
       if (children.length) entry.instanceExpanded = true;
     }
     if (un.length) entry.unsupported = un;
-    entries.push(entry);
+    // Detach nested styles, effects and dashes from the master after projecting to IR.
+    entries.push(n.sourceId !== undefined ? structuredClone(entry) : entry);
     children.forEach((c, i) => walk(c, entry, eff, depth + 1, i, false));
     return entry;
   };
