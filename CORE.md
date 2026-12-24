@@ -137,6 +137,8 @@ const update = planFragments(fragments, { nodes: [
 
 ### 第八公理对双向验收的约束
 
+依据[研究公理第八条「信息论」](https://github.com/HeBtcd/axioms/blob/a023e3525912998d3d4f166f3599ae00dfcf4b19/README.md#information-loss)，FUR 分别验证两个方向承诺保留的信息。
+
 给定方向各自的规则 f 和 g。若 x 与 y 不同且 f(x)=f(y)，只看目标的 g 必然对二者给出相同结果。每个方向单独约定可保留投影 P 和独立预期 Q，验证 P(f(x))=Q(x)。反向另验。对于确实承诺往返保留的字段，可以再验证 P(g(f(x)))=P(x)。没有从双向可调用推导出任意往返恒等、三次翻译稳定或两侧同时同步。
 
 ## 兼容性和边界
