@@ -21,6 +21,8 @@ See [Core algebra and translation](CORE.md) for the programmatic API, compatibil
 
 ## CLI Usage
 
+See [rule ownership and examples](CORE.md) for document overrides, component text properties and nested placement.
+
 `shell/cli.mjs` reads one JSON request from `stdin`, optionally loads an adapter module via `--adapter <path>` or `F2U_ADAPTER`, executes one command (`translate`, `status`, `tree`, `fields`, `sync`, `add`, `preview`, `render-ir`), and writes one JSON response line to `stdout`.
 
 ```sh
@@ -32,6 +34,20 @@ node shell/cli.mjs --adapter node_modules/figma-adapter/translator/translator.bu
 Use the Figma development plugin at `node_modules/figma-adapter/plugin/manifest.json` from this checkout. Export the screen frames as a Roundtrip ZIP. The plugin captures the live children of slotted instances, including empty slots, and retains the component IDs for prefab and property bindings. Open the ZIP in the Unity Roundtrip window, load the project's mapping table, then generate the selected frames. Keep the generated records alongside the prefabs for subsequent syncs.
 
 ### Generate nested prefabs from a ZIP
+
+With **Built-in Default** enabled, **Generate Prefab** discovers the definitions needed by the selected frames. A configured project prefab takes priority. For other instances with a stable component key and a definition in the ZIP, the editor creates shared assets in the output's `Components` folder, in dependency order. Records store the bindings for reuse in this document. Keep the generated prefabs, their Unity metadata and Records together. Reopen the source and use **Sync All** to update linked results.
+
+A new shared prefab includes the defaults from its Figma definition. The editor compares member identity, source and sibling order at each placement. Matching children inherit. A change can remove a default and add a nested instance as native prefab overrides. Records keep these changes in `prefabOverrides` so Sync All can restore inheritance when the design returns to the default. The editor checks object references before applying a structural edit and stops if a safe redirect cannot be determined.
+
+When a design changes, **Sync All** refreshes property values on previously bound members of generated prefabs, starting with their dependencies. Explicit instance rules still take precedence. The first sync of older records records the baseline without changing inherited assets.
+
+An optional rule can map a `ref` field such as `selectOnDown` or `targetGraphic` to a member reference to a child. A trailing question mark permits an absent target. All four directional fields are supported. Configure Explicit navigation on the control if its runtime should follow these links. Unity fills an empty target from a Graphic on the same object during Awake, so a control with an optional graphic link needs a separate raycast surface if it has no artwork of its own. These declarations are an export convention and do not infer links from prototype animations.
+
+For an explicit exception, choose **Document** as the write target, right-click the instance in Layers and select **Use layers for** or **Restore default for**. This affects the next generation for that definition in the document. Existing assets are not rebuilt by this menu action.
+
+For a project template with fixed-size artwork, bind `uniformScaleFactor` to `RectTransform.m_LocalScale.y` alongside the built-in size and rotation mappings. This preserves the local artwork size while scaling the instance, including mirrored instances.
+
+The following explicit recipe is optional.
 
 Opening a ZIP from Open or Recent never creates a prefab. Select a frame and click **Generate Prefab** to create the frame and its configured dependencies. Use the frame address (file key and node ID) and the component key from the ZIP. The following example shows the structure of the two optional sections.
 
