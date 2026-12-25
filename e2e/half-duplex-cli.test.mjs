@@ -105,6 +105,24 @@ test('patch-rules validates tuples, removes matching rows, deduplicates adds, an
   assert.equal(bad.rows.length, 2);
 });
 
+test('a rule patch validates the resulting table and never returns a partial change', () => {
+  const a = ['frame', '', 'type:224', ''];
+  const b = ['card', '', 'type:224', ''];
+  const invalid = ['caption', 'name', 'invalid:bogus', 'm_Name'];
+  const base = [a, b];
+  const failed = dispatch({ command: 'patch-rules', rows: base, remove: [a], add: [
+    ['TEXT', 'visible', 'type:1', 'm_IsActive'], invalid,
+  ] });
+  assert.equal(failed.ok, false);
+  assert.deepEqual(failed.rows, [a, b]);
+  assert.deepEqual(failed.added, []);
+  assert.deepEqual(failed.removed, []);
+  assert.equal(dispatch({ command: 'patch-rules', rows: [invalid] }).ok, false);
+  const local = dispatch({ command: 'patch-rules', rows: base, remove: [a] });
+  assert.deepEqual(local.rows, [b]);
+  assert.deepEqual(base, [a, b]);
+});
+
 test('plan-export returns dry-run loss summary without serialized body, and bundle emits restore manifest', () => {
   const req = {
     source: PREFAB_YAML,

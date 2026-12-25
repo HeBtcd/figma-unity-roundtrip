@@ -1,19 +1,19 @@
 #!/usr/bin/env node
+import { planMasters, masterFingerprint } from './master-sync.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { pathToFileURL } from 'node:url';
-import { contextOf, docsOf } from './context.mjs';
+import { contextOf, docsOf, patchRules } from './context.mjs';
+import { planComponents } from './builtin.mjs';
 import { fieldsOf } from './mu.mjs';
-import { parseRows } from '../core/rows.mjs';
-import { FAMILIES, DEFAULT_FAMILY } from '../backend/unity/unityfile.mjs';
 import { DECLARATIONS } from '../frontend/figma/figma.mjs';
 import { designJsonOf, documentOf } from '../frontend/figma/session.mjs';
 import { renderDocument } from '../render/figma-render.mjs';
 import { translateUI } from './recipes/ugui.mjs';
 import { readPrefab } from './recipes/read-prefab.mjs';
-import { syncReconcile, addReconcile, treeReconcile, fieldLeavesOf, previewReconcile, componentsOf } from './unity-sync.mjs';
+import { syncReconcile, planStructures, addReconcile, treeReconcile, fieldLeavesOf, previewReconcile, componentsOf } from './unity-sync.mjs';
 
 const adapterArgOf = argv => {
   const i = argv.indexOf('--adapter');
@@ -106,8 +106,8 @@ const CAPABILITIES = {
     status: { required: ['project', 'docs'], optional: ['pairs', 'records', 'made'] },
     tree: { required: ['project', 'docs'], optional: ['doc', 'pairs', 'records', 'made'] },
     fields: { required: ['project', 'docs', 'node'], optional: ['doc', 'pairs', 'records', 'made'] },
-    sync: { required: ['project', 'docs'], optional: ['pairs', 'records', 'made', 'objects', 'writtenOverrides', 'refresh', 'projection'] },
-    add: { required: ['project', 'docs', 'node'], optional: ['doc', 'into', 'pairs', 'records', 'made', 'objects'] },
+    sync: { required: ['project', 'docs'], optional: ['pairs', 'records', 'made', 'objects', 'writtenOverrides', 'refresh', 'projection', 'planStructures', 'mastersOnly', 'masterFingerprints', 'structureKeys', 'generatedComponents', 'expandedKeys', 'additiveTypes'] },
+    add: { required: ['project', 'docs', 'node'], optional: ['doc', 'into', 'pairs', 'records', 'made', 'objects', 'componentRoot', 'refreshMaster', 'planMaster', 'planComponents', 'components', 'expandedKeys'] },
     preview: { required: ['project', 'docs', 'node'], optional: ['doc', 'pairs', 'records', 'made', 'objects'] },
     'render-ir': { required: ['docPath'], optional: ['project', 'frameId', 'refresh'] },
     translate: { required: ['direction', 'source'], optional: ['environment'] },
@@ -117,34 +117,9 @@ const CAPABILITIES = {
   },
 };
 
-const patchRules = req => {
-  if (!Array.isArray(req.rows)) throw new Error('patch-rules requires rows array');
-  const rowKey = r => JSON.stringify(r);
-  const removeList = Array.isArray(req.remove) ? req.remove : [];
-  const removeSet = new Set(removeList.map(rowKey));
-  const kept = [];
-  const removed = [];
-  for (const r of req.rows) {
-    if (removeSet.has(rowKey(r))) removed.push(r);
-    else kept.push(r);
-  }
-  const addList = Array.isArray(req.add) ? req.add : [];
-  const parsed = parseRows([addList], FAMILIES, DEFAULT_FAMILY);
-  const seen = new Set(kept.map(rowKey));
-  const added = [];
-  for (const r of parsed.rows) {
-    const k = rowKey(r.raw);
-    if (seen.has(k)) continue;
-    seen.add(k);
-    kept.push(r.raw);
-    added.push(r.raw);
-  }
-  return { ok: parsed.faults.length === 0, rows: kept, added, removed, faults: parsed.faults };
-};
-
 const COMMANDS = {
   capabilities: () => CAPABILITIES,
-  'patch-rules': req => patchRules(req),
+  'patch-rules': patchRules,
   'export-design': (req, opts) => {
     if (!opts.exportDesign) throw new Error('Design export requires the FUR file adapter. ' + (opts.exportError ?? ''));
     return opts.exportDesign(req);
@@ -203,6 +178,17 @@ const COMMANDS = {
     return out;
   },
   sync: (req, opts) => {
+    if (req.planStructures === true) {
+      const ctx = contextOf(req, opts);
+      const changed = [];
+      const masters = planMasters(ctx, changed);
+      if (req.mastersOnly) {
+        const pending = changed.length ? planComponents(ctx, changed[0], componentsOf, changed, true) : { components: [] };
+        if (pending.warnings?.length) throw new Error(pending.warnings.join('\n'));
+        return { structures: [], masters, components: pending.components };
+      }
+      return { ...planStructures(ctx), masters };
+    }
     const answer = syncReconcile(contextOf(req, opts));
     // The editor resolves Unity objects before applying anything. No property
     // payload or diagnostic is needed for that first, strictly read-only pass.
@@ -222,8 +208,11 @@ const COMMANDS = {
   },
   add: (req, opts) => {
     const ctx = contextOf(req, opts);
+    if (req.planComponents === true) return planComponents(ctx, nodeAt(ctx, req), componentsOf);
     const top = req.componentRoot ? ctx.ws.authoritative.get(req.componentRoot) : nodeAt(ctx, req);
-    return addReconcile(ctx, top, req.into);
+    const answer = addReconcile(ctx, top, req.into);
+    if (req.componentRoot) answer.fingerprint = masterFingerprint(top.node);
+    return answer;
   },
   preview: (req, opts) => { const ctx = contextOf(req, opts); return previewReconcile(ctx, docAt(ctx, req), nodeAt(ctx, req)); },
   'render-ir': (req, opts) => {
@@ -251,7 +240,7 @@ const answer = (req, opts = {}) => {
   }
 };
 
-const WORKSPACE_KEYS = ['project', 'work', 'packages', 'docs', 'pairs', 'records', 'made', 'writtenOverrides', 'generated'];
+const WORKSPACE_KEYS = ['project', 'work', 'packages', 'docs', 'pairs', 'records', 'made', 'writtenOverrides', 'generated', 'generatedComponents', 'prefabSlots'];
 
 export function createServer(opts = {}) {
   const rowCache = { pairs: null, records: null, writtenOverrides: null, view: null, value: null };
@@ -262,6 +251,7 @@ export function createServer(opts = {}) {
   const cancelled = new Set();
   let epoch = 0;
   let pendingRefresh = false;
+  let pendingPaths = [];
   let forceDesign = false;
 
   const clearRowCache = () => {
@@ -298,11 +288,13 @@ export function createServer(opts = {}) {
       clearRowCache();
       if (req.refresh === true) {
         pendingRefresh = true;
+        pendingPaths = null;
         forceDesign ||= req.verifyExports !== true;
         serverOpts.irCache.clear();
         unityFileCache.clear();
       } else if (Array.isArray(req.invalidatedPaths) && req.invalidatedPaths.length > 0) {
         pendingRefresh = true;
+        pendingPaths?.push(...req.invalidatedPaths);
         for (const p of req.invalidatedPaths) {
           if (typeof p !== 'string') continue;
           const abs = path.resolve(workspaceState.project ?? '.', p);
@@ -313,7 +305,7 @@ export function createServer(opts = {}) {
           serverOpts.irCache.delete(abs);
           serverOpts.irCache.delete(path.resolve(p));
           for (const [g, cached] of unityFileCache) {
-            if (cached?.abs === abs || cached?.entry?.rel === p) unityFileCache.delete(g);
+            if (cached?.abs === abs.replace(/\.meta$/, '') || cached?.entry?.rel === p) unityFileCache.delete(g);
           }
         }
       }
@@ -332,7 +324,9 @@ export function createServer(opts = {}) {
     if (pendingRefresh && cmd !== 'render-ir') {
       merged.refresh = true;
       pendingRefresh = false;
-      callOpts = { ...serverOpts, trustCache: false, verifyExports: !forceDesign && req.refresh !== true };
+      callOpts = { ...serverOpts, trustCache: false, verifyExports: !forceDesign && req.refresh !== true,
+        invalidatedPaths: req.refresh === true ? null : pendingPaths };
+      pendingPaths = [];
       forceDesign = false;
     }
 

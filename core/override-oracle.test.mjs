@@ -4,15 +4,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
 import { reconcile, canon } from './reconcile.mjs';
-import { dispatch } from '../shell/cli.mjs';
+import { dispatch, loadAdapter } from '../shell/cli.mjs';
 import { fold } from '../backend/unity/ids.mjs';
+import { ADAPTER as BUNDLE_PATH } from '../e2e/tool-pins.mjs';
 
-const ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
-const BUNDLE_PATH = process.env.F2U_ADAPTER
-  ? path.resolve(process.env.F2U_ADAPTER)
-  : path.resolve(ROOT, 'node_modules', 'figma-adapter', 'translator', 'translator.bundle.mjs');
 const TMPG = 'f4688fdb7df04437aeb418b961361dc5';
 const CUSTOM_SCRIPT = '1234567890abcdef1234567890abcdef';
 const YH = ['%YAML 1.1', '%TAG !u! tag:unity3d.com,2011:'];
@@ -21,10 +17,7 @@ const gidX = (t, guid, obj, prefab = '0') => `GlobalObjectId_V1-${t}-${guid}-${o
 const ident = { m00: 1, m01: 0, m02: 0, m10: 0, m11: 1, m12: 0 };
 const guidKiwi = (sessionID, localID) => ({ sessionID, localID });
 
-const loadAdapterBundle = async () => {
-  const mod = await import(pathToFileURL(BUNDLE_PATH).href);
-  return { path: BUNDLE_PATH, fig2design: mod.fig2design, fig2designPath: BUNDLE_PATH, resolveDesign: mod.resolveDesign };
-};
+const loadAdapterBundle = () => loadAdapter(BUNDLE_PATH);
 
 const rngOf = seed => () => {
   seed |= 0;

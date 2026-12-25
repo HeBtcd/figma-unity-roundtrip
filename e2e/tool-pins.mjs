@@ -6,6 +6,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const E2E = path.resolve(fileURLToPath(new URL('.', import.meta.url)));
 const ROOT = path.resolve(E2E, '..');
 
+export const ADAPTER = path.resolve(process.env.F2U_ADAPTER ||
+  path.join(ROOT, 'node_modules', 'figma-adapter', 'translator', 'translator.bundle.mjs'));
+
 export const TOOL_PINS = {
   'unity-editor-simulator': {
     url: 'https://github.com/HeBtcd/unity-editor-simulator.git',

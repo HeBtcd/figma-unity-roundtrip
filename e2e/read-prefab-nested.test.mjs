@@ -4,6 +4,8 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createPrefabResolver, readPrefab } from '../shell/recipes/read-prefab.mjs';
+import { childrenOf, fileModel } from '../backend/unity/unityfile.mjs';
+import { expandNested, parsePrefab } from '../backend/unity/view.mjs';
 
 const A = 'a'.repeat(32), B = 'b'.repeat(32), C = 'c'.repeat(32), script = 'd'.repeat(32);
 const fieldTypes = { [script]: { packed: 'int[]' } };
@@ -72,6 +74,15 @@ ${{ 1: 'GameObject', 224: 'RectTransform', 114: 'MonoBehaviour' }[type]}:
 const resolvePrefab = guid => guid === A ? base : undefined;
 const read = (text, options) => readPrefab(text, { resolvePrefab, fieldTypes, ...options });
 const custom = node => node.parts['MonoBehaviour:' + script];
+const childNames = (host, transform = host.rootTransform) =>
+  host.objects.get(transform).members.m_Children.map(({ $ref }) => {
+    const go = host.objects.get($ref).members.m_GameObject.$ref;
+    return host.objects.get(go).members.m_Name;
+  });
+const placement = (id, index, parent = 11) => [
+  '    - targetCorrespondingSourceObject: ' + asset(parent, A),
+  '      insertIndex: ' + index, '      addedObject: ' + ref(id), '',
+].join('\n');
 
 test('two instances have separate IDs, values and reference namespaces, in parent child order', () => {
   const text = go(1, 2, 0, [778, 888])
@@ -175,6 +186,47 @@ test('an added nested instance can precede an inherited child even when serializ
   const { nodes } = read(text);
   assert.deepEqual(nodes.filter(n => n.parent === '994').map(n => [n.id, n.order]),
     [['1020', 0], ['2010', 1], ['1014', 2]]);
+});
+
+test('sync and expanded prefabs honor added child records across local and nested objects', () => {
+  const prefab = parsePrefab(base, 'Base.prefab');
+  const sourceOf = guid => guid === A ? prefab : undefined;
+  // Same source and two append operations, deliberately opposite file order.
+  const extra = instance(2000, A, 888, [[10, 'm_Name', 'Second']]) + stripped(777, 2000, 224, 11)
+    + go(61, 62, 888) + instance(3000, A, 888, [[10, 'm_Name', 'First']]) + stripped(779, 3000, 224, 11);
+  const additions = '    m_AddedGameObjects:\n' + placement(779, -1) + placement(62, 1) + placement(777, -1);
+  for (const removed of [false, true]) {
+    const records = (removed ? '    m_RemovedGameObjects:\n    - ' + asset(20, A) + '\n' : '') + additions;
+    const text = extra + instance(1000, A, 0, [], records) + stripped(888, 1000, 224, 11);
+    const expected = removed ? ['Node30', 'Node61', 'First', 'Second'] : ['Node20', 'Node61', 'Node30', 'First', 'Second'];
+    const snapshot = read(text).nodes;
+    assert.deepEqual(snapshot.filter(n => n.parent === snapshot[0].id).map(n => n.attrs.name), expected);
+    const model = fileModel(text);
+    const query = () => childrenOf(model, { object: '10', prefab: '1000' }, sourceOf).map(x => x.name);
+    assert.deepEqual(query(), expected);
+    assert.deepEqual(query(), expected, 'cached additions must survive another read');
+    const expanded = expandNested(parsePrefab(text, 'Host.prefab'), sourceOf);
+    assert.deepEqual(childNames(expanded), expected);
+    const variant = expandNested(parsePrefab(instance(9000, B, 0), 'Variant.prefab'), guid => guid === B ? expanded : undefined);
+    assert.deepEqual(childNames(variant), expected);
+  }
+});
+
+test('added children stay scoped to their parent and unlisted children keep file order', () => {
+  const prefab = parsePrefab(base, 'Base.prefab');
+  const sourceOf = guid => guid === A ? prefab : undefined;
+  const records = '    m_AddedGameObjects:\n' + placement(72, 0, 21) + placement(62, 1);
+  const text = instance(1000, A, 0, [], records) + stripped(888, 1000, 224, 11) + stripped(889, 1000, 224, 21)
+    + go(91, 92, 888) + go(71, 72, 889) + go(81, 82, 888) + go(61, 62, 888);
+  const model = fileModel(text);
+  const expanded = expandNested(parsePrefab(text, 'Host.prefab'), sourceOf);
+  const check = (object, transform, expected) => {
+    const sync = childrenOf(model, { object, prefab: '1000' }, sourceOf);
+    assert.deepEqual(sync.map(x => x.name), expected);
+    assert.deepEqual(childNames(expanded, transform), expected);
+  };
+  check('10', expanded.rootTransform, ['Node20', 'Node61', 'Node30', 'Node91', 'Node81']);
+  check('20', expanded.objects.get(expanded.rootTransform).members.m_Children[0].$ref, ['Node71', 'Node40']);
 });
 
 test('preserve quoted Unity escapes, folded whitespace and blank lines in instance values', () => {

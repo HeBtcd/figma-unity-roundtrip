@@ -12,6 +12,8 @@ const PATH_SECTION = {
   'name': 'Identity',
   'componentId': 'Identity',
   'componentPreview': 'Fill',
+  'soleLabel': 'Content',
+  'soleLabelPaints': 'Content',
   'textData.characters': 'Content',
   'styledTextSegments': 'Content',
   'textData.characterStyleIDs': 'Content',
@@ -57,6 +59,8 @@ const PATH_LABEL = {
   'name': 'Name',
   'componentId': 'Component',
   'componentPreview': 'Component Preview',
+  'soleLabel': 'Characters',
+  'soleLabelPaints': 'Text fill',
   'textData.characters': 'Characters',
   'styledTextSegments': 'Text Runs',
   'textData.characterStyleIDs': 'Style IDs',
@@ -94,6 +98,11 @@ const SECTION_ORDER = {
 };
 
 export const displayOf = path => {
+  const property = /^componentProperties\.(.+)\.(value|fillPaints)$/.exec(path);
+  if (property) {
+    const name = property[1].replace(/#\d+:\d+$/, '') || property[1];
+    return { section: 'Content', label: property[2] === 'value' ? name : name + ' fill', sectionOrder: SECTION_ORDER.Content };
+  }
   if (path.startsWith('fillPaints.')) return { section: 'Fill', label: `Fill #${path.slice('fillPaints.'.length)}`, sectionOrder: SECTION_ORDER.Fill };
   if (path.startsWith('strokePaints.')) return { section: 'Stroke', label: `Stroke #${path.slice('strokePaints.'.length)}`, sectionOrder: SECTION_ORDER.Stroke };
   if (path.startsWith('effects.')) return { section: 'Effect', label: `Effect #${path.slice('effects.'.length)}`, sectionOrder: SECTION_ORDER.Effect };

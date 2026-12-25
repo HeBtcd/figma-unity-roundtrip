@@ -1,12 +1,7 @@
-// One mapping invocation. Project code chooses the roles and relationships;
-// composition validates the forest, references and complete winning effects.
-import { compose, forestOf, isObj, keyOf } from './composition.mjs';
+// Optional snapshot contract for mappings with one physical owner per key.
+import { check, forestOf, isObj, keyOf, lowerTree, Rejection, rootsOf, translateFragments } from './composition.mjs';
 
-class Rejection extends Error {}
-
-export function check(condition, code = 'LINK') {
-  if (!condition) throw new Rejection(code);
-}
+export { check, lowerTree, rootsOf, translateFragments };
 
 export const node = (key, name, fields, children) => ({ key, name, fields, children });
 export const ref = (id, part) => ({ $ref: part === undefined ? { id } : { id, part } });
@@ -31,31 +26,6 @@ function reader(records) {
   };
 }
 
-// Lower a tree without teaching project code how to number children or write
-// individual fields. Flat recipes retain sibling order, compact snapshots use
-// preorder so they can be consumed directly without a second traversal.
-export function lowerTree(root, describe, { preorder = false } = {}) {
-  const keys = new Set(), fragments = [];
-  function visit(source, parent, position) {
-    const { key, attrs, parts = {}, children, needs } = describe(source);
-    check(keyOf(key) && !keys.has(key), 'IDENTITY');
-    keys.add(key);
-    check(isObj(attrs) && isObj(parts) && (children === undefined || Array.isArray(children)), 'SOURCE');
-    const writes = Object.entries(attrs).map(([attr, set]) => ({ id: key, attr, set }));
-    for (const [part, values] of Object.entries(parts)) {
-      check(isObj(values), 'SOURCE');
-      for (const [attr, set] of Object.entries(values)) writes.push({ id: key, part, attr, set });
-    }
-    const shape = { id: key, parent, order: preorder ? fragments.length : position, parts: Object.keys(parts) };
-    const fragment = { nodes: [shape], writes };
-    if (needs !== undefined) fragment.needs = needs;
-    fragments.push(fragment);
-    children?.forEach((child, i) => visit(child, key, i));
-  }
-  visit(root, null, 0);
-  return fragments;
-}
-
 // For targets with physical aliases pass these raw fragments directly to
 // planFragments, before ANY slot arbitration takes place.
 export function fragmentsOf(root, direction = 'forward') {
@@ -70,18 +40,6 @@ export function fragmentsOf(root, direction = 'forward') {
     if (children !== undefined) attrs.children = [];
     return { key, attrs, children };
   }, { preorder: true });
-}
-
-// Both profiles use this materializer. The caller chooses the endpoint fields
-// and whether leaf nodes carry an explicit empty children array.
-export function rootsOf(tree, project = n => ({ id: n.id, ...n.attrs, children: [] })) {
-  const byId = new Map(tree.nodes.map(n => [n.id, project(n)]));
-  const roots = [];
-  for (const { id, parent } of tree.nodes) {
-    const dest = parent === null ? roots : byId.get(parent).children;
-    dest.push(byId.get(id));
-  }
-  return roots;
 }
 
 const scalar = v => typeof v === 'string' || typeof v === 'boolean' || Number.isFinite(v);
@@ -141,9 +99,6 @@ function snapshot(tree, previous, manual) {
   check(!faults.length, 'ORPHAN');
   return result;
 }
-
-// The flat recipe API retains its detailed report, including needs and clears.
-export const translateFragments = (source, recipe, environment = {}) => compose(recipe(source, environment));
 
 export function translate(mapping, input) {
   try {

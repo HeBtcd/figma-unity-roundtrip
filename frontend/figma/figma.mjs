@@ -1,6 +1,7 @@
 export const DECLARATIONS = {
   'name': 'string',
   'soleLabel': 'string',
+  'soleLabelPaints': 'paints',
   'visible': 'bool',
   'opacity': 'unit01',
   'blendMode': 'any',
@@ -8,6 +9,7 @@ export const DECLARATIONS = {
   'frameMaskDisabled': 'bool',
   'isMask': 'bool',
   'rotation': 'unit',
+  'uniformScaleFactor': 'unit',
   'transform.m00': 'rotation',
   'transform.m01': 'unit',
   'transform.m02': 'px.left',
@@ -67,7 +69,55 @@ export const DECLARATIONS = {
 
 const PAINT_LAYER = /^(?:fillPaints|strokePaints)\.\d+$/;
 const EFFECT_LAYER = /^effects\.\d+$/;
-export const kindOf = path => DECLARATIONS[path] ?? (PAINT_LAYER.test(path) ? 'paints' : EFFECT_LAYER.test(path) ? 'effects' : 'any');
+export const kindOf = path => {
+  if (typeof path === 'string' && path.startsWith('componentProperties.')) {
+    if (path.endsWith('.value')) return 'string';
+    if (path.endsWith('.fillPaints')) return 'paints';
+  }
+  return DECLARATIONS[path] ?? (PAINT_LAYER.test(path) ? 'paints' : EFFECT_LAYER.test(path) ? 'effects' : 'any');
+};
+
+// A TEXT property belongs to the instance. Its colour belongs to a concrete
+// referencing layer. Never infer that layer from the property value or order.
+function instanceText(node, put) {
+  const props = node.componentProperties ?? {};
+  const keys = Object.keys(props).filter(k => props[k]?.type === 'TEXT').sort();
+  const refs = new Map(keys.map(k => [k, []]));
+  const visible = [];
+  function visit(n, shown) {
+    shown = shown && n.visible !== false;
+    if (n.type === 'TEXT') {
+      refs.get(n.componentPropertyReferences?.characters)?.push(n);
+      if (shown) visible.push(n);
+    } else {
+      for (const child of n.children ?? []) visit(child, shown);
+    }
+  }
+  for (const child of node.children ?? []) visit(child, true);
+
+  for (const key of keys) {
+    const layers = refs.get(key);
+    const label = layers.length === 1 ? layers[0] : null;
+    const value = props[key].value;
+    const fills = label?.fillPaints ?? label?.fills;
+    const colour = Array.isArray(fills) && fills.length ? paints(fills) : undefined;
+    const path = 'componentProperties.' + key;
+    if (typeof value === 'string') put(path + '.value', value);
+    put(path + '.fillPaints', colour, { synthetic: true });
+    if (keys.length === 1) {
+      if (typeof value === 'string') put('soleLabel', value, { synthetic: true });
+      put('soleLabelPaints', colour, { synthetic: true });
+    }
+  }
+  // Compatibility for exports without exposed text properties.
+  if (!keys.length && visible.length === 1) {
+    const layer = visible[0];
+    const value = layer.textData?.characters ?? layer.characters;
+    const fills = layer.fillPaints ?? layer.fills;
+    if (typeof value === 'string') put('soleLabel', value, { synthetic: true });
+    if (Array.isArray(fills) && fills.length) put('soleLabelPaints', paints(fills), { synthetic: true });
+  }
+}
 
 export function cellsOf(node) {
   const out = [];
@@ -77,16 +127,10 @@ export function cellsOf(node) {
     emitted.add(path);
     out.push(extra ? { path, v, decl: kindOf(path), ...extra } : { path, v, decl: kindOf(path) });
   };
-  // Only expose a caption when the instance has one unambiguous visible text layer.
   if (node.type === 'INSTANCE') {
-    const labels = [];
-    const visit = child => {
-      if (child.visible === false || labels.length > 1) return;
-      if (child.type === 'TEXT') labels.push(child.textData?.characters ?? child.characters);
-      else for (const item of child.children ?? []) visit(item);
-    };
-    for (const child of node.children ?? []) visit(child);
-    if (labels.length === 1 && typeof labels[0] === 'string') put('soleLabel', labels[0], { synthetic: true });
+    instanceText(node, put);
+    // Also reset scaled instances when the exporter omits the default.
+    put('uniformScaleFactor', node.uniformScaleFactor ?? 1);
   }
   put('name', node.name);
   put('visible', node.visible);

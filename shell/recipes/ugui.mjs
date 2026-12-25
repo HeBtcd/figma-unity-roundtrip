@@ -1,6 +1,6 @@
 // A deliberately lossy, host-free profile. Read one tree, produce another.
 // Layout is a snapshot in target-local units, never a claim of pixel parity.
-import { lowerTree, translateFragments, rootsOf } from '../../core/kernel.mjs';
+import { lowerTree, rootsOf, translateFragments } from '../../core/composition.mjs';
 
 const vec = v => Number.isFinite(v?.x) && Number.isFinite(v?.y);
 const point = (x, y) => ({ x, y });

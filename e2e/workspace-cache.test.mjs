@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { createServer, dispatch, loadAdapter } from '../shell/cli.mjs';
+import { ADAPTER } from './tool-pins.mjs';
 import { contextOf } from '../shell/context.mjs';
 import { fieldsOf } from '../shell/mu.mjs';
 import { addReconcile, leavesOf, planOf, previewReconcile, syncReconcile } from '../shell/unity-sync.mjs';
@@ -13,7 +14,7 @@ import { fixture, renderDocument, stringify } from '../render/figma-render.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const templates = path.join(root, 'unity', 'Templates');
-const adapter = await loadAdapter(path.join(root, 'node_modules/figma-adapter/translator/translator.bundle.mjs'));
+const adapter = await loadAdapter(ADAPTER);
 const parent = 'GlobalObjectId_V1-2-00000000000000000000000000000000-100-0';
 
 function setup(t) {

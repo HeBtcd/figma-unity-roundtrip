@@ -217,6 +217,24 @@ export const componentOn = (model, g, t, sourceOf) => {
   return null;
 };
 
+// File blocks are not ordered by sibling index. Replay Unity's additions
+// against the surviving inherited children. Only consume links belonging
+// to this parent, retaining the prior fallback for legacy or partial data.
+export function insertAddedChildren(inherited, added, modification, resolve) {
+  if (!added.size) return inherited;
+  const children = [...inherited], pending = new Map(added);
+  for (const record of modification?.m_AddedGameObjects ?? []) {
+    const ref = record.addedObject?.$ref;
+    if (ref == null) continue;
+    const key = resolve(ref);
+    if (!pending.has(key)) continue;
+    const index = record.insertIndex;
+    children.splice(Number.isInteger(index) && index >= 0 ? index : children.length, 0, pending.get(key));
+    pending.delete(key);
+  }
+  return children.concat([...pending.values()]);
+}
+
 export const childrenOf = (model, g, sourceOf) => {
   const go = goOf(model, g, sourceOf);
   const tr = go && transformOf(model, go, sourceOf);
@@ -231,6 +249,8 @@ export const childrenOf = (model, g, sourceOf) => {
   };
   const added = inInstance ? (addedTo(model).kids.get(`${tr.prefab}:${tr.object}`) ?? [])
     .map(a => (a.instance ? rootOf(a.instance) : { $ref: a.object, at: '0' })).filter(Boolean) : [];
+  const local = new Map();
+  const keyOf = (prefab, object) => prefab === '0' ? object : prefab;
   for (const c of [...(t?.members?.m_Children ?? []), ...added]) {
     const cid = `${c?.$ref ?? c ?? ''}`;
     if (!cid || cid === '0') continue;
@@ -251,7 +271,14 @@ export const childrenOf = (model, g, sourceOf) => {
     const cgo = goOf(model, cg, sourceOf);
     const co = cgo && objectOf(model, cgo, sourceOf);
     const name = co?.members?.m_Name;
-    if (name != null) out.push({ g: cgo, name: `${name}` });
+    if (name == null) continue;
+    const child = { g: cgo, name: String(name) };
+    if (c?.at) local.set(keyOf(c.at, cid), child);
+    else out.push(child);
   }
-  return out;
+  if (!local.size) return out;
+  return insertAddedChildren(out, local, membersOf(model, tr.prefab)?.members?.m_Modification, ref => {
+    const { prefab, object } = unstrip(model, ref);
+    return keyOf(prefab, object);
+  });
 };

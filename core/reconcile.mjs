@@ -4,8 +4,7 @@ import {
 } from './composition.mjs';
 
 // Preserve the original public entry points for table and fragment callers.
-export { canon, compose, joinSlots, rankSlots, resolveSlots } from './composition.mjs';
-export { translateFragments as translate } from './kernel.mjs';
+export { canon, compose, joinSlots, rankSlots, resolveSlots, translateFragments as translate } from './composition.mjs';
 
 // Interpret the same declarations against a snapshot. Binding is performed by
 // the original placement/ownership rules. One logical node can own multiple
@@ -17,7 +16,7 @@ export function planFragments(fragments, targetIR, ownership = {}, mounts = {}) 
   const rows = [];
   const source = new Map(nodes.map(({ id, parent, order, parts }) => {
     const place = 'place:' + id, key = 'fields:' + id;
-    if (parent === null && Object.hasOwn(mounts, id)) {
+    if (Object.hasOwn(mounts, id)) {
       if (!keyOf(mounts[id])) throw new TypeError('expected a mount identity');
       rows.push([place, '', '^' + mounts[id], '']);
     }
@@ -48,6 +47,9 @@ export function planFragments(fragments, targetIR, ownership = {}, mounts = {}) 
   for (const { id, parent, parts } of nodes) {
     const create = fresh.get(id);
     if (create) {
+      // A fresh parent has no existing subtree in which to select a mount.
+      if (parent !== null && Object.hasOwn(mounts, id) && fresh.has(parent))
+        faults.push({ kind: 'unplaced', source: id });
       const key = canon(create.parent);
       create.after = tails.get(key) ?? null;
       tails.set(key, { seed: id });
@@ -63,7 +65,7 @@ export function planFragments(fragments, targetIR, ownership = {}, mounts = {}) 
       if (node.parts === null && targetIR.complete === false) needs.add(target);
       else if (!missingParts.has(canon([id, part]))) faults.push({ kind: 'missing-part', source: id, target, part });
     }
-    const expected = parent !== null ? bound.get(parent) : Object.hasOwn(mounts, id) ? mounts[id] : node.parent;
+    const expected = Object.hasOwn(mounts, id) ? mounts[id] : parent !== null ? bound.get(parent) : node.parent;
     if (node.parent == null || node.parent !== expected) continue;
     const prior = positions.get(node.parent);
     if (prior && !lexLess(prior, position)) continue;
@@ -171,7 +173,9 @@ const derivationOf = (nodes, side, faults, siblingsToo) => {
 const sourceOf = (raw, faults) => {
   const nodes = forestOf(raw?.nodes, 'source', faults);
   for (const n of nodes.values()) {
-    n.names = arr(n.raw.names).filter(x => isObj(x) && isStr(x.key) && (x.reach === 'spec' || x.reach === 'comp' || x.reach === 'gen'));
+    n.names = arr(n.raw.names).filter(x => isObj(x) && isStr(x.key) && (
+      x.reach === 'spec' || x.reach === 'gen' ||
+      (x.reach === 'comp' && (x.role === undefined || x.role === 'member' || x.role === 'root'))));
     if (n.names.length !== arr(n.raw.names).length) faults.push({ kind: 'malformed', side: 'source', node: n.id });
     n.facts = new Map();
     for (const [a, f] of Object.entries(isObj(n.raw.facts) ? n.raw.facts : {})) {
@@ -283,7 +287,12 @@ export function collect(sourceIR, targetIR, rules, ownership, policy = {}) {
     return false;
   };
   const strictDescendants = t => { const out = []; const stack = [...(T.nodes.get(t)?.kids ?? [])]; while (stack.length) { const x = stack.pop(); out.push(x); stack.push(...T.nodes.get(x).kids); } return out; };
-  const matches = (s, m) => s.names.flatMap((name, i) => arr(m.get(name.key)).map(row => ({ key: name.key, row, rank: [i, row.table], reach: name.reach })));
+  const matches = (s, m) => s.names.flatMap(({ key, reach, role }, i) =>
+    arr(m.get(key)).map(row => ({ row, rank: [i, row.table], reach, role })));
+  const bestTargets = live => {
+    const best = live.reduce((b, m) => (b === null || lexLess(m.rank, b) ? m.rank : b), null);
+    return [...new Set(live.filter(m => sameRank(m.rank, best)).map(m => m.row.target))].sort();
+  };
 
   const suppressGenSpecOnly = (id, ms, allowComp = false) => {
     for (const m of ms) {
@@ -332,14 +341,20 @@ export function collect(sourceIR, targetIR, rules, ownership, policy = {}) {
     }
     return out;
   };
+  const memberTargets = new Map();
   const evidence = id => {
     const s = S.nodes.get(id);
     const allPairs = matches(s, R.pairs);
     suppressGenSpecOnly(id, allPairs);
+    // A component row can identify a member's master, never its direct pair.
+    // Legacy comp names on children remain eligible without an explicit role.
+    if (s.parent !== null) {
+      const members = allPairs.filter(m => m.reach === 'comp' && m.role !== 'root' && T.nodes.has(m.row.target));
+      if (members.length) memberTargets.set(id, bestTargets(members));
+    }
     const explicit = allPairs.filter(m => m.reach === 'spec');
     const live = explicit.filter(m => { if (T.nodes.has(m.row.target)) return true; missing(m.row.target, { kind: 'dead-target', source: id, target: m.row.target }); return false; });
-    const best = live.reduce((b, m) => (b === null || lexLess(m.rank, b) ? m.rank : b), null);
-    const targets = [...new Set(live.filter(m => sameRank(m.rank, best)).map(m => m.row.target))].sort();
+    const targets = bestTargets(live);
     if (targets.length > 1) { faults.push({ kind: 'conflict', source: id, targets }); return { held: true }; }
     if (targets.length === 1) return { paired: targets[0], via: 'rule' };
     if (live.length < explicit.length && !T.complete) return { held: true };
@@ -365,10 +380,17 @@ export function collect(sourceIR, targetIR, rules, ownership, policy = {}) {
     const ms = allPlaces.filter(m => m.reach === 'spec');
     if (!ms.length) continue;
     const live = ms.filter(m => { if (T.nodes.has(m.row.target)) return true; missing(m.row.target, { kind: 'dead-target', source: id, target: m.row.target }); return false; });
-    const best = live.reduce((b, m) => (b === null || lexLess(m.rank, b) ? m.rank : b), null);
-    const targets = [...new Set(live.filter(m => sameRank(m.rank, best)).map(m => m.row.target))].sort();
+    const targets = bestTargets(live);
     if (targets.length > 1) { faults.push({ kind: 'conflict', source: id, targets }); state.set(id, { held: true }); continue; }
     if (targets.length === 1) placeOf.set(id, targets[0]);
+    else state.set(id, { held: true }); // A missing explicit mount cannot fall back to another parent.
+  }
+  // Direct pairs, records and explicit placement take precedence over derivation.
+  for (const [id, targets] of memberTargets) {
+    if (targets.length > 1 && !state.has(id) && !placeOf.has(id)) {
+      faults.push({ kind: 'conflict', source: id, targets });
+      state.set(id, { held: true });
+    }
   }
   const mastersOf = s => {
     const out = [];
@@ -381,10 +403,8 @@ export function collect(sourceIR, targetIR, rules, ownership, policy = {}) {
         x = S.nodes.get(x)?.proto ?? S.nodes.get(x)?.from ?? null;
       }
     }
-    if (!placeOf.has(s.id) && s.parent != null) {
-      const member = matches(s, R.pairs).find(m => m.reach === 'comp' && m.key.includes('/') && T.nodes.has(m.row.target))?.row.target;
-      if (member) out.push({ role: 'comp', target: member });
-    }
+    const members = memberTargets.get(s.id);
+    if (members?.length === 1 && !placeOf.has(s.id)) out.push({ role: 'comp', target: members[0] });
     const seen = new Set();
     for (let x = s.from; x != null && !seen.has(x); x = S.nodes.get(x)?.from ?? null) {
       seen.add(x);
@@ -410,6 +430,10 @@ export function collect(sourceIR, targetIR, rules, ownership, policy = {}) {
     return sibs.filter(k => ok(k) && slotMasterIn(S.nodes.get(k), useComp) === sm);
   };
   const unboundBelow = t => { const out = []; const stack = [...T.nodes.get(t).kids]; while (stack.length) { const x = stack.pop(); if (taken.has(x)) continue; out.push(x); stack.push(...T.nodes.get(x).kids); } return out; };
+  const within = (target, root) => {
+    for (let t = target; t != null; t = T.nodes.get(t).parent) if (t === root) return true;
+    return false;
+  };
   const settled = new Set(state.keys());
   const shared = new Map();
   for (;;) {
@@ -419,9 +443,16 @@ export function collect(sourceIR, targetIR, rules, ownership, policy = {}) {
       if (state.has(id)) continue;
       const s = S.nodes.get(id);
       if (shared.has(id)) { pass.push({ kind: 'ambiguous', source: id, targets: [shared.get(id)] }); state.set(id, { held: true }); continue; }
-      const ep = effectiveParentOf(id);
-      const scope = (ep && state.get(ep)?.paired) || placeOf.get(id);
-      const useComp = Boolean(scope && !placeOf.has(id));
+      // A place narrows both derivation and creation to the selected subtree.
+      const parent = state.get(effectiveParentOf(id))?.paired;
+      const place = placeOf.get(id);
+      if (place && parent && !within(place, parent)) {
+        pass.push({ kind: 'conflict', source: id, targets: [parent, place].sort() });
+        state.set(id, { held: true });
+        continue;
+      }
+      const scope = place ?? parent;
+      const useComp = Boolean(scope && !place);
       const master = slotMasterIn(s, useComp);
       if (master && scope) {
         const cands = nearest(unboundBelow(scope), master, 1);
@@ -514,7 +545,7 @@ export function collect(sourceIR, targetIR, rules, ownership, policy = {}) {
     const s = S.nodes.get(id);
     const held = state.get(id)?.held;
     const ep = effectiveParentOf(id);
-    const parentSealed = ep != null && inSealedPrefab.has(ep) && !(insertions && s.raw.inserted);
+    const parentSealed = ep != null && inSealedPrefab.has(ep) && !placeOf.has(id) && !(insertions && s.raw.inserted);
     if (parentSealed || (!held && protoMasterIn(s) != null))
       inSealedPrefab.add(id);
   }
@@ -529,7 +560,9 @@ export function collect(sourceIR, targetIR, rules, ownership, policy = {}) {
     const place = placeOf.get(id);
     const ep = effectiveParentOf(id);
     const own = ep !== null ? refOf(ep) : null;
-    if (place && own?.node && own.node !== place) { faults.push({ kind: 'conflict', source: id, targets: [own.node, place].sort() }); continue; }
+    // A swap retains the root identity. Its old descendants are unsafe anchors.
+    const swap = place && replaces.find(r => r.target.node && r.target.node !== place && within(place, r.target.node));
+    if (swap) { faults.push({ kind: 'conflict', source: id, targets: [swap.target.node, place].sort() }); continue; }
     if (ep === null && !place) { faults.push({ kind: 'unplaced', source: id }); continue; }
     const parent = place ? { node: place } : own;
     if (!parent) {
@@ -550,7 +583,7 @@ export function collect(sourceIR, targetIR, rules, ownership, policy = {}) {
         replaces.push({ seed: id, target: { seed: id }, from: inCopy[0], to: protoMaster });
         effImage = protoMaster;
       }
-      created.set(id, { image: effImage, implied: true });
+      created.set(id, { image: effImage, implied: true, parent });
       creates.push({ seed: id, parent, after: null, from: inCopy[0], parts: partsOf(s), implied: true });
       continue;
     }
@@ -562,11 +595,15 @@ export function collect(sourceIR, targetIR, rules, ownership, policy = {}) {
     }
     if (sealed && (isExposedSlot(s.from) || protoMaster != null))
       faults.push({ kind: 'underived', source: id });
-    const allSibs = place || ep === null ? [] : effectiveKids(ep);
-    const idx = allSibs.indexOf(id);
-    const siblings = idx > 0 ? allSibs.slice(0, idx).filter(k => refOf(k)) : [];
-    const after = siblings.length ? refOf(siblings[siblings.length - 1]) : null;
-    created.set(id, { image: protoMaster || null });
+    const siblings = ep === null ? [] : effectiveKids(ep);
+    const previous = siblings.slice(0, siblings.indexOf(id)).findLast(k => {
+      const pair = state.get(k)?.paired;
+      if (pair) return T.nodes.get(pair).parent === parent.node;
+      const prior = created.get(k)?.parent;
+      return prior && prior.node === parent.node && prior.seed === parent.seed;
+    });
+    const after = refOf(previous);
+    created.set(id, { image: protoMaster || null, parent });
     creates.push({ seed: id, parent, after, from: protoMaster || null, parts: partsOf(s), implied: false });
   }
 

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DECLARATIONS } from '../frontend/figma/figma.mjs';
+import { DECLARATIONS, cellsOf } from '../frontend/figma/figma.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const tablePath = process.env.F2U_DEFAULT_RULES ?? path.join(root, '..', 'unity', 'Templates', 'default.json');
@@ -135,11 +135,20 @@ test('FigmaGraph slots retain the layout, visibility and surface bindings of ins
   assert.deepEqual(slot, layout.map(([, ...fields]) => ['SLOT', ...fields]));
 });
 
+test('Uniform scale is opt-in for templates and resets to one on ordinary instances', () => {
+  const scale = n => cellsOf(n).find(c => c.path === 'uniformScaleFactor');
+  assert.equal(scale({ type: 'INSTANCE', uniformScaleFactor: 0.375 }).v, 0.375);
+  assert.equal(scale({ type: 'INSTANCE' }).v, 1);
+  assert.equal(scale({ type: 'FRAME' }), undefined);
+  assert.equal(fgRows.some(r => r[1] === 'uniformScaleFactor'), false);
+});
+
 test('A2 exhaustiveness: every DECLARATIONS field is accounted for in figma-graph.json or explicit normalization/gap ledger', () => {
   const mapped = new Set(fgRows.map(r => r[1]).filter(Boolean));
   const normalizedOrBundled = new Set([
-    'soleLabel', // Derived from one visible TEXT child for explicit prefab bindings only.
+    'soleLabel', 'soleLabelPaints', // Compatibility aliases for a unique exposed text or legacy text layer.
     'transform.m01', 'transform.m10', 'transform.m11', 'rotation',
+    'uniformScaleFactor', // Explicit template rule coupled with the rotation and size bindings.
     'clipsContent', // Normalized to the inverse frameMaskDisabled on FigmaSurface.
     'isMask', 'rectangleCornerRadii',
     'textData.characterStyleIDs', 'textData.styleOverrideTable', 'styledTextSegments',

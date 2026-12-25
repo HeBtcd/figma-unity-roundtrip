@@ -4,6 +4,7 @@ import { cellsOf } from '../frontend/figma/figma.mjs';
 import { valueOf as unityValue } from '../backend/unity/value.mjs';
 import { designJsonOf, documentOf } from '../frontend/figma/session.mjs';
 import { workspace } from '../shell/model.mjs';
+import { contextOf } from '../shell/context.mjs';
 import { valueAt, sourceAssetKeys } from '../shell/mu.mjs';
 import fs from 'node:fs'; import os from 'node:os'; import path from 'node:path';
 import test from 'node:test';
@@ -1133,6 +1134,9 @@ test('κ sync: a record from an earlier fallback keeps its pairing; a member row
       const a = sync(rows);
       assert.deepEqual(a.pairs.find(p => p[0] === 'CONS;1:1;5:1'), ['CONS;1:1;5:1', gidX(1, LIBH, 600), 'record'], 'the record is not clobbered');
       assert.equal(a.faults.some(x => x.kind === 'mismatch' && x.source === 'CONS;1:1;5:1'), rows.length === 2);
+      const tree = dispatch({command:'tree',project:w.proj,work:w.work,docs:[w.consumer],pairs:[rows],records,doc:0,refresh:true});
+      assert.equal(tree.ok,true,tree.error);
+      assert.equal(JSON.stringify(tree).includes('"mismatchMaster":"'+w.btn+'"'),rows.length===2);
     }
   } finally { w.done(); }
 });
@@ -1184,7 +1188,6 @@ test('λ (Aλ1): a component name reads back through its token, whatever the tok
 });
 
 test('μ clear: a planned clear reverts an instance member\'s override, and is a fault on an object that inherits nothing', async () => {
-  const { contextOf } = await import('../shell/context.mjs');
   const { planOf, leavesOf } = await import('../shell/unity-sync.mjs');
   const w = libWorld({ wrapper: true });
   try {
@@ -1754,12 +1757,46 @@ test('image defaults: owned image fills materialize once, bind explicitly, and n
   }
 });
 
-test('a label binding needs exactly one visible text descendant, including empty strings', () => {
+test('instance text binds by declared role, independently of other visible text and paint order', () => {
+  const key = 'Name.v2#1:2';
+  const layer = (role, red) => ({
+    type: 'TEXT', characters: 'placeholder', componentPropertyReferences: { characters: role },
+    fillPaints: [{ type: 'SOLID', color: { r: red, g: 0, b: 0, a: 1 } }],
+  });
+  const name = layer(key, 1), year = layer('Year#2:3', 0);
+  const node = { type: 'INSTANCE', componentProperties: { [key]: { type: 'TEXT', value: 'Ada' } },
+    children: [year, { type: 'FRAME', children: [name] }] };
+  const read = () => new Map(cellsOf(node).map(c => [c.path, c]));
+  const path = 'componentProperties.' + key;
+  for (const visible of [false, true]) {
+    year.visible = visible;
+    const fields = read();
+    assert.equal(fields.get('soleLabel').v, 'Ada');
+    assert.equal(fields.get('soleLabelPaints').v[0].color.r, 1);
+    assert.equal(fields.get(path + '.value').decl, 'string');
+    assert.equal(fields.get(path + '.fillPaints').decl, 'paints');
+    assert.equal(valueAt({}, { node }, path + '.value').value, 'Ada');
+    assert.deepEqual(valueAt({}, { node }, path + '.fillPaints'), valueAt({}, { node }, 'soleLabelPaints'));
+  }
+  node.componentProperties['Year#2:3'] = { type: 'TEXT', value: '' };
+  assert.equal(read().get('componentProperties.Year#2:3.value').v, '');
+  assert.equal(read().has('soleLabel'), false);
+  node.children.push(layer(key, 0));
+  assert.equal(read().get(path + '.value').v, 'Ada');
+  assert.equal(read().has(path + '.fillPaints'), false, 'multiple painted layers require an explicit choice');
+});
+
+test('without exposed properties a label binding needs exactly one visible text descendant', () => {
   const caption = children => cellsOf({type: 'INSTANCE', children}).find(c => c.path === 'soleLabel')?.v;
   const text = characters => ({type:'TEXT', textData:{characters}});
   assert.equal(caption([{type:'FRAME', children:[text('Play')]}, {visible:false,children:[text('Hide')]}]), 'Play');
   assert.equal(caption([text('')]), '');
   assert.equal(caption([]), undefined);
+  const label = {...text('Play'), fillPaints:[{type:'SOLID',color:{r:0,g:0,b:0,a:1}}]};
+  const color = children => cellsOf({type:'INSTANCE', children}).find(c => c.path === 'soleLabelPaints');
+  assert.deepEqual(color([label]).v, cellsOf(label).find(c => c.path === 'fillPaints').v);
+  assert.equal(color([label,label]), undefined);
+  assert.equal(color([text('No fill')]), undefined);
   assert.equal(caption([text('Play'),text('More')]), undefined);
 });
 
@@ -1781,5 +1818,22 @@ test('tree offers the real competing templates until the document picks one', ()
     const picked=tree([[shared[1]],shared]);
     assert.equal(picked.ok,true,picked.error);
     assert.equal(picked.conflicts,undefined);
+    // Disable exactly one project row in this request. Other rules for the
+    // same asset and the project's unfiltered table must remain available.
+    const filtered = tree([[], { rows: shared, remove: [shared[0]] }]);
+    assert.equal(filtered.ok, true, filtered.error);
+    assert.equal(filtered.conflicts, undefined);
+    assert.deepEqual(filtered.nodes.map(n => n.unity), picked.nodes.map(n => n.unity));
+    assert.deepEqual(tree([shared]).conflicts, result.conflicts);
+    const other = ['other', '', shared[0][2], ''];
+    const field = ['tab', 'visible', shared[0][2], 'm_IsActive'];
+    const builtin = ['INSTANCE', 'name', 'type:1', 'm_Name'];
+    const ctx = contextOf({
+      project: w.proj, work: w.work, docs: [w.doc], records: [],
+      pairs: [[], [builtin], { rows: [...shared, field, other], remove: [shared[0]] }],
+    });
+    assert.deepEqual(ctx.rows.map(r => [r.table, [...r]]), [
+      [1, builtin], [2, shared[1]], [2, field], [2, other],
+    ]);
   } finally { w.done(); }
 });

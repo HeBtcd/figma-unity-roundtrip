@@ -2,6 +2,7 @@ import { collect, finish, rankSlots, canon } from '../core/reconcile.mjs';
 import { NONE, PASS, parseConstField } from '../core/rows.mjs';
 import { cellsOf, kindOf } from '../frontend/figma/figma.mjs';
 import { isMasterType } from './model.mjs';
+import { additiveRule, placementStructure, planComponents } from './builtin.mjs';
 import { parseGid, gidOf, GID_FILE, parseType, objectOf, goOf, childrenOf, parentOf, membersOf, componentsOf as partsOf, sourceChain } from '../backend/unity/unityfile.mjs';
 import { fold, mintFileId } from '../backend/unity/ids.mjs';
 import { isObject, defines, whole, memberOfDef, relOf } from './context.mjs';
@@ -137,14 +138,27 @@ const classifyCell = (e, cell, isDerived, masterNode, slotMasterNode = null, swa
 };
 
 export function sourceBaseOf(ctx) {
-  if (baseMemo.has(ctx.ws)) return baseMemo.get(ctx.ws);
+  const cached = baseMemo.get(ctx.ws);
+  const generated = ctx.req?.generatedComponents;
+  const { prefabSlots } = ctx.req ?? {};
+  if (cached && cached.generated === generated && cached.prefabSlots === prefabSlots
+    && (!generated?.length || cached.rows === ctx.rowIndex)) return cached.base;
   const entries = ctx.ws.sessions.flatMap(s => s.index.all.filter(e => !e.internal));
+  const { expanded, inserted: mounts, hosts, inherited: inheritedBy } = placementStructure(ctx, entries);
+  const auto = new Set(generated);
+  const inlineKeys = new Map();
   const idOf = e => e.names[0].key;
   const byId = new Map(entries.map(e => [idOf(e), e]));
   const nameFor = (e, token) => e.names.find(n => n.at === 'component' && n.token === token) ?? null;
   const enclosingInst = e => {
-    for (let x = e.parent; x; x = x.parent)
-      if (x.node.type === 'INSTANCE' && x.node.component !== undefined) return x;
+    if (mounts.has(e)) return null;
+    // A generated host may configure a nested instance differently from
+    // that instance's original definition. Its saved members are the base.
+    if (inheritedBy.has(e)) return inheritedBy.get(e);
+    for (let x = e.parent; x; x = x.parent) {
+      if (x.node.type === 'INSTANCE' && x.node.component !== undefined && !expanded.has(x)) return x;
+      if (mounts.has(x)) return null;
+    }
     return null;
   };
   const isPlacedMaster = e => !e.internal && isMasterType(e.node)
@@ -178,13 +192,18 @@ export function sourceBaseOf(ctx) {
     if (!depMasters.has(id)) {
       const depEntry = hit?.entry ?? null;
       const facts = { [SELF]: { set: { $ref: id } } };
+      // Use the same variant-then-set precedence as the instance's names.
+      // A project can bind a single prefab to an entire component set.
+      const set = masterEntryOf(token)?.entry.node.componentSet;
+      const names = [{ key, reach: 'spec' }];
+      if (set && set !== token) names.push({ key: rel ? `${set}/${rel}` : set, reach: 'spec' });
       const nodeObj = {
         id,
         parent: null,
         order: depMasters.size,
         from: null,
         proto: null,
-        names: [{ key, reach: 'spec' }],
+        names,
         facts,
         entry: depEntry,
         virtual: !depEntry,
@@ -234,20 +253,25 @@ export function sourceBaseOf(ctx) {
       const ownMaster = ownName ? masterOf(e, ownName) : null;
       from = ownMaster?.id ?? null;
       effectiveMasterEntry = ownMaster?.entry ?? null;
-    } else if (e.node.type === 'INSTANCE' && e.node.component !== undefined) {
+    } else if (e.node.type === 'INSTANCE' && e.node.component !== undefined && !expanded.has(e)) {
       const ownName = nameFor(e, e.node.component);
       const ownMaster = ownName && (!defines(ctx, e, ownName) || placedM) ? masterOf(e, ownName) : null;
       const enclosing = usePlacedSlot ? placedM : enc;
       const placedTok = placedM ? (placedM.node.component ?? placedM.names.find(n => n.at === 'component' && relOf(n) === '')?.token ?? null) : null;
       const encTok = usePlacedSlot ? placedTok : enc?.node.component;
-      if (enclosing && encTok) {
+      if (mounts.has(e)) {
+        // An independent instance has a prototype but no inherited member.
+        // It cannot claim a fixed sibling using the same prefab.
+        proto = ownMaster?.id ?? null;
+        effectiveMasterEntry = ownMaster?.entry ?? null;
+      } else if (enclosing && encTok) {
         const slotName = nameFor(e, encTok);
         const slotMaster = slotName && (!defines(ctx, e, slotName) || placedM) ? masterOf(e, slotName) : null;
         // Assigned slot children can have live IDs absent from the enclosing
         // definition. A virtual member has no prototype to instantiate.
         from = slotMaster?.entry ? slotMaster.id : ownMaster?.id ?? slotMaster?.id ?? null;
         const slotComp = slotMaster?.entry?.node?.component ?? null;
-        const swapped = Boolean(
+        const swapped = !inheritedBy.has(e) && Boolean(
           e.node.wasComponent
           || e.node.provenance?.swappedTo
           || (slotComp && slotComp !== e.node.component)
@@ -283,8 +307,22 @@ export function sourceBaseOf(ctx) {
     }
 
     const isDerived = from != null || proto != null;
+    const localKey = x => {
+      if (x.at !== 'component' || (!expanded.size && !mounts.size)) return x.key;
+      for (let owner = e; owner; owner = owner.parent) {
+        // A newly mounted subtree has its own lineage. Never let the old
+        // host member bind it back to the default we are about to remove.
+        if (owner.node.component === x.token || owner.node.componentSet === x.token) {
+          if (!expanded.has(owner)) break;
+        } else if (!mounts.has(owner)) continue;
+        const alias = `inline:${x.key}`;
+        inlineKeys.set(x.key, alias);
+        return alias;
+      }
+      return x.key;
+    };
     const names = e.names.map(x => ({
-      key: x.key,
+      key: localKey(x),
       reach: x.at === 'own' || x.at === 'only' || (x.at === 'component' && !placedM && defines(ctx, e, x))
         ? 'spec'
         : x.at === 'component'
@@ -292,18 +330,37 @@ export function sourceBaseOf(ctx) {
           : 'gen',
       at: x.at,
       token: x.token,
+      ...(x.at === 'component' ? { role: relOf(x) ? 'member' : 'root' } : {}),
     }));
 
     const cells = cellsOf(e.node);
     const facts = {};
     const srcByPath = new Map();
+    // A RectTransform position depends on the parent frame and the child's
+    // pivot offset. An unchanged Figma top-left can need a new anchored
+    // position when just the width or height of either frame changes.
+    const frameMaster = isSwapped ? effectiveMasterEntry : slotMasterEntry ?? effectiveMasterEntry;
+    const reflow = new Set();
+    if (isDerived && frameMaster && auto.size && names.some(n => auto.has(n.token))) {
+      const sizeChanged = (a, b, axis) => typeof a?.node.size?.[axis] === 'number'
+        && typeof b?.node.size?.[axis] === 'number' && a.node.size[axis] !== b.node.size[axis];
+      for (const [axis, position] of [['x', 'transform.m02'], ['y', 'transform.m12']]) {
+        if (sizeChanged(e.parent, frameMaster.parent, axis)) {
+          reflow.add(`size.${axis}`);
+          reflow.add(position);
+        }
+        if (sizeChanged(e, frameMaster, axis)) reflow.add(position);
+      }
+    }
     for (const c of cells) {
-      const { overrideSource, inherited, derived } = classifyCell(
+      const classification = classifyCell(
         e, c, isDerived,
         effectiveMasterEntry?.node ?? null,
         slotMasterEntry?.node ?? null,
         isSwapped
       );
+      const { overrideSource, inherited, derived } = classification.inherited && reflow.has(c.path)
+        ? { overrideSource: 'derived-layout', inherited: false, derived: true } : classification;
       srcByPath.set(c.path, overrideSource);
       const isFrameRelative = c.path.startsWith('transform.') || c.path === 'size.x' || c.path === 'size.y';
       facts[c.path] = {
@@ -320,8 +377,8 @@ export function sourceBaseOf(ctx) {
     // An instance can add layers that are absent from its definition. Keep
     // their own component lineage: a slot may contain another bound instance.
     // A missing library alone is not evidence that a layer was inserted.
-    const inserted = enc && !usePlacedSlot && !slotMasterEntry
-      && (e.parent.node.componentPropertyReferences?.slotContentId != null || masterEntryOf(enc.node.component));
+    const inserted = mounts.has(e) || (enc && !usePlacedSlot && !slotMasterEntry
+      && (e.parent.node.componentPropertyReferences?.slotContentId != null || masterEntryOf(enc.node.component)));
     nodes.push({ id: sid, parent: e.parent ? idOf(e.parent) : null, order, from, proto, names, facts, entry: e,
       ...(inserted ? { inserted: true } : {}) });
   }
@@ -335,19 +392,23 @@ export function sourceBaseOf(ctx) {
     ...nodes,
     ...[...depMasters.values()].map(({ entry, virtual, ...rest }) => rest),
   ];
-  const base = { entries, nodes: allNodes, byId, idOf, typeKeys, componentKeys, overrideSourceByNode };
-  baseMemo.set(ctx.ws, base);
+  const base = { entries, nodes: allNodes, byId, idOf, typeKeys, componentKeys, overrideSourceByNode, inlineKeys, mounts, hosts };
+  baseMemo.set(ctx.ws, { generated, prefabSlots, rows: generated?.length ? ctx.rowIndex : null, base });
   return base;
 }
 
 function compileRules(ctx, base) {
   if (ruleMemo.has(ctx)) return ruleMemo.get(ctx);
+  // A private master only needs the targets of names in its own source tree
+  // and prototype chain. Asset and font lookups still see the full row index.
+  const names = ctx.req.componentRoot && new Set(base.nodes.flatMap(n => n.names.map(x => x.key)));
+  const rows = names ? ctx.rows.filter(row => names.has(row[0]) || base.inlineKeys.has(row[0])) : ctx.rows;
   const tables = [];
   const lowered = [];
   const loweredByKey = new Map();
   const records = [];
   const pairedGoByKey = new Map();
-  for (const r of ctx.rows) {
+  for (const r of rows) {
     if (r.table === ctx.recordTable) continue;
     if (whole(r) && r.target.family === 'unity' && isObject(ctx, r[2]) && !pairedGoByKey.has(r[0])) {
       pairedGoByKey.set(r[0], r[2]);
@@ -359,6 +420,10 @@ function compileRules(ctx, base) {
     lowered.push(l);
     if (!loweredByKey.has(k[0])) loweredByKey.set(k[0], []);
     loweredByKey.get(k[0]).push(l);
+    // Inline placements retain authored type and field declarations, without
+    // resolving the prefab member IDs belonging to a different hierarchy.
+    const alias = base.inlineKeys.get(k[0]);
+    if (alias && r.target.family !== 'unity') emit(r, [alias, ...k.slice(1)]);
   };
   const inSamePrefabSubtree = (key, target) => {
     const pg = parseGid(target);
@@ -399,7 +464,7 @@ function compileRules(ctx, base) {
     if (shadowed.size > 0) shadowedByKey.set(key, shadowed);
   }
 
-  for (const r of ctx.rows) {
+  for (const r of rows) {
     if (r.table === ctx.recordTable) { records.push(r); continue; }
     const [key, field, target, prop] = r;
     const minTab = minArchetypeTable.get(key);
@@ -429,7 +494,7 @@ function compileRules(ctx, base) {
   }
   for (let i = 0; i < tables.length; i++) tables[i] ??= [];
   const compiled = {
-    rows: ctx.rows,
+    rows,
     byKey: ctx.rowIndex.byKey,
     objectRows: ctx.rowIndex.objectRows,
     winningArchetypesByKey,
@@ -731,16 +796,18 @@ function workspaceSlot(ctx, trust) {
   if (!ctx.planCache || ctx.req.refresh === true || ctx.req.claims?.length
     || Object.keys(ctx.held ?? {}).length) return null;
   const { ws, rowIndex, writtenOverrides } = ctx;
-  const { generated } = ctx.req;
+  const { generated, generatedComponents, prefabSlots, componentSlots } = ctx.req;
   const made = ctx.req.made ?? [];
   const view = ctx.view();
   const key = trust ? 'trusted' : 'strict';
   const cached = ctx.planCache.get(key);
   if (cached && cached.ws === ws && cached.rowIndex === rowIndex && cached.view === view
-    && cached.writtenOverrides === writtenOverrides && cached.generated === generated
+    && cached.writtenOverrides === writtenOverrides && cached.generated === generated && cached.generatedComponents === generatedComponents
+    && cached.prefabSlots === prefabSlots && cached.componentSlots === componentSlots
     && cached.made.length === made.length && cached.made.every((id, i) => id === made[i])
     && [...cached.files].every(([guid, file]) => ctx.unityFile(guid) === file)) return cached;
-  const slot = { ws, rowIndex, view, writtenOverrides, generated, made: [...made], files: new Map(), unseen: new Set() };
+  const slot = { ws, rowIndex, view, writtenOverrides, generated, generatedComponents, prefabSlots, componentSlots,
+    made: [...made], files: new Map(), unseen: new Set() };
   ctx.planCache.set(key, slot);
   return slot;
 }
@@ -777,9 +844,12 @@ function buildPlan(ctx, place, trust) {
   const S = withAssetMembers(base, compiled);
   const R = place ? { ...compiled, tables: compiled.tables.map(t => [...t]) } : compiled;
   if (place) {
-    const key = S.nodes.find(n => n.id === place.node)?.names.find(x => x.reach === 'spec')?.key;
-    if (!key) throw new Error(`node ${place.node} has no name of its own to place it by`);
-    (R.tables[0] ??= []).push([key, '', `^${place.into}`, '']);
+    const byId = new Map(S.nodes.map(n => [n.id, n]));
+    for (const id of place.nodes ?? [place.node]) {
+      const key = byId.get(id)?.names.find(x => x.reach === 'spec')?.key;
+      if (!key) throw new Error(`node ${id} has no name of its own to place it by`);
+      (R.tables[0] ??= []).push([key, '', `^${place.into}`, '']);
+    }
   }
   const specOwner = new Map();
   for (const n of S.nodes) for (const x of n.names) if (x.reach === 'spec' && !specOwner.has(x.key)) specOwner.set(x.key, n.id);
@@ -791,7 +861,7 @@ function buildPlan(ctx, place, trust) {
   ].filter(([s]) => s);
   const seeds = new Set([
     ...R.rows.filter(r => !parseType(r[2]) && parseGid(r[2])).map(r => r[2]),
-    ...(ctx.req.made ?? []), ...Object.keys(ctx.held),
+    ...(ctx.req.componentRoot ? [] : ctx.req.made ?? []), ...Object.keys(ctx.held),
   ]);
   const { nodes: T, loaded, claims, claimReasons } = targetOf(ctx, seeds);
   if (place) T.set(place.into, T.get(place.into) ?? { id: place.into, parent: null, order: 0, from: null, parts: {} });
@@ -825,7 +895,10 @@ function buildPlan(ctx, place, trust) {
     const genArchs = genName ? R.winningArchetypesByKey.get(genName) : null;
     if (genArchs && genArchs.size > 0) {
       const d = decide(ctx, entry, R);
-      if (d.kind === 'types' && d.key && d.key !== genName) {
+      // The generated root owns its visual layer. A nested project button
+      // owns its own graphics, even when it also has an input binding.
+      const autoRoot = ctx.req.componentRoot && entry === ctx.ws.authoritative.get(ctx.req.componentRoot);
+      if (d.kind === 'types' && d.key && d.key !== genName && !(autoRoot && additiveRule(ctx.req, d))) {
         const won = new Set(d.rows.map(r => r[2]));
         const sup = new Set([...genArchs].filter(t => !won.has(t)));
         if (sup.size > 0) supersededTypesBySeed.set(sid, sup);
@@ -844,22 +917,23 @@ function buildPlan(ctx, place, trust) {
   }
   out.superseded ??= [];
   if (supersededTypesBySeed.size > 0) {
+    const templateParts = new Map();
     for (const c of out.plan.creates ?? []) {
       const sup = supersededTypesBySeed.get(c.seed);
       if (sup && Array.isArray(c.parts)) c.parts = c.parts.filter(p => !sup.has(p));
+      // A fresh nested instance has no saved parts yet. Only its known
+      // template can prove that a shadowed generic part is absent.
+      if (sup && ctx.req.componentRoot && ctx.req.additiveTypes?.length && c.from)
+        templateParts.set(c.seed, T.get(c.from)?.parts);
     }
     const isSupersededContributor = (sid, attr, tattr, partHint) => {
-      const sup = supersededTypesBySeed.get(sid);
-      if (!sup) return null;
+      const parts = templateParts.get(sid);
+      if (!parts || Object.hasOwn(parts, partHint) || !supersededTypesBySeed.get(sid)?.has(partHint)) return null;
       const e = S.byId.get(sid);
       if (!e) return null;
       for (const n of e.names) {
-        const hits = (R.loweredByKey.get(n.key) ?? []).filter(l => l.k[1] === attr && l.k[3] === tattr);
-        if (hits.length === 0) continue;
-        const win = hits.reduce((a, b) => (b.table < a.table ? b : a));
-        const p = win.k[2].startsWith('./') ? win.k[2].slice(2) : partHint;
-        if (n.reach === 'gen' && p && sup.has(p)) return p;
-        return null;
+        if (R.loweredByKey.get(n.key)?.some(l => l.k[1] === attr && l.k[2] === `./${partHint}` && l.k[3] === tattr))
+          return n.at === 'type' ? partHint : null;
       }
       return null;
     };
@@ -1062,6 +1136,9 @@ function lowerLeaves(ctx, planned, made) {
 
   for (const p of out.plan.puts) {
     const target = p.target.node;
+    // The asset file owns the root name. Renaming the loaded root alone
+    // makes the cached object disagree with a fresh LoadPrefabContents.
+    if (ctx.req.refreshMaster && target === ctx.req.refreshMaster && p.attr === 'm_Name') continue;
     const win = winners.get(p);
     const [sid, attr] = win ? [win.sid, win.attr] : p.by[0];
     const e = S.byId.get(sid);
@@ -1213,17 +1290,105 @@ function identifyTemplateNotes(S, faults) {
     ? { ...f, templateOnly: true } : f);
 }
 
+// Structural sync is an explicit preflight, separate from property sync.
+// Only a unique generated placement record grants a host here. The editor
+// verifies the actual instance and its owned overrides before applying.
+// Keep link declarations in source space until the target topology is known.
+// The structural pass has only previously recorded Unity ids. The property
+// pass also has inherited counterparts, including nested prefab members.
+function designLinks(S, pairs) {
+  if (!S.entries.some(e => e.node.uiLinks && Object.keys(e.node.uiLinks).length)) return {};
+  const designNodes = S.entries.map(e => {
+    const id = S.idOf(e);
+    return { id, parent: e.parent ? S.idOf(e.parent) : null, role: e.node.role,
+      uiLinks: e.node.uiLinks, unity: pairs.get(id) };
+  });
+  return { designNodes };
+}
+
+export function planStructures(ctx) {
+  const { structureKeys } = ctx.req;
+  if (structureKeys !== undefined && (!Array.isArray(structureKeys) || structureKeys.some(k => typeof k !== 'string')))
+    throw new TypeError('structureKeys must be an array of placement keys');
+  const requested = structureKeys && new Set(structureKeys);
+  const empty = { structures: [] };
+  if (!ctx.req.generatedComponents?.length || ctx.req.componentRoot) return empty;
+  const S = sourceBaseOf(ctx), records = new Map(), used = new Set();
+  for (const r of ctx.rows) {
+    if (r.table !== ctx.recordTable) continue;
+    if (!records.has(r[0])) records.set(r[0], new Set());
+    records.get(r[0]).add(r[2]);
+  }
+  const selected = new Map(), additions = [], changed = new Map();
+  for (const [e, host] of S.hosts) {
+    const key = S.idOf(e);
+    if (!records.has(key)) continue;
+    const diff = Boolean(host.additions.length || host.removals.length);
+    if (!diff && requested && !requested.has(key)) continue;
+    // Descendants created by an insertion belong to that host, even if
+    // they have their own records and instantiate another generated asset.
+    let parent = e.parent;
+    while (parent && !S.hosts.has(parent)) parent = parent.parent;
+    if (parent) continue;
+    if (!host.complete) {
+      if (diff || requested?.has(key)) throw new Error(`Incomplete member list for ${key}`);
+      continue;
+    }
+    const [unity] = records.get(key);
+    if (records.get(key).size !== 1 || used.has(unity)) throw new Error(`Ambiguous generated placement: ${key}`);
+    if (ctx.held[unity] === null || ![GID_FILE, '2'].includes(parseGid(unity)?.type)) continue;
+    const rows = ctx.rowIndex.byKey.get(key) ?? [];
+    if (rows.some(r => r.table !== ctx.recordTable && whole(r) && (r.target.family === 'unity' || r.target.none || r.target.pass))) continue;
+    const templates = (ctx.rowIndex.byKey.get(host.key) ?? []).filter(r =>
+      r.table !== ctx.recordTable && whole(r) && parseGid(r[2])?.type === GID_FILE);
+    if (templates.length !== 1) throw new Error(`Missing or ambiguous generated prefab for ${key}`);
+    const template = parseGid(templates[0][2]).guid;
+    if (parseGid(unity).guid === template) throw new Error(`Placement ${key} points into its own definition`);
+    selected.set(key, { key, unity, template, places: [], removals: [], added: [] });
+    used.add(unity);
+    if (diff) {
+      changed.set(key, unity);
+      additions.push(...host.additions);
+    }
+  }
+  if (additions.length) {
+    const pending = planComponents(ctx, additions[0], componentsOf, additions);
+    if (pending.warnings.length) throw new Error(pending.warnings.join('\n'));
+    if (pending.components.length) return { ...pending, structures: [] };
+  }
+  if (changed.size) {
+    // Re-plan the desired copies together, without allowing yesterday's
+    // Added records to claim today's inherited members or replacements.
+    const fresh = { ...ctx, rows: ctx.rows.filter(r => r.table !== ctx.recordTable),
+      req: { ...ctx.req, made: [] }, held: {}, unseen: new Set() };
+    const top = S.byId.get(changed.keys().next().value);
+    const result = addPlan(fresh, top, HOLDER, changed);
+    for (const structure of result.structures) {
+      const expected = selected.get(structure.key);
+      if (expected?.unity !== structure.unity || expected.template !== structure.template)
+        throw new Error(`Mismatched generated placement: ${structure.key}`);
+      selected.set(structure.key, structure);
+      changed.delete(structure.key);
+    }
+    if (changed.size) throw new Error(`Cannot plan generated placements: ${[...changed.keys()].join(', ')}`);
+  }
+  const unique = new Map([...records].filter(([, ids]) => ids.size === 1).map(([key, ids]) => [key, [...ids][0]]));
+  return { structures: [...selected.values()], ...designLinks(S, unique) };
+}
+
 export function syncReconcile(ctx) {
   const { S, R, out, leaves, ops, imageAssets = [], replaces, suppressed, writtenDelta, facts, waiting, unencodable, ledger } = leavesOf(ctx);
   const outcome = settle(S, R, out, S.nodes.map(n => n.id), new Map(out.plan.creates.map(c => [c.seed, 'planned'])), 'sync');
   const count = {};
   for (const o of outcome.values()) count[o] = (count[o] ?? 0) + 1;
   const faults = identifyTemplateNotes(S, [...(ctx.faults ?? []), ...out.faults, ...unencodable, ...[...waiting].sort().map(source => ({ kind: 'awaits-create', source }))]);
+  const links = designLinks(S, new Map(out.plan.pairs));
+  const linked = links.designNodes?.map(n => n.unity).filter(Boolean) ?? [];
   return {
-    outcomes: count,
+    ...links, outcomes: count,
     leaves, ops, ...(imageAssets.length ? { imageAssets } : {}), replaces, suppressed, writtenDelta, facts,
     ledger: { ...ledger, puts: out.plan.puts.length, clears: out.plan.clears.length },
-    needs: [...new Set([...ctx.unseen, ...out.needs, ...leaves.map(l => l.pair[2])])].sort(),
+    needs: [...new Set([...ctx.unseen, ...out.needs, ...linked, ...leaves.map(l => l.pair[2])])].sort(),
     faults,
     ...(ctx.req.generationRoots === undefined ? {} : { generationReport: generationReport(ctx, S, faults, leaves) }),
     pairs: out.plan.pairs,
@@ -1334,18 +1499,93 @@ export function fieldLeavesOf(ctx, e) {
 }
 
 export function addReconcile(ctx, top, into) {
-  const { added, records, faults, implied, absorbed, paired, outcomes, ledger, ops, replaces, suppressed, imageAssets } = generate(ctx, top, into);
+  const { added, records, faults, implied, absorbed, paired, outcomes, ledger, ops, replaces, suppressed, imageAssets, structures } = generate(ctx, top, into);
   return { added, records, faults, implied, absorbed, paired, outcomes, ledger, ops, replaces, suppressed,
+    ...(structures.length ? { structures } : {}),
     ...(imageAssets.length ? { imageAssets } : {}) };
 }
 
-function addPlan(ctx, top, into) {
+// Add and structural sync share one ordered recipe. A nested addition lives
+// in its outermost host's list, but removes members of its own source asset.
+function structurePlans(S, R, T, added, createOps, unityOf) {
+  const structures = [], owner = new Map();
+  const assets = new Map(added.map(e => [e.unity, e.template]));
+  // Missing members can be absent in the live source. Use the complete
+  // binding index, restricted to the two saved template assets.
+  function savedMember(binding, guid) {
+    const ids = new Set((R.byKey.get(binding) ?? [])
+      .filter(r => whole(r) && r.target.family === 'unity' && parseGid(r[2])?.guid === guid)
+      .map(r => r[2]));
+    const [id] = ids;
+    return ids.size === 1 && (!T.get(id) || T.get(id).parent) ? id : null;
+  }
+  for (const [i, entry] of added.entries()) {
+    const host = S.hosts.get(S.byId.get(entry.key));
+    const removals = [];
+    if (host?.removals.length) {
+      for (const { binding, replacement, members } of host.removals) {
+        const source = savedMember(binding, entry.template);
+        if (!source) {
+          const slash = binding.indexOf('/');
+          const componentKey = slash > 0 ? binding.slice(0, slash) : binding;
+          const savedKeys = [];
+          const seenSaved = new Set();
+          for (const [k, rows] of R.byKey ?? []) {
+            if (!k.startsWith(componentKey + '/')) continue;
+            if (!rows.some(r => whole(r) && r.target.family === 'unity' && parseGid(r[2])?.guid === entry.template)) continue;
+            const suffix = k.slice(componentKey.length + 1);
+            if (!seenSaved.has(suffix)) { seenSaved.add(suffix); savedKeys.push(suffix); }
+          }
+          if (savedKeys.length > 0) {
+            const sample = savedKeys.slice(0, 5).join(', ');
+            const incoming = slash > 0 ? binding.slice(slash + 1) : binding;
+            throw new Error(
+              `Cannot identify inherited member ${binding} of ${entry.key}. `
+              + `Component definition drift for ${componentKey}: `
+              + `incoming member '${incoming}' is absent from the saved master (${entry.template}), `
+              + `which contains [${sample}${savedKeys.length > 5 ? ', ...' : ''}]. `
+              + `Update stale component instances in Figma to the same library version, or enable 'Use layers' (expandComponents) for ${componentKey}.`
+            );
+          }
+          throw new Error(`Cannot identify inherited member ${binding} of ${entry.key}`);
+        }
+        const target = replacement && unityOf.get(S.idOf(replacement));
+        if (replacement && !target) throw new Error(`Cannot place replacement for ${binding} of ${entry.key}`);
+        const change = { source, ...(target ? { replacement: target } : {}) };
+        const template = assets.get(target);
+        if (template && members?.length) {
+          const pairs = members.map(([a, b]) => [savedMember(a, entry.template), savedMember(b, template)])
+            .filter(([a, b]) => a && b);
+          if (pairs.length) change.members = Object.fromEntries(pairs);
+        }
+        removals.push(change);
+      }
+      entry.removals = createOps[i].removals = removals;
+    }
+    let structure = owner.get(entry.parent);
+    if (structure) structure.added.push(entry);
+    else if (host && (removals.length || host.additions.length)) {
+      const { key, unity, template, places } = entry;
+      if (!template) throw new Error(`Missing generated prefab for ${key}`);
+      structure = { key, unity, template, places, removals, added: [] };
+      structures.push(structure);
+    }
+    if (structure) {
+      owner.set(entry.unity, structure);
+      for (const p of entry.places ?? []) owner.set(p.unity, structure);
+    }
+  }
+  return structures;
+}
+
+function addPlan(ctx, top, into, hosts = null) {
   const pg = parseGid(into ?? '');
   if (!pg || !(pg.type === '2' || pg.type === GID_FILE)) throw new Error(`generation needs a parent object, got ${into}`);
   const topId = top.names[0].key;
   if (top.internal) throw new Error(`node ${top.node.id} is internal to its document and is not generated`);
-  const { S, R, T, out, claimReasons } = planOf(ctx, { node: topId, into });
-  const under = new Set([topId]);
+  const roots = hosts ? [...hosts.keys()] : [topId];
+  const { S, R, T, out, claimReasons } = planOf(ctx, { nodes: roots, into });
+  const under = new Set(roots);
   for (let grew = true; grew;) { grew = false; for (const n of S.nodes) if (!under.has(n.id) && under.has(n.parent)) { under.add(n.id); grew = true; } }
   const masters = new Set(S.nodes.filter(n => under.has(n.id) && (n.from || n.proto)).flatMap(n => [n.from, n.proto].filter(Boolean)));
   const faults = out.faults.filter(x => under.has(x.source) || masters.has(x.source));
@@ -1354,7 +1594,7 @@ function addPlan(ctx, top, into) {
   for (const n of S.nodes) if (under.has(n.id) && n.id !== topId) { if (!kids.has(n.parent)) kids.set(n.parent, []); kids.get(n.parent).push(n); }
   const preorder = [];
   const walk = id => { preorder.push(id); for (const k of (kids.get(id) ?? []).sort((x, y) => x.order - y.order)) walk(k.id); };
-  walk(topId);
+  roots.forEach(walk);
   const createOf = new Map(out.plan.creates.map(c => [c.seed, c]));
   const creates = preorder.filter(id => createOf.has(id)).map(id => createOf.get(id));
   if (!creates.some(c => c.seed === topId)) {
@@ -1367,13 +1607,27 @@ function addPlan(ctx, top, into) {
   const unityOf = new Map(), kind = new Map();
   const added = [], records = [], createOps = [];
   const outcome = new Map();
+  // An explicit placement declaration can add a component to that copy.
+  // Inherited archetypes must never replace a project's prefab graphics.
+  const placementParts = seed => {
+    const rows = R.loweredByKey.get(seed) ?? [];
+    return [...new Set(rows.filter(({ row }) => whole(row) && row.target.family === 'type'
+      && row[2] !== 'type:1' && row[2] !== 'type:224').map(({ row }) => row[2]))];
+  };
+  const copiedMember = (c, unity) => {
+    const components = placementParts(c.seed);
+    return { key: c.seed, source: c.from, unity, ...(components.length ? { components } : {}) };
+  };
+  const nextSibling = new Map();
   for (const c of creates) {
+    const siblingIndex = nextSibling.get(c.parent.seed) ?? 0;
+    nextSibling.set(c.parent.seed, siblingIndex + 1);
     const parentKind = c.parent.seed !== undefined ? kind.get(c.parent.seed) : null;
     if (c.implied && parentKind?.template) {
       kind.set(c.seed, parentKind); outcome.set(c.seed, 'implied');
       if (c.from) {
         const unity = mint(parentKind.entry.unity, `place:${parentKind.template}/${c.seed}`);
-        parentKind.entry.places.push({ key: c.seed, source: c.from, unity });
+        parentKind.entry.places.push(copiedMember(c, unity));
         unityOf.set(c.seed, unity);
       }
       continue;
@@ -1383,12 +1637,13 @@ function addPlan(ctx, top, into) {
     const e = S.byId.get(c.seed);
     if (c.implied && parentKind?.copy) {
       const unity = mint(parentKind.parent, `copy:${parseGid(parentKind.copy).guid}/${c.seed}`);
-      parentKind.entry.members.push({ key: c.seed, source: c.from, unity });
+      parentKind.entry.members.push(copiedMember(c, unity));
       records.push([c.seed, '', unity, '']);
       unityOf.set(c.seed, unity); kind.set(c.seed, parentKind); outcome.set(c.seed, 'copied');
       continue;
     }
     const afterUnity = c.after ? (c.after.node ?? unityOf.get(c.after.seed) ?? null) : null;
+    const position = (ctx.req.componentRoot || S.mounts.has(e)) && c.parent.seed ? { siblingIndex } : {};
     const name = e?.node.name ?? c.seed;
     // An optional layer part is defined solely by opacity or clipping rows.
     // Explicit archetypes and components with other bindings stay unconditional.
@@ -1411,16 +1666,14 @@ function addPlan(ctx, top, into) {
     const from = proto && (parseGid(proto)?.type !== GID_FILE || T.get(proto)?.parent == null) ? parseGid(proto) : null;
     if (proto && !from) faults.push({ kind: 'uninstantiable', source: c.seed, from: c.from });
     if (from && (from.type === GID_FILE || from.type === '2')) {
-      const unity = mint(parentUnity, `instance:${from.guid}/${c.seed}`);
-      const entry = { id: e?.node.id ?? c.seed, key: c.seed, name, unity, parent: parentUnity, planned: c.from };
-      // Mapped prefab roots keep their own graphics. Add only the native layer
-      // components needed for a Figma override on this instance.
-      const layerParts = c.parts.filter(p => optionalLayer(p, true) === true);
+      const unity = hosts?.get(c.seed) ?? mint(parentUnity, `instance:${from.guid}/${c.seed}`);
+      const entry = { id: e?.node.id ?? c.seed, key: c.seed, name, unity, parent: parentUnity, planned: c.from, ...position };
+      const layerParts = [...new Set([...placementParts(c.seed), ...c.parts.filter(p => optionalLayer(p, true) === true)])];
       if (layerParts.length) entry.components = layerParts;
       if (from.type === '2') { entry.copy = proto; entry.members = []; } else { entry.template = from.guid; entry.places = []; }
       added.push(entry);
       createOps.push({
-        kind: 'instantiate-prefab', seed: c.seed, key: c.seed, name, parent: parentUnity, after: afterUnity, unity,
+        kind: 'instantiate-prefab', seed: c.seed, key: c.seed, name, parent: parentUnity, after: afterUnity, unity, ...position,
         ...(from.type === '2' ? { copy: proto, members: entry.members } : { template: from.guid, places: entry.places }),
         ...(layerParts.length ? { components: layerParts } : {}),
       });
@@ -1432,8 +1685,8 @@ function addPlan(ctx, top, into) {
     }
     const unity = mint(parentUnity, `plain:${parseGid(parentUnity).guid}/${c.seed}`);
     const components = ['type:224', ...c.parts.filter(p => p.startsWith('type:') && p !== 'type:224' && p !== 'type:1' && optionalLayer(p, false) !== false)];
-    added.push({ id: e?.node.id ?? c.seed, key: c.seed, name, unity, parent: parentUnity, components, planned: c.from ?? null });
-    createOps.push({ kind: 'create-go', seed: c.seed, key: c.seed, name, parent: parentUnity, after: afterUnity, unity, components });
+    added.push({ id: e?.node.id ?? c.seed, key: c.seed, name, unity, parent: parentUnity, components, planned: c.from ?? null, ...position });
+    createOps.push({ kind: 'create-go', seed: c.seed, key: c.seed, name, parent: parentUnity, after: afterUnity, unity, components, ...position });
     const definition = !ctx.req.componentRoot && c.seed === topId && intoAsset && e && isMasterType(e.node);
     records.push([definition ? e.node.component : c.seed, '', unity, '']);
     unityOf.set(c.seed, unity); kind.set(c.seed, {}); outcome.set(c.seed, 'made');
@@ -1450,7 +1703,26 @@ function addPlan(ctx, top, into) {
   const implied = preorder.filter(id => outcome.get(id) === 'implied');
   const absorbed = preorder.filter(id => outcome.get(id) === 'absorbed');
   const paired = preorder.filter(id => outcome.get(id) === 'kept').map(id => [id, pairOf.get(id)]);
-  return { added, createOps, records, faults, implied, absorbed, paired, outcomes: Object.fromEntries(preorder.map(id => [id, outcome.get(id)])), planned: { S, R, T, out, claimReasons } };
+  // Selectable.Awake fills a null targetGraphic from a Graphic on the
+  // same object. A declared optional link must remain nullable on reload.
+  const createdByKey = new Map(added.map(entry => [entry.key, entry]));
+  for (const scope of S.entries) {
+    for (const [field, value] of Object.entries(scope.node.uiLinks ?? {})) {
+      if (typeof value !== 'string' || !value.endsWith('?')) continue;
+      const dot = field.lastIndexOf('.');
+      if (field.slice(dot + 1) !== 'targetGraphic') continue;
+      let e = scope;
+      for (const role of dot < 0 ? [] : field.slice(0, dot).split('/')) {
+        const choices = e.children.filter(x => x.node.role === role);
+        if (choices.length !== 1) { e = null; break; }
+        e = choices[0];
+      }
+      const entry = e && createdByKey.get(S.idOf(e));
+      if (entry) entry.optionalGraphic = true;
+    }
+  }
+  const structures = structurePlans(S, R, T, added, createOps, unityOf);
+  return { added, createOps, records, faults, implied, absorbed, paired, structures, outcomes: Object.fromEntries(preorder.map(id => [id, outcome.get(id)])), planned: { S, R, T, out, claimReasons } };
 }
 
 function settle(S, R, out, ids, outcome, command) {
@@ -1491,7 +1763,7 @@ const withMade = (ctx, added) => {
 };
 
 function generate(ctx, top, into, atOrigin = false) {
-  const { added, createOps, records, faults, implied, absorbed, paired, outcomes, planned } = addPlan(ctx, top, into);
+  const { added, createOps, records, faults, implied, absorbed, paired, outcomes, planned, structures } = addPlan(ctx, top, into);
   const origin = e => { const c = new Map(cellsOf(e.node).map(x => [x.path, x.v])); c.set('transform.m02', 0); c.set('transform.m12', 0); return c; };
   const made = new Map();
   added.forEach((a, index) => {
@@ -1502,7 +1774,7 @@ function generate(ctx, top, into, atOrigin = false) {
   const lowered = leavesOf(withMade(ctx, added), true, planned, made);
   const mine = f => made.has(f.source);
   return {
-    added, records,
+    added, records, structures,
     faults: identifyTemplateNotes(planned.S, [...faults, ...lowered.unencodable.filter(mine)]),
     implied, absorbed, paired, outcomes,
     fresh: lowered.fresh,
@@ -1671,6 +1943,7 @@ export function treeReconcile(ctx, d, conflicts = null) {
       swap,
       internal: Boolean(e.internal),
       overrideCount,
+      ...(mis?.master ? { mismatchMaster: mis.master } : {}),
       faultCount: faultCount.get(sid) ?? 0,
       suppressedCount: suppCount.get(sid) ?? 0,
       role: roleOf(e),

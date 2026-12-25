@@ -187,11 +187,49 @@ namespace F2U
             CheckSurfaceImage(check);
             CheckTmpAndArgs(check);
             CheckGidsAndFold(check);
+            CheckGeneratedPrefab(check);
             Console.WriteLine("PureFixLaws: Json, VectorMath, EffectMath, GradientMesh, TmpRichText, KernelArgs, Gids, EditorFold verified");
+        }
+
+        static void CheckGeneratedPrefab(Action<bool, string> check)
+        {
+            var file = GeneratedPrefab.ComponentFile(" State/Active ", "set;1:1");
+            check(file.StartsWith("State_Active_") && file == GeneratedPrefab.ComponentFile(" State/Active ", "set;1:1")
+                && file != GeneratedPrefab.ComponentFile(" State/Active ", "set;1:2"), "stable component filenames distinguish equal variant names");
+            var warnings = new List<string>();
+            var members = new[] { "card", "card/1", "card/1;2", "card/3;2", "card/1;2" };
+            var fields = new List<object> {
+                new List<object> { "1;2", "textData.characters", "type:114", "m_text" },
+                new List<object> { "", "visible", "type:1", "m_IsActive" },
+                new List<object> { "3;2", "opacity", "type:225", "m_Alpha" },
+            };
+            string Part(string key, string addr) => addr == "type:225" ? null : key + "@" + addr;
+            var rows = GeneratedPrefab.Bindings("card", members, fields, Part, warnings.Add).Select(row => row.Arr()).ToList();
+            check(rows.Count == 6 && warnings.Count == 1 && warnings[0].Contains("card/3;2"), "an unavailable inferred field is reported without breaking member bindings");
+            check(rows.Count(r => r[1].Str() == "" && r[0].Str() == "card/1;2") == 1
+                && rows.Any(r => r[2].Str() == "card/3;2@type:1")
+                && rows.Any(r => r[2].Str() == "card/1;2@type:114" && r[3].Str() == "m_text")
+                && rows.Any(r => r[2].Str() == "card@type:1" && r[3].Str() == "m_IsActive"), "nested members are bound once to their host and field overrides retain targets");
+            var rejected = false;
+            try { GeneratedPrefab.Bindings("card", members, fields, Part, null); }
+            catch (InvalidOperationException) { rejected = true; }
+            check(rejected, "explicit component fields remain strict");
         }
 
         static void CheckJson(Action<bool, string> check)
         {
+            const string original = "{\n  \"pairs\": [[\"a\",\"\",\"b\",\"\"]], \"other\": 9007199254740993\n}";
+            var inserted = Json.WithMember(original, "excludedRules", new List<object> { "test" });
+            check(Json.Parse(inserted).At("excludedRules").Arr().Single().Str() == "test", "insert document exceptions");
+            check(inserted.Contains("9007199254740993"), "adding exceptions must preserve unrelated integers");
+            foreach (var input in new[] { "{\"x\":1}", "{\"x\":1,\"z\":2}", "{\"z\":2,\"x\":1}", "{\"z\":2,\"x\":1,\"a\":[2]}" })
+            {
+                var updated = Json.WithMember(input, "x", new List<object> { "}" });
+                var removed = Json.WithMember(updated, "x", null);
+                var expected = (Dictionary<string, object>)Json.Parse(input);
+                expected.Remove("x");
+                check(Json.Write(Json.Parse(removed)) == Json.Write(expected), "remove one member from " + input);
+            }
             var a1 = Json.Arr(null);
             a1.Add("mutated");
             check(Json.Arr(null).Count == 0, "Json.Arr(null) must not share mutable static Empty list");
@@ -355,6 +393,8 @@ namespace F2U
                 $"Gids.MoveMembers swapped simultaneously failed: {moved}");
 
             var s = EditorFold.Init;
+            check(s.FigmaKindOf("componentProperties.Caption#1:2.fillPaints") == "paints", "component property paint type");
+            check(s.FigmaKindOf("componentProperties.Caption#1:2.value") == "string", "component property text type");
             s = EditorFold.Step(s, EditorCmd.OpenDoc("doc.zip"));
             check(s.CurrentDoc == "doc.zip" && s.Tick == 1, "EditorFold OpenDoc");
             s = EditorFold.Step(s, EditorCmd.SelectNode("1:2", false));
@@ -454,6 +494,10 @@ namespace F2U
             var ops = opsJson.At("ops").Arr().Select(TargetOp.Read).Where(x => x != null).ToList();
             check(ops.Count == 8, $"expected 8 TargetOps, got {ops.Count}");
             check(ops[0].kind == "create-go" && ops[0].components.Count == 1, "create-go op");
+            check(ops[0].siblingIndex == -1 && ops[1].siblingIndex == -1
+                && TargetOp.Read(Json.Parse("{\"kind\":\"instantiate-prefab\",\"siblingIndex\":0}")).siblingIndex == 0
+                && TargetOp.SiblingIndex(Json.Parse("{\"siblingIndex\":3}")) == 3,
+                "only an explicit sibling index inserts a placed prefab ahead of inherited children");
             check(ops[1].kind == "instantiate-prefab" && ops[1].template == "0123456789abcdef0123456789abcdef", "instantiate-prefab op");
             check(ops[2].kind == "swap-prefab" && ops[2].keepOverrides.Count == 1 && ops[2].dropOverrides.Count == 1, "swap-prefab op");
             check(ops[3].kind == "remove-go" && ops[3].target == "G2", "remove-go op");

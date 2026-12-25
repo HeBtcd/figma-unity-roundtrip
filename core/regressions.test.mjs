@@ -1,12 +1,12 @@
 import test from 'node:test';
-import { dispatch, isInvoked } from '../shell/cli.mjs';
+import { dispatch, isInvoked, loadAdapter } from '../shell/cli.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 
 import { fold } from '../backend/unity/ids.mjs';
 import { reconcile } from './reconcile.mjs';
@@ -15,11 +15,11 @@ import { cellsOf } from '../frontend/figma/figma.mjs';
 import { unzip } from '../frontend/figma/zip.mjs';
 import { parseUnityYaml } from '../backend/unity/yaml.mjs';
 import { renderDocument } from '../render/figma-render.mjs';
-import { ensurePinnedTool } from '../e2e/tool-pins.mjs';
+import { ADAPTER, ensurePinnedTool } from '../e2e/tool-pins.mjs';
 import { loadPrefab } from '../e2e/prefab-file.mjs';
-import { resolveDesign } from '../node_modules/figma-adapter/translator/translator.bundle.mjs';
 import { restoreExportSlots } from '../scripts/restore-export-slots.mjs';
 
+const { resolveDesign } = await loadAdapter(ADAPTER);
 const HEX_A = '1'.repeat(32);
 const HEX_B = '2'.repeat(32);
 
@@ -1690,4 +1690,69 @@ test('template variants may describe one shared nested slot, actual instances ca
     assert.equal(out.faults.filter(x => x.kind === 'ambiguous').length, anchor ? 0 : 2);
     assert.equal(out.plan.pairs.filter(([, t]) => t === 'slot').length, anchor ? 2 : 0);
   }
+});
+
+test('component member derivation is invariant under key relabelling and row permutations', () => {
+  const target = { nodes: [{ id: 'P' }, { id: 'M1' }, { id: 'M2' },
+    { id: 'A', parent: 'P', from: 'M1' }, { id: 'B', parent: 'P', from: 'M2' }] };
+  const pair = (key, master) => [key, '', '=' + master, ''];
+  const run = (names, tables, ownership = {}) => reconcile({ nodes: [
+    { id: 'p', names: [{ key: 'p', reach: 'spec' }] },
+    { id: 'c', parent: 'p', names: [{ key: 'c', reach: 'spec' }, ...names] },
+  ] }, target, [[pair('p', 'P'), ...tables[0]], ...tables.slice(1)], ownership);
+
+  const comp = (key, role = 'member') => ({ key, reach: 'comp', role });
+  const baseline = run([comp('C/c')], [[pair('C/c', 'M1'), pair('C/c', 'M2')]]);
+  assert.deepEqual(baseline.faults, [{ kind: 'conflict', source: 'c', targets: ['M1', 'M2'] }]);
+  assert.deepEqual(baseline.plan.pairs, [['p', 'P', 'rule']]);
+  assert.deepEqual(baseline.plan.creates, []);
+  for (const key of ['C/c', 'C_c']) {
+    for (const name of [comp(key), { key, reach: 'comp' }]) {
+      const a = pair(key, 'M1'), b = pair(key, 'M2');
+      assert.deepEqual(run([name], [[a, b]]), baseline);
+      assert.deepEqual(run([name], [[b, a]]), baseline);
+      const out = run([name], [[b, b], [a, b]]);
+      assert.deepEqual(out.faults, []);
+      assert.deepEqual(out.plan.pairs, [['c', 'B', 'derived'], ['p', 'P', 'rule']]);
+      assert.equal(out.suppressed.length, 4, 'repeated rows still count as suppressed direct bindings');
+    }
+  }
+
+  const names = [comp('library/root', 'root'), comp('member'), comp('fallback')];
+  const a = pair('member', 'M1'), b = pair('member', 'M2');
+  const ranked = run(names, [[pair('library/root', 'M2'), pair('fallback', 'M2')], [a]]);
+  assert.deepEqual(ranked.faults, []);
+  assert.deepEqual(ranked.plan.pairs, [['c', 'A', 'derived'], ['p', 'P', 'rule']]);
+  const fallback = run(names, [[pair('member', 'missing')], [b]]);
+  assert.deepEqual(fallback.plan.pairs, [['c', 'B', 'derived'], ['p', 'P', 'rule']]);
+  const inherited = reconcile({ nodes: [
+    { id: 'p', names: [{ key: 'p', reach: 'spec' }] },
+    { id: 'm', names: [{ key: 'm', reach: 'spec' }] },
+    { id: 'c', parent: 'p', from: 'm', names: [comp('library/root', 'root')] },
+  ] }, target, [[pair('p', 'P'), pair('m', 'M1'), pair('library/root', 'M2')]], {});
+  assert.deepEqual(inherited.faults, []);
+  assert.deepEqual(inherited.plan.pairs, [['c', 'A', 'derived'], ['m', 'M1', 'rule'], ['p', 'P', 'rule']]);
+  const direct = run(names, [[a, b, pair('c', 'B')]]);
+  assert.deepEqual(direct.faults, []);
+  assert.deepEqual(direct.plan.pairs, [['c', 'B', 'rule'], ['p', 'P', 'rule']]);
+  const recorded = run(names, [[a, b]], { records: [['c', 'A']] });
+  assert.deepEqual(recorded.faults, []);
+  assert.deepEqual(recorded.plan.pairs, [['c', 'A', 'record'], ['p', 'P', 'rule']]);
+  const placed = run(names, [[a, b, ['c', '', '^P', '']]]);
+  assert.deepEqual(placed.faults, []);
+  assert.deepEqual(placed.plan.creates.map(x => x.seed), ['c']);
+});
+
+test('nested instances carry a member name in the outer scope and a root name in their own scope', async () => {
+  const { sourceBaseOf } = await import('../shell/unity-sync.mjs');
+  const component = (token, key = token) => ({ at: 'component', token, key });
+  const outer = { node: { type: 'INSTANCE', component: 'lib/outer' }, children: [],
+    names: [{ at: 'own', key: 'p' }, component('lib/outer')] };
+  const inner = { node: { type: 'INSTANCE', component: 'lib/inner' }, parent: outer,
+    names: [{ at: 'own', key: 'c' }, component('lib/outer', 'lib/outer/c'), component('lib/inner')] };
+  outer.children.push(inner);
+  const ws = { sessions: [{ index: { all: [outer, inner] } }], authoritative: new Map() };
+  const child = sourceBaseOf({ ws }).nodes.find(n => n.id === 'c');
+  assert.deepEqual(child.names.filter(n => n.reach === 'comp').map(n => [n.key, n.role]),
+    [['lib/outer/c', 'member'], ['lib/inner', 'root']]);
 });

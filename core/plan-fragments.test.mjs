@@ -95,6 +95,30 @@ test('Roots sharing a mount follow the declared order and only use siblings at t
   assert.deepEqual(anchors(moved).last, { seed: 'a' });
 });
 
+test('Children can name a mount below the bound parent and follow siblings at the same physical mount', () => {
+  const nodes = [{ id: 'root' }, ...['label', 'new', 'direct', 'next'].map((id, order) => ({ id, parent: 'root', order }))];
+  const owned = { records: [['root', 'mount'], ['label', 'V']] };
+  const mounts = { label: 'U', new: 'U', next: 'U' };
+  const result = planFragments([{ nodes }], existing, owned, mounts);
+  assert.deepEqual(anchors(result), { new: { node: 'V' }, direct: null, next: { seed: 'new' } });
+  assert.deepEqual(Object.fromEntries(result.plan.creates.map(c => [c.seed, c.parent])), {
+    new: { node: 'U' }, direct: { node: 'mount' }, next: { node: 'U' },
+  });
+});
+
+test('Child mounts require a bound parent and a live target in its subtree', () => {
+  const nodes = [{ id: 'root' }, { id: 'child', parent: 'root' }];
+  const plan = (child, target = existing, owner = { records: [['root', 'U']] }) =>
+    planFragments([{ nodes }], target, owner, { root: 'mount', child });
+  const outside = plan('mount'), unresolved = plan('V', existing, {}), dead = plan('gone');
+  const wait = plan('gone', { ...existing, complete: false });
+  assert.deepEqual(outside.faults, [{ kind: 'conflict', source: 'child', targets: ['U', 'mount'] }]);
+  assert.deepEqual(unresolved.faults, [{ kind: 'unplaced', source: 'child' }]);
+  assert.deepEqual(dead.faults, [{ kind: 'dead-target', source: 'child', target: 'gone' }]);
+  assert.deepEqual(wait.needs, ['gone']);
+  for (const blocked of [outside, unresolved, dead, wait]) assert.equal(blocked.plan, null);
+});
+
 test('An existing child moved elsewhere cannot anchor an insertion, even under a fresh parent', () => {
   const nodes = [{ id: 'root' }, ...['first', 'label', 'next'].map((id, order) => ({ id, parent: 'root', order }))];
   const moved = { nodes: [mount, U, { ...V, parent: 'mount' }] };

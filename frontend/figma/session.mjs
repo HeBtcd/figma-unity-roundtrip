@@ -114,6 +114,27 @@ function qualifyPlacements(design) {
   }
 }
 
+// An expanded plugin export can still compact nested instances on the
+// dependencies canvas. Resolve just that canvas and graft only omitted
+// children. An explicit [] (including an empty slot) is already authoritative.
+function fillDependencyChildren(design, resolveDesign) {
+  const pages = design.document.children?.filter(p => p.internalOnly || p.id === "0:dependencies") ?? [];
+  const missing = new Map();
+  const collect = node => {
+    if (node.type === "INSTANCE" && !Array.isArray(node.children) && node.componentId) missing.set(node.id, node);
+    for (const child of node.children ?? []) collect(child);
+  };
+  pages.forEach(collect);
+  if (!missing.size) return;
+  const resolved = resolveDesign({ ...design, document: { ...design.document, children: structuredClone(pages) } });
+  const graft = node => {
+    const slot = missing.get(node.id);
+    if (slot && node.children?.length) slot.children = node.children;
+    else for (const child of node.children ?? []) graft(child);
+  };
+  graft(resolved.document);
+}
+
 // The plugin can export the actual instance tree. Expanding those nodes a
 // second time from the master loses slot contents, nested overrides and scale.
 // Keep the plugin data intact and derive only the missing layout for the UI.
@@ -197,6 +218,7 @@ export function documentOf(designJsonPath, opts = {}) {
     );
   }
   if (expanded) {
+    fillDependencyChildren(resolvedDoc, resolveDesign);
     qualifyPlacements(resolvedDoc);
     placeSnapshot(resolvedDoc.document);
   }

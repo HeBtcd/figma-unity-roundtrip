@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import { parseUnityYaml, unityRefs } from './yaml.mjs';
 import { fold } from './ids.mjs';
 import { assign } from './cells.mjs';
+import { insertAddedChildren } from './unityfile.mjs';
 
 const GUID = /^guid: ([0-9a-f]{32})\s*$/m;
 
@@ -155,10 +156,19 @@ export const expandNested = (entry, sourceOf) => {
     if (o.stripped && standInMap.has(fid)) continue;
     if (!o.stripped || !objects.has(fid)) objects.set(fid, o);
   }
+  const addedChildren = new Map();
   const hang = (fid, ref, up, list, item) => {
     const at = standIn(ref);
     const p = at && objects.get(at);
     if (!p || p.stripped) return;
+    if (list === 'm_Children') {
+      const instance = entry.objects.get(String(ref))?.members?.m_PrefabInstance?.$ref;
+      const modification = entry.objects.get(instance)?.members?.m_Modification;
+      if (modification?.m_AddedGameObjects?.length) {
+        if (!addedChildren.has(at)) addedChildren.set(at, { modification, added: new Map() });
+        addedChildren.get(at).added.set(fid, item);
+      }
+    }
     const items = p.members?.[list] ?? [];
     if (!items.some(x => `${x?.$ref ?? x?.component?.$ref}` === fid)) objects.set(at, { ...p, members: { ...p.members, [list]: [...items, item] } });
     const o = objects.get(fid);
@@ -196,6 +206,17 @@ export const expandNested = (entry, sourceOf) => {
       rawRemoved.push({ instance: via.fid, sourceGuid: via.guid, target: r, targetFid: fid });
       if (fid) objects.delete(fid);
     }
+  }
+  // Nested instances reference their stripped Transform in the insertion
+  // list. Resolve it in this host, after removals and alias remapping.
+  const removed = new Set(rawRemoved.map(r => r.targetFid).filter(Boolean));
+  for (const [id, { modification, added }] of addedChildren) {
+    const parent = objects.get(id);
+    if (!parent) continue;
+    const inherited = parent.members.m_Children.filter(({ $ref }) =>
+      !added.has($ref) && !removed.has(objects.get($ref)?.members?.m_GameObject?.$ref));
+    const children = insertAddedChildren(inherited, added, modification, ref => standInMap.get(ref) ?? ref);
+    objects.set(id, { ...parent, members: { ...parent.members, m_Children: children } });
   }
   return {
     ...entry, rootGameObject, rootTransform, objects, originMap,
@@ -371,8 +392,40 @@ export function viewOf(projectRoot, { trust = [], writable = [], work = null, pa
   if (work && dirty) {
     writeJsonCache(work, path.join(work, 'view-metas.json'), { v: 2, metas: metas2 });
   }
+  // A generation batch saves its dependencies one at a time. Accept only a
+  // complete list of prefab additions/edits with unambiguous, on-disk GUIDs.
+  // Moves, deletions, package changes or other asset types need a full scan.
+  function refreshPrefabs(paths) {
+    const updates = new Map();
+    for (const item of paths) {
+      if (typeof item !== 'string') return false;
+      const file = path.resolve(root, item.replace(/\.meta$/, ''));
+      const p = rel(root, file);
+      if (!p.startsWith('Assets/') || !p.endsWith('.prefab')) return false;
+      const st = stat(file);
+      if (!st) return false;
+      let guid;
+      try { guid = GUID.exec(fs.readFileSync(file + '.meta', 'utf8'))?.[1]; }
+      catch { return false; }
+      if (!guid || (guidOfPath.has(p) && guidOfPath.get(p) !== guid)
+        || (pathOfGuid.has(guid) && pathOfGuid.get(guid).p !== p)
+        || (updates.has(guid) && updates.get(guid).p !== p)) return false;
+      updates.set(guid, { p, file, m: st[0], s: st[1], c: st[2], h: null });
+    }
+    // Expanded parents can contain a changed dependency several levels down.
+    prefabs.clear();
+    prefabs.digests.clear();
+    for (const [guid, info] of updates) {
+      knownGuids.add(guid);
+      guidOfPath.set(info.p, guid);
+      pathOfGuid.set(guid, info);
+      prefabs.candidates.set(guid, info);
+    }
+    return true;
+  }
   return {
     knownGuids,
+    refreshPrefabs,
     writableFiles: new Set(writable),
     prefabs,
     sign: sig.sort().join('\n'),

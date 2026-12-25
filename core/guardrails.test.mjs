@@ -23,6 +23,8 @@ const extra = (have, allowed) => have.filter(x => !allowed.includes(x));
 const STRUCTURAL_TYPES = ['CANVAS', 'COMPONENT', 'COMPONENT_SET', 'INSTANCE', 'SYMBOL'];
 const ERRNO = ['EACCES', 'ENOENT', 'EPERM', 'EROFS'];
 const CAPS_BY_FILE = {
+  'composition.mjs': ['IDENTITY', 'LINK', 'SOURCE'],
+  'kernel.mjs': ['CONFLICT', 'IDENTITY', 'LINK', 'ORPHAN', 'SOURCE', 'TARGET'],
   'figma.mjs': ['NORMAL', 'TEXT'],
   'value.mjs': ['BOTTOM', 'CENTER', 'HEIGHT', 'IMAGE', 'JUSTIFIED', 'LEFT', 'NONE', 'RIGHT', 'TOP', 'TRUNCATE', 'WIDTH_AND_HEIGHT'],
   'yaml.mjs': ['FALSE', 'NULL', 'TRUE'],
@@ -31,14 +33,14 @@ const CAPS_BY_FILE = {
 test('GUARD vocabulary: no new uppercase literals (Figma node types, enums) in core/', () => {
   for (const f of SOURCES) {
     const caps = found(source(f), /['"]([A-Z][A-Z_]{2,})['"]/g);
-    const kernelCodes = f === 'core/kernel.mjs' ? ['LINK', 'IDENTITY', 'TARGET', 'ORPHAN', 'CONFLICT', 'SOURCE'] : [];
-    assert.deepEqual(extra(caps, KERNEL.includes(f) ? kernelCodes : [...STRUCTURAL_TYPES, ...ERRNO, ...(CAPS_BY_FILE[base(f)] ?? [])]), [],
+    const common = KERNEL.includes(f) ? [] : [...STRUCTURAL_TYPES, ...ERRNO];
+    assert.deepEqual(extra(caps, [...common, ...(CAPS_BY_FILE[base(f)] ?? [])]), [],
       `${f}: new uppercase literal. Branching on a Figma type belongs in a rule row.`);
   }
 });
 
 const ENGINE_MEMBERS = [
-  'm_Children', 'm_Component', 'm_CorrespondingSourceObject', 'm_Father', 'm_GameObject', 'm_Modification',
+  'm_AddedGameObjects', 'm_Children', 'm_Component', 'm_CorrespondingSourceObject', 'm_Father', 'm_GameObject', 'm_Modification',
   'm_Modifications', 'm_Name', 'm_PrefabInstance', 'm_RemovedComponents', 'm_RemovedGameObjects', 'm_Script',
   'm_SourcePrefab', 'm_TransformParent',
 ];
@@ -76,13 +78,14 @@ const MAY_IMPORT = {
 
 test('GUARD boundary: imports respect the stage order, and only cli.mjs loads code dynamically', () => {
   assert.ok(SOURCES.length > 10 && SOURCES.some(f => f.startsWith('shell/')), 'vacuous: no stage sources found');
-  for (const f of SOURCES) {
+  for (const f of [...SOURCES, 'shell/recipes/ugui.mjs']) {
     const text = source(f);
     const allowed = MAY_IMPORT[Object.keys(MAY_IMPORT).find(p => f.startsWith(p))];
-    for (const spec of found(text, /\bfrom\s+['"]([^'"]+)['"]/g)) {
+    for (const spec of found(text, /\b(?:from|import)\s+['"]([^'"]+)['"]/g)) {
       if (spec.startsWith('node:')) continue;
       assert.ok(spec.startsWith('.'), `${f} imports package ${spec}`);
       const rel = path.relative(ROOT, path.resolve(path.dirname(path.join(ROOT, f)), spec)).split(path.sep).join('/');
+      assert.notEqual(rel, 'core/kernel.mjs', `${f}: the snapshot contract is an optional entry point`);
       if (KERNEL.includes(f)) assert.ok(KERNEL.includes(rel), `${f} imports ${rel}: the kernel imports only kernel files`);
       else if (base(f) === 'cli.mjs' && rel.startsWith('render/')) assert.ok(true);
       else assert.ok(allowed.some(p => rel.startsWith(p)), `${f} imports ${rel}: stage boundary`);

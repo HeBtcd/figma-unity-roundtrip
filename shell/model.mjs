@@ -70,11 +70,12 @@ const indexDoc = doc => {
   return index;
 };
 
-// Build a private source tree for a configured dependency. Never expose its
-// internal canvas as normal page content or mutate the cached document.
+// Internal library definitions and local masters share the same generation
+// path. Never expose an internal canvas or mutate the cached document.
 export function componentWorkspace(ws, key, docIndex) {
   const owner = ws.sessions[docIndex];
-  const master = owner?.index.all.find(e => e.internal && isMasterType(e.node) && e.node.component === key);
+  const master = owner?.index.all.find(e => e.internal && isMasterType(e.node) && e.node.component === key)
+    ?? owner?.index.all.find(e => isMasterType(e.node) && e.node.component === key);
   if (!master) throw new Error(`Missing component definition: ${key}`);
   const doc = { ...owner.doc, pages: [{ children: [master.node] }] };
   const index = indexDoc(doc);
@@ -160,10 +161,14 @@ function loadDocs(work, docs, adapter = null) {
 }
 
 const viewMemo = new Map();
-export const projectView = (project, work, packages = [], fresh = false, { trustCache = false } = {}) => {
+export const projectView = (project, work, packages = [], fresh = false, { trustCache = false, invalidatedPaths } = {}) => {
   const pkgs = [...(packages ?? [])];
   const key = JSON.stringify([project, work, pkgs]);
   const hit = viewMemo.get(key);
+  if (hit && invalidatedPaths?.length && hit.view.refreshPrefabs(invalidatedPaths)) {
+    hit.sign = null; // Recalculate on the next strict view.
+    return hit.view;
+  }
   if (hit && !fresh && (trustCache || hit.sign === signOf(project, pkgs))) return hit.view;
   const view = viewOf(project, { work, packages: pkgs });
   viewMemo.set(key, { view, sign: view.sign });

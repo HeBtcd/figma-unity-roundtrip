@@ -751,8 +751,8 @@ test('LAW Ax4 derivation chain: a node derives to the nearest unbound target in 
     `vacuous: ${deep} two-step derivations, ${tied} ties, ${shared} shared targets, ${stolen} bound targets, ${implied} implied`);
 });
 
-test('LAW place rows: a placed node is paired below its place, created under it, or blocked by a fault naming it; a place never overrides a parent\'s counterpart', () => {
-  let under = 0, overridden = 0;
+test('LAW place rows: a place can narrow a paired parent\'s scope but cannot escape its subtree', () => {
+  let under = 0, outside = 0, nested = 0;
   forAll('place', 11, r => {
     const w = world(r);
     const out = run(w);
@@ -775,17 +775,81 @@ test('LAW place rows: a placed node is paired below its place, created under it,
     const ep = effParent(s.id);
     const parentPair = ep != null ? paired.get(ep) : undefined;
     const mine = after.plan.creates.find(c => c.seed === s.id);
-    if (parentPair !== undefined && parentPair !== T) {
-      assert.ok(!(mine && canon(mine.parent) === canon({ node: T })), `${s.id} was moved from its parent's counterpart ${parentPair} to ${T}`);
-      overridden++;
+    if (parentPair !== undefined && parentPair !== T && !below(parentPair).has(T)) {
+      assert.equal(mine, undefined);
+      assert.ok(after.faults.some(f => f.kind === 'conflict' && f.source === s.id));
+      outside++;
       return;
     }
+    if (mine && parentPair !== undefined && parentPair !== T) nested++;
     const pair = after.plan.pairs.find(([x]) => x === s.id)?.[1];
     if (mine) { assert.deepEqual(mine.parent, { node: T }, `${s.id} created under ${canon(mine.parent)}, not its place ${T}`); under++; return; }
     if (pair !== undefined) { assert.ok(pair === T || below(T).has(pair) || paired.get(s.id) === pair, `${s.id} paired to ${pair}, outside its place ${T}`); return; }
     assert.ok(after.faults.some(f => f.source === s.id), `${s.id} placed at ${T} was neither paired, created nor faulted`);
   });
-  assert.ok(under > TRIALS / 4 && overridden > 10, `vacuous: ${under} created under their place, ${overridden} with a parent's counterpart`);
+  assert.ok(under > TRIALS / 4 && outside > 10 && nested > 0, `vacuous: ${under} placed, ${outside} out of scope, ${nested} nested`);
+});
+
+const named = (id, parent = null, extra = {}) => ({ id, parent, names: [{ key: id, reach: 'spec' }], ...extra });
+
+test('Explicit child mounts isolate sibling order across a passed wrapper and only accept a live, unique place', () => {
+  const S = { nodes: [named('p'), named('wrap', 'p'), named('one', 'wrap'), named('two', 'p'), named('three', 'p'), named('four', 'p')] };
+  const T = { nodes: [{ id: 'A' }, { id: 'middle', parent: 'A' }, { id: 'B', parent: 'middle' }] };
+  const place = (targets, target = T) => reconcile(S, target, [[['p', '', '=A', ''], ['wrap', '', 'pass', ''],
+    ...targets.map(t => ['one', '', '^' + t, '']), ['three', '', '^B', '']]], {});
+  const out = place(['B']);
+  assert.deepEqual(out.faults, []);
+  assert.deepEqual(Object.fromEntries(out.plan.creates.map(c => [c.seed, [c.parent, c.after]])), {
+    one: [{ node: 'B' }, null], two: [{ node: 'A' }, null],
+    three: [{ node: 'B' }, { seed: 'one' }], four: [{ node: 'A' }, { seed: 'two' }],
+  });
+  const dead = place(['gone']), wait = place(['gone'], { ...T, complete: false }), tied = place(['A', 'B']);
+  assert.deepEqual(dead.faults, [{ kind: 'dead-target', source: 'one', target: 'gone' }]);
+  assert.deepEqual(wait.needs, ['gone']);
+  assert.deepEqual(tied.faults, [{ kind: 'conflict', source: 'one', targets: ['A', 'B'] }]);
+  for (const blocked of [dead, wait, tied]) assert.ok(!blocked.plan.creates.some(c => c.seed === 'one'));
+});
+
+test('Explicit places restrict derivation before matching and cannot redirect existing records', () => {
+  const S = { nodes: [named('p'), named('m'), named('s', 'p', { from: 'm' })] };
+  const T = { nodes: [{ id: 'M' }, { id: 'A' }, { id: 'B', parent: 'A' }, { id: 'outside' },
+    { id: 'first', parent: 'A', from: 'M' }, { id: 'second', parent: 'B', from: 'M' }] };
+  const place = (t, records = []) => reconcile(S, T, [[['p', '', '=A', ''], ['m', '', '=M', ''], ['s', '', '^' + t, '']]], { records });
+  const selected = place('B');
+  assert.deepEqual(selected.faults, []);
+  assert.deepEqual(selected.plan.pairs.find(([s]) => s === 's'), ['s', 'second', 'derived']);
+  const blocked = place('outside');
+  assert.deepEqual(blocked.faults, [{ kind: 'conflict', source: 's', targets: ['A', 'outside'] }]);
+  assert.ok(!blocked.plan.pairs.some(([s]) => s === 's'));
+  assert.deepEqual(blocked.plan.creates, []);
+  const fixed = place('B', [['s', 'first']]);
+  assert.deepEqual(fixed.plan.pairs.find(([s]) => s === 's'), ['s', 'first', 'record']);
+  assert.deepEqual(fixed.plan.creates, []);
+});
+
+test('A child cannot mount on an old member removed by its parent swap', () => {
+  const S = { nodes: [named('new'), named('p', null, { proto: 'new' }), named('s', 'p')] };
+  const T = { nodes: [{ id: 'Old' }, { id: 'OldSlot', parent: 'Old' }, { id: 'New' },
+    { id: 'A', from: 'Old' }, { id: 'B', parent: 'A', from: 'OldSlot' }] };
+  const out = reconcile(S, T, [[['new', '', '=New', ''], ['s', '', '^B', '']]], { records: [['p', 'A']] });
+  assert.equal(out.plan.replaces[0].to, 'New');
+  assert.deepEqual(out.plan.creates, []);
+  assert.deepEqual(out.faults, [{ kind: 'conflict', source: 's', targets: ['A', 'B'] }]);
+});
+
+test('An explicit mount opens only the selected ordinary branch of a sealed instance', () => {
+  const S = { nodes: [named('m'), named('wrapper', 'm'), named('leaf', 'wrapper'), named('p', null, { proto: 'm' }),
+    named('s', 'p', { from: 'wrapper' }), named('child', 's', { from: 'leaf' }), named('peer', 'p', { from: 'wrapper' })] };
+  const T = { nodes: [{ id: 'M' }, { id: 'A', from: 'M' }, { id: 'B', parent: 'A' }] };
+  const rules = [['p', '', '=A', ''], ['m', '', '=M', '']];
+  assert.deepEqual(reconcile(S, T, [rules], {}).plan.absorbed, ['child', 'peer', 's']);
+  for (const policy of [{}, { insertions: true }]) {
+    const out = reconcile(S, T, [[...rules, ['s', '', '^B', '']]], {}, policy);
+    assert.deepEqual(out.faults, []);
+    assert.deepEqual(out.plan.absorbed, ['peer']);
+    assert.deepEqual(out.plan.creates.find(c => c.seed === 's').parent, { node: 'B' });
+    assert.deepEqual(out.plan.creates.find(c => c.seed === 'child').parent, { seed: 's' });
+  }
 });
 
 test('LAW pass wrapper: [key, "", "pass", ""] propagates scope to children without creating/pairing the wrapper', () => {

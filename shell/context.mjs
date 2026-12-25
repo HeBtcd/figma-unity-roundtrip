@@ -1,3 +1,4 @@
+import { masterRequest } from './master-sync.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { workspace, componentWorkspace, projectView, framesOf, relOf, isInternalPage } from './model.mjs';
@@ -15,8 +16,36 @@ const extractRecords = (rawRecords, rawWritten) => {
   return { recRows, writtenOverrides };
 };
 
+// A document may narrow one shared table without changing its priority, other
+// tables, or the user's records. Match the entire row, never an asset prefix.
+export function patchRules({ rows, remove = [], add = [] }) {
+  if (![rows, remove, add].every(Array.isArray)) throw new TypeError('patch-rules expects arrays of rows');
+  const key = row => JSON.stringify(row);
+  const omitted = new Set(remove.map(key));
+  const kept = [], removed = [], added = [];
+  for (const row of rows) (omitted.has(key(row)) ? removed : kept).push(row);
+  const seen = new Set(kept.map(key));
+  for (const row of add) {
+    const id = key(row);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    kept.push(row);
+    added.push(row);
+  }
+  const { faults } = parseRows([kept, remove], FAMILIES, DEFAULT_FAMILY);
+  if (faults.length) return { ok: false, rows, removed: [], added: [], faults };
+  return { ok: true, rows: kept, removed, added, faults };
+}
+
 const rowsOf = (pairs, records) => {
-  const tables = tablesOf(pairs);
+  const tables = Array.isArray(pairs) && pairs.some(t => t && typeof t === 'object' && !Array.isArray(t))
+    ? pairs.map((table, i) => {
+      if (Array.isArray(table)) return table;
+      const patch = patchRules(table);
+      if (!patch.ok) throw new Error(`invalid patch for table ${i}: ${patch.faults[0].reason}`);
+      return patch.rows;
+    })
+    : tablesOf(pairs);
   const { rows, faults } = parseRows([...tables, Array.isArray(records) ? records : []], FAMILIES, DEFAULT_FAMILY);
   const out = [];
   for (const r of rows) {
@@ -52,7 +81,9 @@ export const contextOf = (req, opts = {}) => {
   const source = workspace({ work: req.work, docs: req.docs ?? [], fresh: req.refresh === true && !verify,
     adapter: opts?.adapter ?? null, trustCache });
   const ws = req.componentRoot ? componentWorkspace(source, req.componentRoot, req.doc ?? 0) : source;
-  let view = projectView(req.project, req.work, req.packages, req.refresh === true, { trustCache });
+  if (req.refreshMaster) req = masterRequest(req, ws);
+  let view = projectView(req.project, req.work, req.packages, req.refresh === true,
+    { trustCache, invalidatedPaths: opts.invalidatedPaths });
   let rowEntry;
   const rc = opts?.rowCache;
   if (rc && rc.pairs === req.pairs && rc.records === req.records && rc.writtenOverrides === req.writtenOverrides && rc.view === view) {

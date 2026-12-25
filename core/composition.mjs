@@ -54,6 +54,48 @@ const forestOf = (raw, side, faults) => {
 // Fresh tree construction. Rules may read the whole input, but exchange only
 // declarations and complete effects. No source or target vocabulary here.
 const keyOf = v => isStr(v) && v.length > 0;
+
+export class Rejection extends Error {}
+
+export function check(condition, code = 'LINK') {
+  if (!condition) throw new Rejection(code);
+}
+
+// A nested tree has unique keys. Preserve sibling order by default or
+// number all nodes in preorder when the flat result needs traversal order.
+export function lowerTree(root, describe, { preorder = false } = {}) {
+  const keys = new Set(), fragments = [];
+  function visit(source, parent, position) {
+    const { key, attrs, parts = {}, children, needs } = describe(source);
+    check(keyOf(key) && !keys.has(key), 'IDENTITY');
+    keys.add(key);
+    check(isObj(attrs) && isObj(parts) && (children === undefined || Array.isArray(children)), 'SOURCE');
+    const writes = Object.entries(attrs).map(([attr, set]) => ({ id: key, attr, set }));
+    for (const [part, values] of Object.entries(parts)) {
+      check(isObj(values), 'SOURCE');
+      for (const [attr, set] of Object.entries(values)) writes.push({ id: key, part, attr, set });
+    }
+    const shape = { id: key, parent, order: preorder ? fragments.length : position, parts: Object.keys(parts) };
+    const fragment = { nodes: [shape], writes };
+    if (needs !== undefined) fragment.needs = needs;
+    fragments.push(fragment);
+    children?.forEach((child, i) => visit(child, key, i));
+  }
+  visit(root, null, 0);
+  return fragments;
+}
+
+// Allocate every node before connecting edges. A child may sort before its parent.
+export function rootsOf(tree, project = n => ({ id: n.id, ...n.attrs, children: [] })) {
+  const byId = new Map(tree.nodes.map(n => [n.id, project(n)]));
+  const roots = [];
+  for (const { id, parent } of tree.nodes) {
+    const dest = parent === null ? roots : byId.get(parent).children;
+    dest.push(byId.get(id));
+  }
+  return roots;
+}
+
 const validPath = p => Array.isArray(p) && p.length === 2 && isStr(p[0]) && isStr(p[1]);
 const jsonData = v => v == null ? v === null
   : Array.isArray(v) ? Array.from(v).every(jsonData)
@@ -126,6 +168,8 @@ function declarations(fragments) {
   nodes.sort((a, b) => a.order - b.order || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   return { nodes, forest, candidates, faults, needs };
 }
+
+export const translateFragments = (source, recipe, environment = {}) => compose(recipe(source, environment));
 
 export function compose(fragments) {
   const { nodes, forest, candidates, faults, needs } = declarations(fragments);
