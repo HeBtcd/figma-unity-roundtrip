@@ -150,7 +150,7 @@ namespace F2U
 
         static Dictionary<string, object> BuildDidChangePayload(Workspace workspace, long epoch, bool refresh, List<string> invalidatedPaths)
         {
-            workspace.KernelRequests(out var pairs, out var records, out var made, out var writtenOverrides);
+            workspace.KernelRequests(out var pairs, out var records, out var made, out var writtenOverrides, out var generatedComponents, out var prefabSlots);
             var msg = new Dictionary<string, object>
             {
                 ["command"] = "workspace/didChange",
@@ -161,6 +161,8 @@ namespace F2U
                 ["generated"] = RoundtripSettings.Generated,
                 ["docs"] = workspace.KernelDocs(),
                 ["pairs"] = pairs,
+                ["generatedComponents"] = generatedComponents,
+                ["prefabSlots"] = prefabSlots,
                 ["records"] = records,
                 ["made"] = made,
                 ["writtenOverrides"] = writtenOverrides,

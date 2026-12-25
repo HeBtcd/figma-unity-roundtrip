@@ -264,13 +264,18 @@ namespace F2U
         public bool composite;
         public string seed, key, name, parent, after, unity, template;
         public string target, from, to, toAssetGuid;
-        public int siblingIndex;
+        public int siblingIndex = -1;
         public string property, source, field;
         public object value;
         public FrameBox frame;
         public List<object> box, declared, components, places;
         public List<object> keepOverrides, dropOverrides;
         public WrittenOverride recordWritten, consumeWritten;
+
+        // Unspecified means append. Zero explicitly inserts before all
+        // inherited children of a generated prefab instance.
+        public static int SiblingIndex(object v) =>
+            v.At("siblingIndex") is double d && d >= 0 && d <= int.MaxValue && d == Math.Truncate(d) ? (int)d : -1;
 
         public static TargetOp Read(object v)
         {
@@ -290,7 +295,7 @@ namespace F2U
                 from = v.At("from").Str(),
                 to = v.At("to").Str(),
                 toAssetGuid = v.At("toAssetGuid").Str(),
-                siblingIndex = v.At("siblingIndex").Int(),
+                siblingIndex = SiblingIndex(v),
                 property = v.At("property").Str(),
                 source = v.At("source").Str(),
                 field = v.At("field").Str(),
@@ -357,7 +362,7 @@ namespace F2U
     class TreeNode
     {
         public string id, key, name, type, parent, state, unity, frame, skip, role, characters;
-        public string pass, corrKind;
+        public string pass, corrKind, mismatchMaster;
         public SwapInfo swap;
         public bool isInternal;
         public int overrideCount, faultCount, suppressedCount;
@@ -402,6 +407,7 @@ namespace F2U
                     role = v.At("role").Str(),
                     pass = v.At("pass").Str(),
                     corrKind = v.At("corrKind").Str(),
+                    mismatchMaster = v.At("mismatchMaster").Str(),
                     swap = SwapInfo.Read(v.At("swap")),
                     isInternal = v.At("internal").Flag(),
                     overrideCount = v.At("overrideCount").Int(),
@@ -498,6 +504,7 @@ namespace F2U
             {
                 pair = new List<object> { p.At("key"), f.At("path"), p.At("unity"), p.At("property") },
                 declared = p.At("declared") as List<object>,
+                declarationOnly = p.Obj()?.ContainsKey("value") != true && !p.At("clear").Flag(),
                 contributors = Leaf.Sources(p.At("contributors")),
                 value = p.At("value"),
                 clear = p.At("clear").Flag(),
@@ -524,6 +531,7 @@ namespace F2U
     class Leaf
     {
         public List<object> pair, declared;
+        public bool declarationOnly;
         public string contributors;
 
         public static string Sources(object value)

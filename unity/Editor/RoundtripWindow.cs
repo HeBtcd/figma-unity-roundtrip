@@ -11,7 +11,7 @@ using Object = UnityEngine.Object;
 
 namespace F2U
 {
-    sealed class RoundtripWindow : EditorWindow
+    sealed partial class RoundtripWindow : EditorWindow
     {
         internal static readonly List<Dictionary<string, object>> gestureLog = new List<Dictionary<string, object>>();
         internal static readonly ConditionalWeakTable<VisualElement, Func<string[]>> dragPayloads =
@@ -134,7 +134,7 @@ namespace F2U
         {
             targetPane?.SetActiveFigmaNode(foldState.SelectedNode);
             inspectorPane?.SetActiveFigmaSelection(foldState.SelectedNode, foldState.SelectedFieldPath,
-                string.IsNullOrEmpty(foldState.SelectedFieldPath) ? null : FigmaKind(foldState.SelectedFieldPath));
+                string.IsNullOrEmpty(foldState.SelectedFieldPath) ? null : FigmaKind(foldState.SelectedFieldPath), foldState.ActiveFields);
         }
 
         public void CreateGUI()
@@ -157,17 +157,6 @@ namespace F2U
 
             pickerPopup = new NativePickerPopup(root);
             popovers = new ToolbarPopovers(root, () => { RefreshTopBar(); _ = Reload(true); });
-
-            popovers.RefreshBar = () => { RefreshTopBar(); _ = Reload(false); };
-            popovers.DocumentNodes = () => foldState.Nodes;
-            popovers.ToggleCaption = (rows, add) => {
-                if (!state.IsBusy(BusyDomain.Unity)) _ = actions.SetRows("Bind prefab label", add ? rows : null, add ? null : rows);
-            };
-            popovers.ChoosePrefab = (key, target) =>
-            {
-                if (CanEditRules)
-                    _ = actions.SetPair(new List<object> { key, "", target, "" }, true, "Choose prefab");
-            };
 
             topBar = new TopBar();
             topBar.ErrorDismissed += () => Dispatch(EditorCmd.ClearError());
@@ -292,6 +281,9 @@ namespace F2U
                 () => inspectorPane,
                 () => W);
             dragController.WireDropSurfaces(targetPane, inspectorPane);
+            treePane.PrefabMenu += LayerPrefabMenu;
+            treePane.ChoosePrefab += ChooseLayerPrefab;
+            targetPane.PrefabMenu += AssetPrefabMenu;
             dragController.LitKeyChanged += k =>
             {
                 treePane.SetLitKey(k);
@@ -300,7 +292,7 @@ namespace F2U
                     : new HashSet<string>(foldState.Nodes.Where(x => x.names.Contains(k)).Select(x => x.id));
                 treePane.Sketch.Relight();
             };
-            dragController.PairWriteRequested += pair => _ = actions.SetPair(pair, true, "Pair");
+            dragController.PairWriteRequested += PairFromLayer;
             dragController.AddComponentTypeRequested += (n, key, addr) => _ = actions.AddComponentType(n, key, addr);
 
             treePane.NodeSelected += OnNodeSelected;
@@ -434,7 +426,12 @@ namespace F2U
             {
                 if (!state.BlockingBusy) popovers.ShowRuleOrigin(anchor, binding);
             };
-            inspectorPane.QuickBindRequested += OnQuickBindRequested;
+            inspectorPane.QuickBindRequested += (target, prop) => OnQuickBindRequested(target, prop);
+            inspectorPane.SourceFieldRequested += (node, field, target, prop) =>
+            {
+                if (node == foldState.SelectedNode && foldState.ActiveFields.Contains(field))
+                    OnQuickBindRequested(target, prop, field);
+            };
             inspectorPane.ConstBindPickerRequested += OpenConstBindPicker;
             inspectorPane.ConstBindRequested += OnQuickBindConstantRequested;
 
@@ -452,6 +449,7 @@ namespace F2U
             state.BusyChanged -= OnBusyChanged;
             state.BusyLabelChanged -= OnBusyLabelChanged;
             Undo.undoRedoPerformed -= OnUndoRedo;
+            EditorApplication.update -= RefreshAfterUndo;
             DisposeUnityPanes();
             if (Resources.FindObjectsOfTypeAll<RoundtripWindow>().Length <= 1)
                 SketchView.ClearPreviewCache();
@@ -472,6 +470,22 @@ namespace F2U
 
         void OnUndoRedo()
         {
+            if (popovers?.ActiveKind == ToolbarPopoverKind.Rules) popovers.Close();
+            // Workspace replays its journal on undoRedoEvent, which can run after
+            // undoRedoPerformed. Read the save state only after both callbacks.
+            EditorApplication.update -= RefreshAfterUndo;
+            EditorApplication.update += RefreshAfterUndo;
+        }
+
+        void RefreshAfterUndo()
+        {
+            EditorApplication.update -= RefreshAfterUndo;
+            RefreshRuleState();
+        }
+
+        void RefreshRuleState()
+        {
+            if (!this || rootVisualElement.panel == null) return;
             if (string.IsNullOrEmpty(W.CurrentDoc)) return;
             if (foldState.ActiveDoc != null && string.Equals(foldState.CurrentDoc, W.CurrentDoc, StringComparison.Ordinal))
             {
@@ -636,6 +650,7 @@ namespace F2U
                         var target = r[2] as string;
                         if (string.IsNullOrEmpty(key) || string.IsNullOrEmpty(target)) continue;
 
+                        treePane?.ConfirmPrefab(key, target);
                         if (string.Equals(target, "none", StringComparison.Ordinal))
                         {
                             for (var i = 0; i < nodes.Count; i++)
@@ -716,7 +731,7 @@ namespace F2U
                         break;
                     }
 
-                    popovers.PrefabConflicts = treeAns.At("conflicts").Arr();
+                    treePane.SetPrefabConflicts(treeAns.At("conflicts").Arr());
                     var loadedNodes = TreeNode.ReadAll(treeAns, foldState.ActiveDoc);
                     NativeUi.WarmTargetLabels(loadedNodes.Select(x => x.unity).Where(u => !string.IsNullOrEmpty(u)));
                     Dispatch(EditorCmd.LoadTree(loadedNodes));
@@ -1007,7 +1022,7 @@ namespace F2U
                 return;
             }
 
-            popovers.PrefabConflicts = treeAns.At("conflicts").Arr();
+            treePane.SetPrefabConflicts(treeAns.At("conflicts").Arr());
             var loadedNodes = TreeNode.ReadAll(treeAns, foldState.ActiveDoc);
             NativeUi.WarmTargetLabels(loadedNodes.Select(x => x.unity).Where(u => !string.IsNullOrEmpty(u)));
             Dispatch(EditorCmd.LoadTree(loadedNodes));
@@ -1173,7 +1188,7 @@ namespace F2U
 
             var bindings = entries.Select(e =>
             {
-                var table = tables.FirstOrDefault(t => W.HasRow(t, e.Leaf.declared ?? e.Leaf.pair));
+                var table = tables.FirstOrDefault(t => W.IsEffectiveRow(t, e.Leaf.declared ?? e.Leaf.pair));
                 return new PagerBinding
                 {
                     leaf = e.Leaf,
@@ -1329,7 +1344,7 @@ namespace F2U
             foreach (var table in W.Tables())
             {
                 if (RoundtripSettings.IsRecords(table)) continue;
-                foreach (var r in W.RowsReadOnlyAt(table))
+                foreach (var r in W.EffectiveRowsAt(table))
                 {
                     if (r.Count < 4) continue;
                     var rKey = r[0] as string;
@@ -1567,24 +1582,6 @@ namespace F2U
             dragController.ChooseScope(n, at, write, legal);
         }
 
-        static string PrefabGuidOf(string gid)
-        {
-            if (gid == null || !gid.StartsWith("GlobalObjectId_V1-1-", StringComparison.Ordinal)) return null;
-            var parts = gid.Split('-');
-            if (parts.Length != 5) return null;
-            var path = AssetDatabase.GUIDToAssetPath(parts[2]);
-            return path != null && path.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase) ? parts[2] : null;
-        }
-
-        static bool RestrictsOwnPrefabScope(TreeNode n, string gid)
-        {
-            var prefabGuid = PrefabGuidOf(gid);
-            return prefabGuid != null
-                && n != null
-                && n.role != null
-                && !(n.unity != null && n.unity.StartsWith("GlobalObjectId_V1-1-" + prefabGuid + "-", StringComparison.Ordinal));
-        }
-
         void OnJumpToBindingRequested(string fieldPath, Leaf leaf)
         {
             var n = foldState.SelectedNode;
@@ -1623,22 +1620,14 @@ namespace F2U
             if (string.IsNullOrEmpty(t.gid)) t.gid = gid;
             if (string.IsNullOrEmpty(t.assetGid) && isAssetGid) t.assetGid = gid;
 
-            var restrict = RestrictsOwnPrefabScope(n, gid);
-            Func<int, bool> legal = i =>
-            {
-                var own = i < n.scopes.Count && TreeScope.Own(n.scopes[i]);
-                if (restrict && own) return false;
-                if (!own && string.IsNullOrEmpty(t.assetGid)) return false;
-                return true;
-            };
-
+            var legal = dragController.LegalScopes(n, t);
             ChooseScopeOrDirect(n, QuickAnchor(targetPane.Root), key =>
             {
                 var idx = n.names.IndexOf(key);
                 var own = idx >= 0 && idx < n.scopes.Count && TreeScope.Own(n.scopes[idx]);
                 var targetVal = own ? t.gid : t.assetGid;
                 if (!string.IsNullOrEmpty(targetVal))
-                    _ = actions.SetPair(new List<object> { key, "", targetVal, "" }, true, "Pair");
+                    PairFromLayer(new List<object> { key, "", targetVal, "" });
             }, legal);
         }
 
@@ -1701,40 +1690,34 @@ namespace F2U
                 propsPane.SelectField(fieldPath, targetNode.id);
         }
 
-        string ResolveBindTargetAddr(TreeNode n, string key, string targetKey)
-        {
-            if (targetKey.StartsWith("type:", StringComparison.Ordinal))
-                return targetKey;
-            if (DragAndScopeController.ShouldCollapseToTypeAddr(n, key, targetKey))
-            {
-                var resolved = Apply.Resolve(targetKey);
-                return resolved != null ? Apply.TypeAddr(resolved) : null;
-            }
-            return targetKey;
-        }
-
-        void OnQuickBindRequested(string targetKey, string propPath)
+        void OnQuickBindRequested(string targetKey, string propPath, Field source = null)
         {
             var n = foldState.SelectedNode;
-            var fieldPath = foldState.SelectedFieldPath;
-            if (!CanEditRules || n == null || n.names == null || n.names.Count == 0
-                || string.IsNullOrEmpty(fieldPath) || string.IsNullOrEmpty(targetKey) || string.IsNullOrEmpty(propPath))
+            var fieldPath = source?.path ?? foldState.SelectedFieldPath;
+            if (!CanEditRules || n == null || n.names.Count == 0 || string.IsNullOrEmpty(fieldPath)
+                || string.IsNullOrEmpty(targetKey) || string.IsNullOrEmpty(propPath)) return;
+            if (!(source == null ? inspectorPane.AcceptsActiveField(targetKey, propPath)
+                : inspectorPane.AcceptsField(targetKey, propPath, source))) return;
+            BindProperty(n, fieldPath, targetKey, propPath, QuickAnchor(inspectorPane.Root));
+        }
+
+        void BindProperty(TreeNode n, string field, string target, string property, Vector2 anchor)
+        {
+            var doc = W.CurrentDoc;
+            var version = W.WorkspaceVersion;
+            var legal = dragController.PropertyScopes(n, target);
+            if (!Enumerable.Range(0, n.names.Count).Any(legal))
+            {
+                Dispatch(EditorCmd.ReportError("Pair the layer with this prefab before binding its properties."));
                 return;
-
-            if (!inspectorPane.AcceptsActiveField(targetKey, propPath)) return;
-
-            var restrict = RestrictsOwnPrefabScope(n, targetKey);
-            Func<int, bool> legal = i =>
+            }
+            ChooseScopeOrDirect(n, anchor, key =>
             {
-                var own = i < n.scopes.Count && TreeScope.Own(n.scopes[i]);
-                return !(restrict && own);
-            };
-
-            ChooseScopeOrDirect(n, QuickAnchor(inspectorPane.Root), key =>
-            {
-                var targetAddr = ResolveBindTargetAddr(n, key, targetKey);
-                if (string.IsNullOrEmpty(targetAddr)) return;
-                _ = actions.SetPair(new List<object> { key, fieldPath, targetAddr, propPath }, true, "Pair");
+                var current = foldState.SelectedNode;
+                if (!CanEditRules || doc != W.CurrentDoc || version != W.WorkspaceVersion || n.id != current?.id) return;
+                var addr = dragController.ResolvePropertyAddress(current, key, target);
+                if (string.IsNullOrEmpty(addr)) return;
+                _ = actions.SetPair(new List<object> { key, field, addr, property }, true, "Bind property");
             }, legal);
         }
 
@@ -1747,6 +1730,12 @@ namespace F2U
             if (!string.IsNullOrEmpty(inspectorPane.GetLockReason(targetKey, propPath)))
                 return;
 
+            var alpha = propType == SerializedPropertyType.Color;
+            if (alpha)
+            {
+                propType = SerializedPropertyType.Float;
+                propPath += ".a";
+            }
             var entries = new List<NativePickerPopup.Entry>();
             var icon = EditorGUIUtility.IconContent("d_SettingsIcon").image;
             if (propType == SerializedPropertyType.Boolean)
@@ -1765,8 +1754,8 @@ namespace F2U
             }
             else if (propType == SerializedPropertyType.Float || propType == SerializedPropertyType.Integer)
             {
-                entries.Add(new NativePickerPopup.Entry("=0", $"Bind {propPath} = 0", icon, "=0"));
-                entries.Add(new NativePickerPopup.Entry("=1", $"Bind {propPath} = 1", icon, "=1"));
+                entries.Add(new NativePickerPopup.Entry(alpha ? "Opacity 0%" : "=0", $"Bind {propPath} = 0", icon, "=0"));
+                entries.Add(new NativePickerPopup.Entry(alpha ? "Opacity 100%" : "=1", $"Bind {propPath} = 1", icon, "=1"));
             }
             else if (propType == SerializedPropertyType.String)
             {
@@ -1795,19 +1784,7 @@ namespace F2U
             if (!string.IsNullOrEmpty(inspectorPane.GetLockReason(targetKey, propPath)))
                 return;
 
-            var restrict = RestrictsOwnPrefabScope(n, targetKey);
-            Func<int, bool> legal = i =>
-            {
-                var own = i < n.scopes.Count && TreeScope.Own(n.scopes[i]);
-                return !(restrict && own);
-            };
-
-            ChooseScopeOrDirect(n, anchor, key =>
-            {
-                var targetAddr = ResolveBindTargetAddr(n, key, targetKey);
-                if (string.IsNullOrEmpty(targetAddr)) return;
-                _ = actions.SetPair(new List<object> { key, constExpr, targetAddr, propPath }, true, "Bind Constant");
-            }, legal);
+            BindProperty(n, constExpr, targetKey, propPath, anchor);
         }
 
         async Task ExportDesign(string prefab, string output, Vector2 viewport, bool resize, bool wrap, bool reportUnused, bool bundle = false)

@@ -651,7 +651,7 @@ namespace F2U
         public bool IsWritableRow(List<object> row)
         {
             var wt = RoundtripSettings.WriteTargetOf(CurrentDoc);
-            return !string.IsNullOrEmpty(wt) && HasRow(wt, row);
+            return !string.IsNullOrEmpty(wt) && IsEffectiveRow(wt, row);
         }
 
         public List<List<string>> WrittenOverridesAt(string path) =>
@@ -787,7 +787,7 @@ namespace F2U
 
         public static bool Same(List<object> x, List<object> y) => Compare(x, y) == 0;
 
-        public static string PairsText(IEnumerable<List<object>> rows, Dictionary<string, object> table)
+        static string EncodedRows(IEnumerable<List<object>> rows)
         {
             var sorted = rows.ToList();
             sorted.Sort(Compare);
@@ -795,6 +795,11 @@ namespace F2U
             for (var i = 0; i < sorted.Count; i++)
                 if (i == 0 || !Same(sorted[i], sorted[i - 1]))
                     lines.Add("    [" + string.Join(", ", sorted[i].Select(Json.Write)) + "]");
+            return "[\n" + string.Join(",\n", lines) + (lines.Count > 0 ? "\n" : "") + "  ]";
+        }
+
+        public static string PairsText(IEnumerable<List<object>> rows, Dictionary<string, object> table)
+        {
             var sb = new System.Text.StringBuilder("{");
             if (table != null)
                 foreach (var kv in table)
@@ -804,7 +809,7 @@ namespace F2U
                         sb.Append("\n  ").Append(Json.Write(kv.Key)).Append(": ").Append(Json.Write(kv.Value));
                     }
             if (sb.Length > 1) sb.Append(",");
-            sb.Append("\n  \"pairs\": [\n").Append(string.Join(",\n", lines)).Append(lines.Count > 0 ? "\n" : "").Append("  ]\n}\n");
+            sb.Append("\n  \"pairs\": ").Append(EncodedRows(rows)).Append("\n}\n");
             return sb.ToString();
         }
 
@@ -881,17 +886,144 @@ namespace F2U
             return chain;
         }
 
-        public List<object> PairsRequest()
+        // Document exceptions identify both the source table and its complete declaration.
+        // Keep the original pairs available for editing, restoring and lower-priority matches.
+        const string Exclusions = "excludedRules";
+        Dictionary<string, object> DocumentTable => TableAt(RoundtripSettings.DocumentRule(CurrentDoc));
+
+        static bool MatchesExclusion(object entry, string source, List<object> row) =>
+            RoundtripSettings.SamePath(entry.At("table").Str(), source)
+            && entry.At("row") is List<object> saved && saved.SequenceEqual(row);
+
+        public bool IsRuleExcluded(string source, List<object> row) =>
+            row != null && DocumentTable.At(Exclusions).Arr().Any(e => MatchesExclusion(e, source, row));
+
+        // Rebinding a previously excluded choice restores only that declaration.
+        // An identical row from a shared table must keep its own exclusion.
+        public string EditedRulesText(string file, List<List<object>> rows, List<List<object>> added)
+        {
+            var before = TextOf(file);
+            if (before == null) return PairsText(rows, null);
+            var table = TableOf(before);
+            var excluded = table.At(Exclusions).Arr();
+            if (excluded.RemoveAll(e => added.Any(r => MatchesExclusion(e, file, r))) > 0)
+                before = Json.WithMember(before, Exclusions, excluded.Count == 0 ? null : excluded);
+            return Json.WithEncodedMember(before, "pairs", EncodedRows(rows));
+        }
+
+        static bool LegacyDisabled(List<object> guids, List<object> row) =>
+            guids.Count > 0 && row?.Count == 4 && GlobalObjectId.TryParse(row[2].Str(), out var id)
+            && guids.Contains(id.assetGUID.ToString());
+
+        public bool IsLegacyDisabled(List<object> row) => LegacyDisabled(DocumentTable.At("useFigmaLayers").Arr(), row);
+
+        // A property on a prefab member requires the corresponding instance.
+        // Leave the authored row intact so restoring the mapping restores its values.
+        bool MemberWithoutPrefab(List<object> row)
+        {
+            if (row.Count != 4 || string.IsNullOrEmpty(row[3].Str())) return false;
+            foreach (var entry in DocumentTable.At(Exclusions).Arr())
+            {
+                var root = entry.At("row").Arr();
+                if (root.Count != 4 || root[0].Str() != row[0].Str() || root[1].Str() != "" || root[3].Str() != "") continue;
+                if (!GlobalObjectId.TryParse(row[2].Str(), out var target)
+                    || !GlobalObjectId.TryParse(root[2].Str(), out var owner)
+                    || !target.assetGUID.Equals(owner.assetGUID)) continue;
+                var tables = Tables();
+                if (!tables.Any(t => RoundtripSettings.SamePath(t, entry.At("table").Str()) && HasRow(t, root))
+                    || tables.Any(t => HasRow(t, root) && !IsRuleExcluded(t, root))
+                    || GeneratedBindings().Any(group => group.Any(r => r is List<object> pair && pair.SequenceEqual(root)))) continue;
+                if (Apply.Resolve(root[2].Str()) is GameObject asset && PrefabUtility.IsPartOfPrefabAsset(asset)
+                    && !asset.transform.parent && Apply.Resolve(row[2].Str()) is Component member
+                    && member.transform.IsChildOf(asset.transform)) return true;
+            }
+            return false;
+        }
+
+        public bool IsEffectiveRow(string source, List<object> row) =>
+            HasRow(source, row) && !IsRuleExcluded(source, row) && !IsLegacyDisabled(row) && !MemberWithoutPrefab(row);
+
+        // A document exception also covers future variants and assets absent from this page.
+        public bool SetPrefabExcluded(string guid, bool excluded)
         {
             var doc = RoundtripSettings.DocumentRule(CurrentDoc);
-            var skip = string.IsNullOrEmpty(doc) ? null : TableAt(doc).At("useFigmaLayers").Arr();
-            if (skip == null || skip.Count == 0) return PairsRows(Tables(), RowsAt);
-            var guids = new HashSet<string>(skip.Select(x => x.Str()), StringComparer.Ordinal);
-            return PairsRows(Tables(), p => RowsAt(p).Where(row => {
-                var target = row[2] as string;
-                return target == null || !GlobalObjectId.TryParse(target, out var id)
-                    || !guids.Contains(id.assetGUID.ToString());
-            }).ToList());
+            if (string.IsNullOrEmpty(guid) || string.IsNullOrEmpty(doc) || !IsWriteTarget(doc) || !EditorState.Writable(doc)) return false;
+            var before = TextOf(doc);
+            var table = TableOf(before);
+            if (before != null && table == null) return false;
+            if (table != null && table.TryGetValue("useFigmaLayers", out var value) && !(value is List<object>)) return false;
+            var skip = table.At("useFigmaLayers").Arr();
+            if (skip.Contains(guid) == excluded) return false;
+            if (excluded) skip.Add(guid);
+            else skip.RemoveAll(x => x.Str() == guid);
+            var text = Json.WithMember(before ?? "{\"pairs\":[]}", "useFigmaLayers", skip.Count == 0 ? null : skip);
+            Undo.IncrementCurrentGroup();
+            Change(excluded ? "Use Figma layers" : "Restore prefab", doc, text, before: before);
+            return true;
+        }
+
+        public bool SetRuleExcluded(string source, List<object> row, bool excluded)
+        {
+            var doc = RoundtripSettings.DocumentRule(CurrentDoc);
+            if (doc == null || !IsWriteTarget(doc) || EditorState.CurrentWriteTarget(this, out _) == null
+                || row == null || row.Count != 4 || !row.All(v => v is string)) return false;
+            var path = Tables().FirstOrDefault(p => RoundtripSettings.SamePath(p, source));
+            if (path == null || RoundtripSettings.IsRecords(path) || !HasRow(path, row)) return false;
+
+            var before = TextOf(doc);
+            var table = TableOf(before);
+            if (before != null && table == null) return false;
+            if (table != null && table.TryGetValue(Exclusions, out var raw) && !(raw is List<object>)) return false;
+            var entries = table.At(Exclusions).Arr();
+            bool Match(object e) => MatchesExclusion(e, path, row);
+            if (entries.Any(Match) == excluded) return false;
+            if (excluded) entries.Add(new Dictionary<string, object> { ["table"] = NormPath(path), ["row"] = row });
+            else entries.RemoveAll(Match);
+
+            var text = Json.WithMember(before ?? "{\n  \"pairs\": []\n}\n", Exclusions, entries.Count == 0 ? null : entries);
+            Undo.IncrementCurrentGroup();
+            Change(excluded ? "Exclude rule in document" : "Restore rule in document", doc, text, before: before);
+            return true;
+        }
+
+        // Ignore stale exclusions when a source changes. Only submit present, valid rows
+        // to the shell's per-table {rows, remove} patch, after applying the legacy filter.
+        (List<object> rows, HashSet<RowKey> excluded) RuleRows(string source)
+        {
+            var table = DocumentTable;
+            var guids = table.At("useFigmaLayers").Arr();
+            var rows = RowsReadOnlyAt(source).Where(r => !LegacyDisabled(guids, r)).Cast<object>().ToList();
+            var excluded = new HashSet<RowKey>();
+            foreach (var entry in table.At(Exclusions).Arr())
+            {
+                if (!RoundtripSettings.SamePath(entry.At("table").Str(), source)) continue;
+                var row = entry.At("row").Arr();
+                if (row.All(v => v is string) && RowKey.TryFrom(row, out var key)) excluded.Add(key);
+            }
+            if (table.At(Exclusions).Arr().Count > 0)
+                foreach (var row in rows.Cast<List<object>>())
+                    if (MemberWithoutPrefab(row) && RowKey.TryFrom(row, out var key)) excluded.Add(key);
+            return (rows, excluded);
+        }
+
+        public IEnumerable<List<object>> EffectiveRowsAt(string source)
+        {
+            var (rows, excluded) = RuleRows(source);
+            return rows.Cast<List<object>>().Where(row => !RowKey.TryFrom(row, out var key) || !excluded.Contains(key));
+        }
+
+        public List<object> PairsRequest()
+        {
+            var pairs = new List<object>();
+            foreach (var source in Tables())
+            {
+                var (rows, excluded) = RuleRows(source);
+                var remove = excluded.Count == 0 ? null : rows.Where(r =>
+                    RowKey.TryFrom(r.Arr(), out var key) && excluded.Contains(key)).ToList();
+                if (remove == null || remove.Count == 0) pairs.Add(rows);
+                else pairs.Add(new Dictionary<string, object> { ["rows"] = rows, ["remove"] = remove });
+            }
+            return pairs;
         }
 
         public object PrefabRule(string section, string key)
@@ -907,10 +1039,30 @@ namespace F2U
             return null;
         }
 
+        static bool WholeObjectRow(List<object> row) =>
+            row?.Count == 4 && row[1].Str() == "" && row[3].Str() == ""
+            && row[2].Str()?.StartsWith("GlobalObjectId_V1-", StringComparison.Ordinal) == true;
+
+        // Legacy exclusions are removed before the engine sees the tables.
+        // Preserve the user's choice to expand these instances into layers.
+        public List<object> ExpandedPrefabKeys()
+        {
+            var expanded = DocumentTable.At("expandComponents").Arr().Where(k => !string.IsNullOrEmpty(k.Str()));
+            var guids = DocumentTable.At("useFigmaLayers").Arr();
+            if (guids.Count > 0)
+                expanded = expanded.Concat(Tables().SelectMany(t => RowsReadOnlyAt(t))
+                    .Where(r => WholeObjectRow(r) && LegacyDisabled(guids, r)).Select(r => r[0]));
+            return expanded.Distinct().ToList();
+        }
+
         /// <summary>
-        /// 只加载当前文档中仍指向有效预制体的生成绑定
+        /// Only load live bindings from this document. A newly mapped or
+        /// explicitly excluded prefab takes precedence over the entire group,
+        /// including generated member fields targeting the previous asset.
         /// </summary>
-        public IEnumerable<List<object>> GeneratedBindings()
+        public IEnumerable<List<object>> GeneratedBindings() => ValidGeneratedBindings().Select(group => group.rows);
+
+        IEnumerable<(string key, List<object> rows)> ValidGeneratedBindings()
         {
             if (string.IsNullOrEmpty(CurrentDoc))
             {
@@ -921,20 +1073,21 @@ namespace F2U
             {
                 yield break;
             }
+            var declared = new HashSet<string>(Tables().SelectMany(t => RowsReadOnlyAt(t))
+                .Where(WholeObjectRow).Select(r => r[0].Str()), StringComparer.Ordinal);
+            declared.UnionWith(DocumentTable.At("expandComponents").Arr().OfType<string>());
             foreach (var entry in bindings)
             {
+                var set = table.At("prefabSets").At(entry.Key).Str();
+                if (declared.Contains(entry.Key) || (set != null && declared.Contains(set))) continue;
                 var rows = entry.Value.Arr();
-                var root = rows.Select(row => row.Arr()).FirstOrDefault(row => row.Count == 4 && row[0].Str() == entry.Key && row[1].Str() == "");
-                if (root != null && Apply.Resolve(root[2].Str()) is GameObject)
+                var root = rows.Select(row => row.Arr()).FirstOrDefault(row => WholeObjectRow(row) && row[0].Str() == entry.Key);
+                if (root != null && Apply.Resolve(root[2].Str()) is GameObject go && go.transform.parent == null)
                 {
-                    yield return rows;
+                    yield return (entry.Key, rows);
                 }
             }
         }
-
-        static List<object> PairsRows(IEnumerable<string> tables, Func<string, List<List<object>>> rowsAt) => tables
-            .Select(t => (object)rowsAt(t).Cast<object>().ToList())
-            .ToList();
 
         static List<object> RecordRows(IEnumerable<string> tables, Func<string, List<List<object>>> rowsAt) => tables
             .SelectMany(rowsAt)
@@ -944,11 +1097,26 @@ namespace F2U
         internal void KernelRequests(out List<object> pairs, out List<object> records, out List<object> made) =>
             KernelRequests(out pairs, out records, out made, out _);
 
-        internal void KernelRequests(out List<object> pairs, out List<object> records, out List<object> made, out List<object> writtenOverrides)
+        internal void KernelRequests(out List<object> pairs, out List<object> records, out List<object> made, out List<object> writtenOverrides) =>
+            KernelRequests(out pairs, out records, out made, out writtenOverrides, out _, out _);
+
+        internal void KernelRequests(out List<object> pairs, out List<object> records, out List<object> made,
+            out List<object> writtenOverrides, out List<object> generatedComponents, out Dictionary<string, object> prefabSlots)
         {
             var recordTables = RecordTables();
             pairs = PairsRequest();
-            pairs.AddRange(GeneratedBindings());
+            generatedComponents = new List<object>();
+            prefabSlots = new Dictionary<string, object>();
+            var savedSlots = string.IsNullOrEmpty(CurrentDoc) ? null : TableAt(RoundtripSettings.RecordsFile(CurrentDoc)).At("prefabSlots");
+            foreach (var (key, rows) in ValidGeneratedBindings())
+            {
+                generatedComponents.Add(key);
+                pairs.Add(rows);
+                // Only a live generated binding may open slots in its template.
+                // Old records and superseding project prefabs stay sealed.
+                if (savedSlots.At(key) is List<object> slots && slots.Count > 0 && slots.All(s => s is string))
+                    prefabSlots[key] = slots;
+            }
             records = RecordRows(recordTables, p => Materialize(p).rows);
             made = MadeRows(recordTables, p => Materialize(p).rows);
             writtenOverrides = WrittenOverridesRequest();
@@ -991,7 +1159,9 @@ namespace F2U
             var touched = false;
             var records = RoundtripSettings.SamePath(under, RoundtripSettings.Records);
             bool Selected(Pending p) => p?.path != null && p.path.StartsWith("Assets/", StringComparison.Ordinal)
-                && (under == null || RoundtripSettings.SamePath(p.path, under) || (records && RoundtripSettings.IsRecords(p.path)));
+                && (under == null
+                    ? !p.path.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase)
+                    : RoundtripSettings.SamePath(p.path, under) || (records && RoundtripSettings.IsRecords(p.path)));
             foreach (var p in pending)
             {
                 if (!Selected(p)) continue;

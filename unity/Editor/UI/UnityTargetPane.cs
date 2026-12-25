@@ -855,6 +855,8 @@ namespace F2U
             return false;
         }
 
+        public event Action<string, DropdownMenu> PrefabMenu;
+
         VisualElement MakeTreeRow()
         {
             var row = new VisualElement();
@@ -910,6 +912,11 @@ namespace F2U
                 refs.HoverStrip.style.display = DisplayStyle.None;
             });
 
+            row.AddManipulator(new ContextualMenuManipulator(e =>
+            {
+                if (row.userData is GameObject go && go == previewRoot && !string.IsNullOrEmpty(hostAssetPath))
+                    PrefabMenu?.Invoke(hostAssetPath, e.menu);
+            }));
             return row;
         }
 

@@ -137,6 +137,32 @@ namespace F2U
         }
         internal bool IsWritableRow(List<object> row) => row != null && isRowWritable(row);
 
+        // Conflicts come from the resolver. Match the complete source key, never a display name.
+        readonly Dictionary<string, string[]> prefabChoices = new Dictionary<string, string[]>();
+        public event Action<TreeNode, DropdownMenu> PrefabMenu;
+        public event Action<TreeNode, string, string[], Vector2> ChoosePrefab;
+        public void SetPrefabConflicts(IEnumerable<object> conflicts)
+        {
+            prefabChoices.Clear();
+            foreach (var c in conflicts)
+            {
+                var key = c.At("key").Str();
+                if (string.IsNullOrEmpty(key)) continue;
+                var ids = c.At("targets").Arr().Select(v => v.Str())
+                    .Where(id => id != null && id.StartsWith("GlobalObjectId_V1-1-", StringComparison.Ordinal))
+                    .Distinct().ToArray();
+                if (ids.Length > 1 && ids.All(id => Apply.Resolve(id) is GameObject go
+                    && !go.transform.parent && PrefabUtility.IsPartOfPrefabAsset(go)))
+                    prefabChoices[key] = ids;
+            }
+        }
+        public string ConflictKey(TreeNode n) => prefabChoices.Count == 0 ? null : n?.names.Find(prefabChoices.ContainsKey);
+        public void ConfirmPrefab(string key, string target)
+        {
+            if (prefabChoices.TryGetValue(key, out var choices) && choices.Contains(target))
+                prefabChoices.Remove(key);
+        }
+
         public event Action<TreeNode> NodeSelected;
         public event Action<int, TreeNode> SelectionChanged;
         public event Action<TreeNode, List<object>> UnpairRequested;
@@ -321,24 +347,28 @@ namespace F2U
             emptyDocBox.Add(openHint);
             string DroppedDocument()
             {
+                if (DragAndDrop.GetGenericData(FigmaDragHelper.NodeDrag) != null
+                    || DragAndDrop.GetGenericData(FigmaDragHelper.LeafDrag) != null) return null;
                 var paths = DragAndDrop.paths;
                 if (paths == null || paths.Length != 1 || !Workspace.IsDoc(paths[0])) return null;
                 return System.IO.File.Exists(paths[0]) ? paths[0] : null;
             }
-            emptyDocBox.RegisterCallback<DragUpdatedEvent>(e =>
+            topContainer.RegisterCallback<DragUpdatedEvent>(e =>
             {
-                DragAndDrop.visualMode = DroppedDocument() != null
-                    ? DragAndDropVisualMode.Link : DragAndDropVisualMode.Rejected;
+                var path = DroppedDocument();
+                if (path == null && e.target != emptyDocBox
+                    && !(e.target is VisualElement target && emptyDocBox.Contains(target))) return;
+                DragAndDrop.visualMode = path != null ? DragAndDropVisualMode.Link : DragAndDropVisualMode.Rejected;
                 e.StopPropagation();
-            });
-            emptyDocBox.RegisterCallback<DragPerformEvent>(e =>
+            }, TrickleDown.TrickleDown);
+            topContainer.RegisterCallback<DragPerformEvent>(e =>
             {
                 var path = DroppedDocument();
                 if (path == null) return;
                 DragAndDrop.AcceptDrag();
                 e.StopPropagation();
                 DocumentDropped?.Invoke(path);
-            });
+            }, TrickleDown.TrickleDown);
             var openBtn = new Button(() => OpenDocRequested?.Invoke()) { name = "f2u-empty-open-doc", text = "Open Figma…" };
             emptyDocBox.Add(openBtn);
             var samplePath = RoundtripSettings.DefaultDocPath;
@@ -367,7 +397,13 @@ namespace F2U
             pageSource = doc?.source;
             bool multiple = doc != null && doc.pages.Count(p => p.roots.Count > 0) > 1;
             pageMenu.style.display = multiple ? DisplayStyle.Flex : DisplayStyle.None;
-            if (!multiple) { pageId = null; return; }
+            if (!multiple)
+            {
+                pageId = null;
+                var only = doc?.pages.FirstOrDefault(p => p.roots.Count > 0);
+                if (!string.IsNullOrEmpty(only?.id)) pageLabels[only.id] = only.name;
+                return;
+            }
 
             var items = pageMenu.menu.MenuItems();
             void Option(string key, string label, bool empty)
@@ -399,6 +435,23 @@ namespace F2U
             pageMenu.text = id == null ? "All pages" : pageLabels[id];
             RebuildShown(expandMatches: true);
             listView.ScrollToItem(0);
+        }
+
+        string PageLabel(TreeNode node) =>
+            node.pageId != null && pageLabels.TryGetValue(node.pageId, out var label) ? label : null;
+
+        // Keep both the start of the name and any disambiguating page number at the end.
+        static string CompactLabel(string label, int limit)
+        {
+            if (label.Length > limit)
+            {
+                var end = limit / 2;
+                var start = label.Length - (limit - end - 1);
+                if (char.IsHighSurrogate(label[end - 1])) end--;
+                if (char.IsLowSurrogate(label[start])) start++;
+                label = label.Substring(0, end) + "…" + label.Substring(start);
+            }
+            return label.Replace('\r', ' ').Replace('\n', ' ').Replace('\t', ' ');
         }
 
         public void SetNodes(IReadOnlyList<TreeNode> nodes, IReadOnlyDictionary<string, LeafFault> keyStates, Func<TreeNode, string, bool> isOwnRule)
@@ -815,6 +868,8 @@ namespace F2U
             batchCountLabel.text = $"{selNodes.Count}";
             // Match GenerateBulk: a selected ancestor takes precedence even when it is skipped.
             var roots = RoundtripActions.TopMostNodes(selNodes, FindNode);
+            const int previewLimit = 10;
+            var preview = new List<string>(previewLimit);
             int prefabs = 0, additions = 0, linked = 0, excluded = 0, pass = 0;
             foreach (var root in roots)
             {
@@ -822,6 +877,12 @@ namespace F2U
                 {
                     if (string.IsNullOrEmpty(FindNode(root.parent)?.unity)) prefabs++;
                     else additions++;
+                    if (preview.Count < previewLimit)
+                    {
+                        var name = CompactLabel(string.IsNullOrWhiteSpace(root.name) ? root.id : root.name, 32);
+                        var page = PageLabel(root);
+                        preview.Add(string.IsNullOrEmpty(page) ? name : CompactLabel(page, 28) + " / " + name);
+                    }
                 }
                 else if (IsExcluded(root)) excluded++;
                 else if (IsPassThrough(root)) pass++;
@@ -830,6 +891,9 @@ namespace F2U
             GeneratableCount = prefabs + additions;
             var nested = selNodes.Count - roots.Count;
             var parts = new List<string> { $"{selNodes.Count} selected", $"{GeneratableCount} to generate" };
+            var pages = roots.Select(PageLabel).Where(p => !string.IsNullOrEmpty(p)).Distinct().ToList();
+            if (pages.Count != 0)
+                parts.Insert(0, pages.Count == 1 ? CompactLabel(pages[0], 28) : $"{pages.Count} pages");
             if (prefabs > 0) parts.Add(prefabs == 1 ? "1 new prefab" : $"{prefabs} new prefabs");
             if (additions > 0) parts.Add($"{additions} under linked parents");
             if (excluded > 0) parts.Add($"{excluded} excluded");
@@ -841,6 +905,8 @@ namespace F2U
                 : NativeUi.Tip($"Generate {GeneratableCount}", $"{NativeUi.ModKey}+G") + "\n" + GenerateSyncHint;
             if (prefabs > 0) GenerateTooltip += "\nNew prefabs in " + RoundtripSettings.Generated;
             if (nested > 0) GenerateTooltip += "\nTo generate a child separately, deselect its ancestors.";
+            if (preview.Count > 0) GenerateTooltip += "\n" + string.Join("\n", preview);
+            if (GeneratableCount > preview.Count) GenerateTooltip += $"\n… and {GeneratableCount - preview.Count} more";
             batchCountLabel.tooltip = SelectionSummary + "\n" + GenerateTooltip;
             writablePairCount = selNodes.Count(CanUnpairNode);
             bulkSkip = DescribeBulkSkip(selNodes);
@@ -1062,7 +1128,7 @@ namespace F2U
         bool HasNodeFault(TreeNode n)
         {
             if (n == null) return false;
-            if (n.faultCount > 0) return true;
+            if (n.faultCount > 0 || ConflictKey(n) != null) return true;
             foreach (var k in n.names)
             {
                 if (keyStates.TryGetValue(k, out var st) && st != LeafFault.None) return true;
@@ -1378,6 +1444,16 @@ namespace F2U
             var swapBadge = NativeUi.CreateStatusPill("f2u-swap-badge");
             statusTail.Add(swapBadge);
             refs.SwapBadge = swapBadge;
+            swapBadge.RegisterCallback<PointerDownEvent>(e =>
+            {
+                var node = refs.Node;
+                var key = ConflictKey(node);
+                if (key == null || e.button != 0) return;
+                e.StopPropagation();
+                var bounds = swapBadge.worldBound;
+                if (FocusedNode != node || SelectedCount != 1) HandleRowClick(node, null);
+                ChoosePrefab?.Invoke(node, key, prefabChoices[key], new Vector2(bounds.xMin, bounds.yMax));
+            });
 
             var bindIndicator = NativeUi.CreateBindIndicator("f2u-row-bind");
             statusTail.Add(bindIndicator);
@@ -1416,9 +1492,7 @@ namespace F2U
             {
                 var n = refs.Node;
                 if (n == null) return;
-                if (!IsSelected(n.id)) HandleRowClick(n, null);
-                if (!IsSelected(n.id)) return;
-                if (selectedIds.Count > 1)
+                if (IsSelected(n.id) && selectedIds.Count > 1)
                 {
                     var sel = GetSelectedNodes();
                     var eligible = sel.Where(CanTogglePass).ToList();
@@ -1445,13 +1519,14 @@ namespace F2U
                     return;
                 }
 
+                PrefabMenu?.Invoke(n, evt.menu);
                 var isPass = IsPassThrough(n);
                 var isExcluded = IsExcluded(n);
                 if (CanGenerateNode(n))
                 {
                     evt.menu.AppendAction(NativeUi.Tip(NativeUi.SafeMenuText(GenerateTitle(n)) + " and sync all document links", $"{NativeUi.ModKey}+G"), _ =>
                     {
-                        if (SelectedCount == 1 && FocusedNode == n && CanGenerateNode(n)) GenerateNodeRequested?.Invoke(n);
+                        if (FindNode(n.id) == n && CanGenerateNode(n)) GenerateNodeRequested?.Invoke(n);
                     });
                 }
                 else
@@ -1500,6 +1575,8 @@ namespace F2U
                 (n.name ?? "").IndexOf(query, StringComparison.OrdinalIgnoreCase) < 0 &&
                 n.characters.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0)
                 refs.Name.text = n.name + "  “" + n.characters.Replace('\n', ' ').Replace('\r', ' ') + "”";
+            var page = pageLabels.Count > 1 && pageId == null && (isFilteredView || hidePassThrough) && n.depth == 0 ? PageLabel(n) : null;
+            if (!string.IsNullOrEmpty(page)) refs.Name.text = CompactLabel(page, 18) + " / " + refs.Name.text;
 
             var isPass = IsPassThrough(n);
             var isExcluded = IsExcluded(n);
@@ -1557,7 +1634,10 @@ namespace F2U
             var showPass = isPass && !isExcluded;
             NativeUi.SetStatusPill(refs.PassPill, showExcluded ? "Excluded" : showPass ? "Children only" : null,
                 showExcluded ? "excl" : showPass ? "pass" : null, showExcluded || showPass ? NodeGenerateTooltip(n) : null);
-            NativeUi.SetStatusPill(refs.SwapBadge, n.swap != null ? "Swap" : null, n.swap != null ? "swap" : null,
+            var needsChoice = ConflictKey(n) != null;
+            if (needsChoice)
+                NativeUi.SetStatusPill(refs.SwapBadge, "Choose prefab", "swap", "Choose the prefab for this component in this document");
+            else NativeUi.SetStatusPill(refs.SwapBadge, n.swap != null ? "Swap" : null, n.swap != null ? "swap" : null,
                 n.swap != null ? swapDesc + (n.swap.owned ? "" : " (read-only)") : null);
 
             if (!string.IsNullOrEmpty(n.unity))
@@ -1605,7 +1685,7 @@ namespace F2U
                 refs.FaultCount.style.display = DisplayStyle.None;
             }
 
-            refs.HasStatusTail = showExcluded || showPass || n.swap != null || totalFaults > 0 || !string.IsNullOrEmpty(n.unity);
+            refs.HasStatusTail = needsChoice || showExcluded || showPass || n.swap != null || totalFaults > 0 || !string.IsNullOrEmpty(n.unity);
             var showHover = refs.HasHoverActions && string.Equals(hoveredNodeId, n.id, StringComparison.Ordinal);
             refs.HoverActions.style.display = showHover ? DisplayStyle.Flex : DisplayStyle.None;
             refs.StatusTail.style.display = refs.HasStatusTail ? DisplayStyle.Flex : DisplayStyle.None;
@@ -1613,6 +1693,7 @@ namespace F2U
             var tipParts = new List<string>(7);
             if (!string.IsNullOrEmpty(n.name) || !string.IsNullOrEmpty(n.type))
                 tipParts.Add(string.IsNullOrEmpty(n.type) ? n.name : $"{n.name} ({n.type})");
+            if (!string.IsNullOrEmpty(page)) tipParts.Add(page);
             if (!string.IsNullOrEmpty(n.characters) && n.characters != n.name) tipParts.Add(n.characters);
             if (!string.IsNullOrEmpty(uName)) tipParts.Add("Unity: " + uName);
             if (isExcluded || isPass) tipParts.Add(NodeGenerateTooltip(n));
@@ -1912,7 +1993,7 @@ namespace F2U
             {
                 collapsedSections.Remove(match.section ?? "Other");
                 if (!IsOverriddenField(match)) overridesOnly = false;
-                if (IsRawField(match)) showRaw = true;
+                if (IsRawField(match, currentFields)) showRaw = true;
                 UpdateFilterMenu();
             }
             RebuildDisplayRows();
@@ -2008,9 +2089,17 @@ namespace F2U
             "strokeJoin", "strokeMiterAngle",
         };
 
-        static bool IsRawField(Field f) => IsIdentityMatrixField(f)
-            || (f.overrideSource == "synthetic" && (f.pairs == null || f.pairs.Count == 0))
-            || (!IsOverriddenField(f) && (f.pairs == null || f.pairs.Count == 0) && f.path != null && RawFieldPaths.Contains(f.path));
+        internal static bool IsRawField(Field f, IReadOnlyList<Field> fields)
+        {
+            if (f.pairs?.Count > 0) return false;
+            if (IsIdentityMatrixField(f) || (!IsOverriddenField(f) && RawFieldPaths.Contains(f.path))) return true;
+            if (f.overrideSource != "synthetic") return false;
+            // Derived content is bindable even on an unpaired instance. Prefer
+            // its named property when the export also supplies a legacy alias.
+            if (f.section != "Content") return true;
+            bool Named(Field x) => x.path.StartsWith("componentProperties.", StringComparison.Ordinal);
+            return !Named(f) && fields.Any(x => x.kind == f.kind && Named(x));
+        }
 
         public List<Leaf> VisiblePairs(Field field)
         {
@@ -2088,7 +2177,7 @@ namespace F2U
                 var bySection = new Dictionary<string, List<Field>>();
                 foreach (var f in currentFields)
                 {
-                    if (!showRaw && IsRawField(f)) continue;
+                    if (!showRaw && IsRawField(f, currentFields)) continue;
                     if (overridesOnly && !IsOverriddenField(f)) continue;
 
                     var sec = f.section ?? "Other";
@@ -2224,6 +2313,7 @@ namespace F2U
                             {
                                 if (r.rows.Count == 0)
                                 {
+                                    if (f.path == "componentId" && f.pairs.Count == 0) continue;
                                     displayRows.Add(new PropsRow
                                     {
                                         kind = PropsRowKind.RefItem,
@@ -2874,11 +2964,12 @@ namespace F2U
                     var tip = string.IsNullOrEmpty(stateDesc) ? fieldTitle : $"{fieldTitle} ({stateDesc})";
                     if (!string.IsNullOrEmpty(f.displayValue))
                         tip += $"\nValue: {f.displayValue}";
-                    if (showRaw)
+                    if (showRaw || f.path.StartsWith("componentProperties.", StringComparison.Ordinal))
                     {
                         tip += $"\nPath: {f.path}" + (string.IsNullOrEmpty(f.overrideSource) ? "" : $" ({f.overrideSource})");
-                        if (f.value != null) tip += $"\nRaw: {f.value}";
+                        if (showRaw && f.value != null) tip += $"\nRaw: {f.value}";
                     }
+                    tip += "\nDrag to a Unity property or select this field, then click Bind in the Inspector.";
                     refs.Primary.text = fieldTitle;
                     refs.Primary.tooltip = tip;
                     refs.Primary.AddToClassList("f2u-field-key");
@@ -2948,11 +3039,12 @@ namespace F2U
                     refs.OnRefClick = () => PickRefAssetRequested?.Invoke(currentNode, f.path, refKey, refs.RefBtn);
                     if (item.refRow == null)
                     {
-                        var pickTip = string.IsNullOrEmpty(item.refLabel) ? "Pick Unity asset…" : $"Pick asset for {item.refLabel}";
+                        var assetKind = f.path == "fontName" ? "Font" : "Sprite";
+                        var pickTip = string.IsNullOrEmpty(item.refLabel) ? $"Pick Unity {assetKind}…" : $"Pick {assetKind} for {item.refLabel}";
                         if (showRaw && !string.IsNullOrEmpty(refKey)) pickTip += $"\n{refKey}";
                         refs.RefBtn.tooltip = pickTip;
                         refs.RefIcon.image = EditorGUIUtility.IconContent("Search Icon").image;
-                        refs.RefLabel.text = string.IsNullOrEmpty(item.refLabel) ? "Pick Asset…" : $"Pick Asset: {item.refLabel}";
+                        refs.RefLabel.text = string.IsNullOrEmpty(item.refLabel) ? $"Pick {assetKind}…" : $"Pick {assetKind}: {item.refLabel}";
                         refs.RefLabel.AddToClassList("f2u-muted");
                     }
                     else

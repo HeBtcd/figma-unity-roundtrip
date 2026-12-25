@@ -117,6 +117,9 @@ namespace F2U
                 return new LandedResolution { fault = LeafFault.NoPath, detail = $"property '{l.Property}' not found on {type}" };
             if (ok == false)
                 return new LandedResolution { fault = LeafFault.Domain, detail = $"figma kind '{kind ?? "ref"}' does not fit {type}.{l.Property}" };
+            // A field declaration can already point to a template member before
+            // an instance exists. Validate the destination without inventing a value.
+            if (l.declarationOnly) return new LandedResolution();
             SerializedProperty p;
             if (o is Transform t && Placed.ContainsKey(l.Property))
                 p = scratch.Placed(t).FindProperty(l.Property);
@@ -127,7 +130,22 @@ namespace F2U
                 if (why != null)
                     return new LandedResolution { fault = LeafFault.Value, detail = ValueDetail(why) };
             }
-            return new LandedResolution { value = p, matches = curProp != null && p != null && SerializedProperty.DataEquals(curProp, p) };
+            var matches = curProp != null && p != null && SerializedProperty.DataEquals(curProp, p);
+            // Prefabs may store -0 where placement computes +0 (or vice
+            // versa). Unity can compare those bit patterns as different but
+            // serializes the same value on write. Keep every nonzero delta.
+            if (!matches && o is Transform && Placed.ContainsKey(l.Property) && curProp != null && p != null)
+            {
+                if (p.propertyType == SerializedPropertyType.Float)
+                    matches = curProp.floatValue == p.floatValue;
+                else if (p.propertyType == SerializedPropertyType.Quaternion)
+                {
+                    var a = curProp.quaternionValue;
+                    var b = p.quaternionValue;
+                    matches = a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w;
+                }
+            }
+            return new LandedResolution { value = p, matches = matches };
         }
 
         static string ValueDetail(string why)
@@ -383,10 +401,15 @@ namespace F2U
                 t.localRotation = real.localRotation;
                 t.localScale = real.localScale;
                 var origSizeDelta = rt != null ? rt.sizeDelta : Vector2.zero;
+                // Figma reports scaled layout bounds. If a rule explicitly
+                // maps uniform scale to Y, restore the unscaled dimensions.
+                // The existing rotation binding owns the sign of X.
+                var scale = f.TryGetValue("uniformScaleFactor", out var factor) && factor is double s && s > 0
+                    ? (float)s : 1f;
                 if (rt != null)
                 {
-                    if (f.TryGetValue("m_SizeDelta.x", out var w) && w is double wd) { sharedRect.SetSizeWithCurrentAnchors(RectTransform.Axis.Horizontal, (float)wd); sharedRect.sizeDelta = new Vector2(R(sharedRect.sizeDelta.x), sharedRect.sizeDelta.y); }
-                    if (f.TryGetValue("m_SizeDelta.y", out var h) && h is double hd) { sharedRect.SetSizeWithCurrentAnchors(RectTransform.Axis.Vertical, (float)hd); sharedRect.sizeDelta = new Vector2(sharedRect.sizeDelta.x, R(sharedRect.sizeDelta.y)); }
+                    if (f.TryGetValue("m_SizeDelta.x", out var w) && w is double wd) { sharedRect.SetSizeWithCurrentAnchors(RectTransform.Axis.Horizontal, (float)wd / scale); sharedRect.sizeDelta = new Vector2(R(sharedRect.sizeDelta.x), sharedRect.sizeDelta.y); }
+                    if (f.TryGetValue("m_SizeDelta.y", out var h) && h is double hd) { sharedRect.SetSizeWithCurrentAnchors(RectTransform.Axis.Vertical, (float)hd / scale); sharedRect.sizeDelta = new Vector2(sharedRect.sizeDelta.x, R(sharedRect.sizeDelta.y)); }
                 }
                 var m = f.TryGetValue("m_LocalRotation", out var mq) ? mq : f.TryGetValue("m_LocalScale.x", out var ms) ? ms : f.TryGetValue("m_LocalEulerAnglesHint.z", out var md) ? md : null;
                 float deg = 0, mirror = 1;
@@ -396,14 +419,19 @@ namespace F2U
                     mirror = m00 * m11 - m01 * m10 < 0 ? -1 : 1;
                     deg = R((float)(-Math.Atan2(mirror * m10, mirror * m00) * 180 / Math.PI)) + 0f;
                     if (f.ContainsKey("m_LocalRotation")) t.localRotation = Quaternion.Euler(0, 0, deg);
-                    if (f.ContainsKey("m_LocalScale.x")) t.localScale = new Vector3(mirror, t.localScale.y, t.localScale.z);
+                    if (f.ContainsKey("m_LocalScale.x")) t.localScale = new Vector3(mirror * scale, f.ContainsKey("uniformScaleFactor") ? scale : t.localScale.y, t.localScale.z);
                 }
                 if (rt != null)
                 {
                     if (fr.self is Vector2 sb)
                     {
-                        if (!f.ContainsKey("m_SizeDelta.x") && sb.x > 0) sharedRect.SetSizeWithCurrentAnchors(RectTransform.Axis.Horizontal, sb.x);
-                        if (!f.ContainsKey("m_SizeDelta.y") && sb.y > 0) sharedRect.SetSizeWithCurrentAnchors(RectTransform.Axis.Vertical, sb.y);
+                        // A nested instance can inherit both size and scale,
+                        // while overriding only its position. Corner() will
+                        // apply that inherited scale once when measuring it.
+                        var sx = Mathf.Abs(t.localScale.x);
+                        var sy = Mathf.Abs(t.localScale.y);
+                        if (!f.ContainsKey("m_SizeDelta.x") && sb.x > 0) sharedRect.SetSizeWithCurrentAnchors(RectTransform.Axis.Horizontal, sb.x / (sx > 0 ? sx : 1));
+                        if (!f.ContainsKey("m_SizeDelta.y") && sb.y > 0) sharedRect.SetSizeWithCurrentAnchors(RectTransform.Axis.Vertical, sb.y / (sy > 0 ? sy : 1));
                     }
                     var ap = sharedRect.anchoredPosition;
                     var rootless = real.parent == null && fr.parent == null;
@@ -440,7 +468,7 @@ namespace F2U
             Vector3 Corner() => sharedParent.InverseTransformPoint(sharedRect.TransformPoint(new Vector3(sharedRect.rect.xMin, sharedRect.rect.yMax)));
 
             static double D(object m, string k, double fallback) => m.At(k) is double d ? d : fallback;
-            static float R(float v) => (float)Math.Round(v * 1e4) / 1e4f;
+            static float R(float v) => (float)Math.Round(v * 1e4) / 1e4f + 0f;
 
             void Open()
             {
@@ -476,12 +504,16 @@ namespace F2U
         {
             var out_ = new HashSet<Leaf>();
             foreach (var l in leaves)
-                if (!l.clear && l.Unity != null && resolved.TryGetValue(l.Unity, out var o) && o is Transform t
-                    && Placed.TryGetValue(l.Property ?? "", out var k) && kindOf(l.FieldPath) == k)
+            {
+                if (l.clear || l.declarationOnly || l.Unity == null || !resolved.TryGetValue(l.Unity, out var o) || !(o is Transform t)) continue;
+                if (l.Property == "m_LocalScale.y" && l.FieldPath == "uniformScaleFactor")
+                    scratch.Fact(t, l.FieldPath, l.value, l.box, l.frame);
+                if (Placed.TryGetValue(l.Property ?? "", out var k) && kindOf(l.FieldPath) == k)
                 {
                     scratch.Fact(t, l.Property, l.value, l.box, l.frame);
                     out_.Add(l);
                 }
+            }
             return out_;
         }
 

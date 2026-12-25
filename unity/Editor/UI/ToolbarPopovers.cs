@@ -89,6 +89,7 @@ namespace F2U
             var scroll = new ScrollView { horizontalScrollerVisibility = ScrollerVisibility.Hidden };
             scroll.style.flexGrow = 0f;
             scroll.style.flexShrink = 1f;
+            scroll.style.minHeight = 0f;
             body = new VisualElement();
             body.style.flexShrink = 0f;
             scroll.Add(body);
@@ -241,7 +242,7 @@ namespace F2U
                     body.Add(fold);
                 }
             }
-            var buttons = new VisualElement { style = { flexDirection = FlexDirection.Row, justifyContent = Justify.FlexEnd } };
+            var buttons = new VisualElement { style = { flexDirection = FlexDirection.Row, justifyContent = Justify.FlexEnd, flexShrink = 0f, marginTop = 4f } };
             if (!string.IsNullOrEmpty(exportedFile))
             {
                 if (previewExported != null && exportedFile.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
@@ -318,7 +319,7 @@ namespace F2U
             warning.AddToClassList("f2u-error-text");
             body.Add(warning);
 
-            var buttons = new VisualElement { style = { flexDirection = FlexDirection.Row, justifyContent = Justify.FlexEnd } };
+            var buttons = new VisualElement { style = { flexDirection = FlexDirection.Row, justifyContent = Justify.FlexEnd, flexShrink = 0f } };
             buttons.Add(new Button(Close) { text = "Cancel" });
             var save = new Button(() =>
             {
@@ -392,7 +393,7 @@ namespace F2U
                 file.AddToClassList("f2u-rule-path");
                 body.Add(file);
             }
-            var row = new VisualElement { style = { flexDirection = FlexDirection.Row, justifyContent = Justify.FlexEnd } };
+            var row = new VisualElement { style = { flexDirection = FlexDirection.Row, justifyContent = Justify.FlexEnd, flexShrink = 0f } };
             row.Add(new Button(Close) { text = "Cancel", name = "f2u-discard-cancel" });
             row.Add(new Button(() =>
             {
@@ -435,98 +436,6 @@ namespace F2U
             origin.Add(details);
             body.Insert(0, origin);
         }
-
-        public System.Collections.Generic.List<object> PrefabConflicts;
-        public Action<string, string> ChoosePrefab;
-
-        void ShowPrefabConflicts(Workspace w, string docRule)
-        {
-            if (PrefabConflicts == null || PrefabConflicts.Count == 0 || string.IsNullOrEmpty(docRule)) return;
-            var heading = false;
-            var writable = w.IsWriteTarget(docRule) && EditorState.Writable(docRule);
-            foreach (var conflict in PrefabConflicts)
-            {
-                var key = conflict.At("key").Str();
-                if (w.RowsAt(docRule).Any(r => r[0].Str() == key && r[1].Str() == "" && r[3].Str() == "" && conflict.At("targets").Arr().Contains(r[2]))) continue;
-                var candidates = conflict.At("targets").Arr().Select(x => x.Str()).Select(id =>
-                    (id, go: Apply.Resolve(id) as GameObject)).ToList();
-                if (candidates.Count < 2 || candidates.Any(x => !x.go || !PrefabUtility.IsPartOfPrefabAsset(x.go))) continue;
-                if (!heading) AddSectionHeader("Choose a prefab for this document", null);
-                heading = true;
-                body.Add(new Label(conflict.At("label").Str()) { tooltip = key, style = { marginTop = 6 } });
-                var row = new VisualElement { style = { flexDirection = FlexDirection.Row, flexWrap = Wrap.Wrap } };
-                body.Add(row);
-                foreach (var candidate in candidates)
-                {
-                    var button = new Button(() => {
-                        if (!w.IsWriteTarget(docRule) || !RoundtripSettings.SamePath(docRule, RoundtripSettings.DocumentRule(w.CurrentDoc))) return;
-                        Close();
-                        ChoosePrefab?.Invoke(key, candidate.id);
-                    }) {
-                        text = candidate.go.name,
-                        tooltip = writable ? "Use for this component in this document\n" + AssetDatabase.GetAssetPath(candidate.go)
-                                           : "Select the document as the write target first"
-                    };
-                    button.SetEnabled(writable);
-                    row.Add(button);
-                }
-            }
-        }
-
-        public Func<IReadOnlyList<TreeNode>> DocumentNodes;
-        public Action<List<List<object>>, bool> ToggleCaption;
-
-        void ShowDocumentPrefabs(Workspace w, string doc)
-        {
-            if (string.IsNullOrEmpty(doc) || !w.IsWriteTarget(doc) || DocumentNodes == null || !EditorState.Writable(doc)) return;
-            var keys = new HashSet<string>(DocumentNodes().SelectMany(n => n.names));
-            var matches = w.Tables().SelectMany(w.RowsAt)
-                .Where(r => r.Count == 4 && keys.Contains(r[0].Str()) && r[1].Str() == "" && r[3].Str() == ""
-                    && (r[2].Str() ?? "").StartsWith("GlobalObjectId_V1-1-", StringComparison.Ordinal))
-                .GroupBy(r => r[2].Str()).Select(group => (asset: Apply.Resolve(group.Key) as GameObject,
-                    keys: group.Select(r => r[0].Str()).Distinct().ToList()))
-                .Where(x => x.asset && !x.asset.transform.parent && PrefabUtility.IsPartOfPrefabAsset(x.asset))
-                .OrderBy(x => x.asset.name, StringComparer.Ordinal).ToList();
-            if (matches.Count == 0) return;
-            var fold = new Foldout { text = "Project prefabs in this document", value = false };
-            body.Add(fold);
-            fold.Add(new Label("Unchecked prefabs use Figma layers on new generation.") { style = { whiteSpace = WhiteSpace.Normal } });
-            foreach (var match in matches)
-            {
-                var path = AssetDatabase.GetAssetPath(match.asset);
-                var guid = AssetDatabase.AssetPathToGUID(path);
-                var row = new VisualElement { style = { flexDirection = FlexDirection.Row } };
-                fold.Add(row);
-                var enabled = !w.TableAt(doc).At("useFigmaLayers").Arr().Contains(guid);
-                var toggle = new Toggle { text = match.asset.name, value = enabled, tooltip = path, style = { flexGrow = 1 } };
-                row.Add(toggle);
-                toggle.RegisterValueChangedCallback(evt => {
-                    if (!w.IsWriteTarget(doc)) return;
-                    var table = Workspace.TableOf(w.TextOf(doc)) ?? new Dictionary<string, object>();
-                    var skip = table.At("useFigmaLayers").Arr();
-                    skip.RemoveAll(x => x.Str() == guid);
-                    if (!evt.newValue) skip.Add(guid);
-                    if (skip.Count == 0) table.Remove("useFigmaLayers");
-                    else table["useFigmaLayers"] = skip.OrderBy(x => x.Str(), StringComparer.Ordinal).ToList();
-                    w.Change("Choose project prefab", doc, Workspace.PairsText(w.RowsAt(doc), table));
-                    if (row.childCount > 1) row[1].SetEnabled(evt.newValue);
-                    RefreshBar?.Invoke();
-                });
-                var texts = match.asset.GetComponentsInChildren<UnityEngine.UI.Graphic>(true)
-                    .Where(x => x && new SerializedObject(x).FindProperty("m_text")?.propertyType == SerializedPropertyType.String).ToArray();
-                if (texts.Length != 1) continue;
-                var gid = Apply.Gid(texts[0]);
-                if (string.IsNullOrEmpty(gid)) continue;
-                var pairs = match.keys.Select(key => new List<object>{key, "soleLabel", gid, "m_text"}).ToList();
-                var bind = new Toggle { text = "Use Figma text", value = pairs.All(p => w.HasRow(doc, p)),
-                    tooltip = "Bind one visible text layer to " + texts[0].name + ". Multiple labels are left unchanged." };
-                bind.SetEnabled(enabled);
-                bind.RegisterValueChangedCallback(evt => { Close(); ToggleCaption?.Invoke(pairs, evt.newValue); });
-                row.Add(bind);
-            }
-        }
-
-        public Action RefreshBar;
 
         void BuildRules()
         {
@@ -637,8 +546,6 @@ namespace F2U
                 body.Add(new Button(() => { RoundtripSettings.SetWriteTarget(""); RefreshAll(); })
                     { text = "Write to document instead", name = "f2u-rules-reset" });
             }
-            ShowPrefabConflicts(w, docRule);
-            ShowDocumentPrefabs(w, docRule);
             if (!tables.Any(RoundtripSettings.IsBuiltinDefault))
             {
                 body.Add(new Button(() => { RoundtripSettings.AddTable(RoundtripSettings.BuiltinDefaultId); RefreshAll(); })

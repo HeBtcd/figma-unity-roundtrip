@@ -6,6 +6,57 @@ using System.Text;
 
 namespace F2U
 {
+    static class GeneratedPrefab
+    {
+        // Variant names frequently repeat across component sets. Keep the
+        // readable name and a stable suffix, independent of discovery order.
+        public static string ComponentFile(string name, string key)
+        {
+            var stem = new string((name ?? "").Select(c => char.IsControl(c) || "<>:\"/\\|?*".Contains(c) ? '_' : c).ToArray())
+                .Trim(' ', '.');
+            if (stem.Length > 64) stem = stem.Substring(0, char.IsHighSurrogate(stem[63]) ? 63 : 64);
+            using var sha = System.Security.Cryptography.SHA256.Create();
+            var suffix = BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(key)), 0, 6).Replace("-", "").ToLowerInvariant();
+            return (stem.Length > 0 ? stem : "Component") + "_" + suffix;
+        }
+
+        // A member of a nested instance must point into the saved host prefab.
+        // Source-asset ids would collapse two siblings of the same component.
+        public static List<object> Bindings(string token, IEnumerable<string> members, List<object> fields,
+            Func<string, string, string> resolve, Action<string> optionalMissing)
+        {
+            var rows = new List<object>();
+            var bound = new HashSet<string>(StringComparer.Ordinal);
+            void Bind(string key)
+            {
+                if (!bound.Add(key)) return;
+                var gid = string.IsNullOrEmpty(key) ? null : resolve(key, "type:1");
+                if (string.IsNullOrEmpty(gid)) throw new InvalidOperationException("Missing generated prefab member: " + key);
+                rows.Add(new List<object> { key, "", gid, "" });
+            }
+            Bind(token);
+            foreach (var member in members) Bind(member);
+            foreach (var field in fields)
+            {
+                var rule = field.Arr();
+                if (rule.Count != 4 || !rule.All(v => v is string) || string.IsNullOrEmpty(rule[2].Str()))
+                    throw new InvalidOperationException("Invalid prefab component field: " + Json.Write(field));
+                var key = rule[0].Str() == "" ? token : token + "/" + rule[0].Str();
+                var target = resolve(key, rule[2].Str());
+                if (string.IsNullOrEmpty(target))
+                {
+                    var message = "Missing generated prefab target: " + key + " " + rule[2].Str() + " " + rule[3].Str();
+                    if (optionalMissing == null) throw new InvalidOperationException(message);
+                    optionalMissing(message);
+                    continue;
+                }
+                Bind(key);
+                rows.Add(new List<object> { key, rule[1], target, rule[3] });
+            }
+            return rows;
+        }
+    }
+
     static class KernelArgs
     {
         public static string Quote(string arg)

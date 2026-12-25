@@ -26,6 +26,43 @@ namespace F2U
             return sb.ToString();
         }
 
+        // Edit one member of a validated object. Preserve the original spelling of
+        // everything else, including opaque metadata and numbers beyond double precision.
+        // A null replacement removes the member and its adjoining comma.
+        internal static string WithMember(string text, string key, object replacement) =>
+            WithEncodedMember(text, key, replacement == null ? null : Write(replacement));
+
+        internal static string WithEncodedMember(string text, string key, string replacement)
+        {
+            var i = text.IndexOf('{') + 1;
+            var previousEnd = i;
+            Space(text, ref i);
+            while (text[i] != '}')
+            {
+                var start = i;
+                var name = String(text, ref i);
+                Space(text, ref i);
+                i++; // colon
+                Space(text, ref i);
+                var valueStart = i;
+                Value(text, ref i, 1);
+                var end = i;
+                Space(text, ref i);
+                var next = text[i] == ',';
+                if (next) { i++; Space(text, ref i); }
+                if (name == key)
+                {
+                    if (replacement != null)
+                        return text.Substring(0, valueStart) + replacement + text.Substring(end);
+                    return next ? text.Remove(start, i - start) : text.Remove(previousEnd, end - previousEnd);
+                }
+                previousEnd = end;
+            }
+            if (replacement == null) return text;
+            var prefix = text[previousEnd - 1] == '{' ? "" : ",";
+            return text.Insert(previousEnd, prefix + "\n  " + Write(key) + ": " + replacement);
+        }
+
         public static Dictionary<string, object> Obj(this object v) => v as Dictionary<string, object>;
         public static List<object> Arr(this object v) => v as List<object> ?? new List<object>();
         public static string Str(this object v) => v as string;

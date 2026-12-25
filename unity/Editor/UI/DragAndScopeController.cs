@@ -67,6 +67,7 @@ namespace F2U
         readonly Dictionary<string, bool?> ephemeralAccepts = new Dictionary<string, bool?>(StringComparer.Ordinal);
         readonly Dictionary<string, bool> ephemeralRefs = new Dictionary<string, bool>(StringComparer.Ordinal);
         readonly Dictionary<string, Object> dragResolved = new Dictionary<string, Object>(StringComparer.Ordinal);
+        readonly Dictionary<(string key, string target), string> dragAddresses = new Dictionary<(string, string), string>();
         string activeDragSessionKey;
         VisualElement scopeVeil;
 
@@ -133,12 +134,9 @@ namespace F2U
             if (string.Equals(sessionKey, activeDragSessionKey, StringComparison.Ordinal))
                 return;
 
+            if (activeDragSessionKey != null) ClearDragFeedback();
+            if (sessionKey == null) return;
             activeDragSessionKey = sessionKey;
-            if (sessionKey == null)
-            {
-                ClearDragFeedback();
-                return;
-            }
             LightDrops(node, leaf, tp, ip, ws);
         }
 
@@ -150,6 +148,7 @@ namespace F2U
             ephemeralAccepts.Clear();
             ephemeralRefs.Clear();
             dragResolved.Clear();
+            dragAddresses.Clear();
             var tp = targetPane();
             if (tp != null)
             {
@@ -182,7 +181,7 @@ namespace F2U
                     {
                         var t = DropTarget.AtObject(go, tp.HostAssetPath, tp);
                         ok = Judge(PayloadKind.Node, n, null, t) == Verdict.Pair
-                            && HasFreshScope(n, t, false, "", "", ws, wt);
+                            && HasFreshScope(n, t, "", "", ws, wt);
                     }
                     row.EnableInClassList("f2u-droplit", ok);
                     row.EnableInClassList("f2u-dropdim", active && !ok);
@@ -215,7 +214,7 @@ namespace F2U
                     {
                         var t = DropTarget.AtProp(idOrType, pf.bindingPath);
                         ok = Judge(leaf != null ? PayloadKind.Leaf : PayloadKind.Node, n, leaf, t) == Verdict.Pair
-                            && HasFreshScope(n, t, leaf != null, leaf != null ? leaf[2] : "", pf.bindingPath, ws, wt);
+                            && HasFreshScope(n, t, leaf != null ? leaf[2] : "", pf.bindingPath, ws, wt);
                     }
                     var row = pf.parent;
                     row.EnableInClassList("f2u-droplit", ok);
@@ -330,7 +329,7 @@ namespace F2U
             {
                 ChooseScope(n, at, key =>
                 {
-                    var targetAddr = ResolveTargetAddrForWrite(n, key, t);
+                    var targetAddr = ResolvePropertyAddress(n, key, t.typeAddr ?? t.gid);
                     if (targetAddr == null) return;
                     var field = leaf != null ? leaf[2] : "";
                     PairWriteRequested?.Invoke(new List<object> { key, field, targetAddr, t.prop });
@@ -353,7 +352,15 @@ namespace F2U
         {
             if (string.IsNullOrEmpty(gid)) return null;
             if (!dragResolved.TryGetValue(gid, out var obj))
-                dragResolved[gid] = obj = Apply.Resolve(gid);
+                dragResolved[gid] = obj = ResolvePropertyObject(gid);
+            return obj;
+        }
+
+        static Object ResolvePropertyObject(string gid)
+        {
+            var obj = Apply.Resolve(gid);
+            // Nested prefab members may be addressed by their folded file ID.
+            if (!obj && PrefabGuid(gid) != null) Apply.ResolveAll(new[] { gid }).TryGetValue(gid, out obj);
             return obj;
         }
 
@@ -380,12 +387,70 @@ namespace F2U
             return true;
         }
 
-        string ResolveTargetAddrForWrite(TreeNode n, string key, DropTarget t)
+        public Func<int, bool> PropertyScopes(TreeNode n, string targetKey) =>
+            i => ResolvePropertyAddress(n, n.names[i], targetKey) != null;
+
+        // Quick bind, constants, and drag must name the same serialized member.
+        // Cache by identity only for the duration of the current drag.
+        public string ResolvePropertyAddress(TreeNode n, string key, string targetKey)
         {
-            if (!string.IsNullOrEmpty(t.typeAddr)) return t.typeAddr;
-            if (ShouldCollapseToTypeAddr(n, key, t.gid))
-                return Apply.TypeAddr(ResolveCached(t.gid));
-            return t.gid;
+            if (n == null || string.IsNullOrEmpty(key) || string.IsNullOrEmpty(targetKey)) return null;
+            if (targetKey.StartsWith("type:", StringComparison.Ordinal)) return targetKey;
+            if (activeDragSessionKey == null) return PropertyAddress(n, key, targetKey, ResolvePropertyObject);
+            if (!dragAddresses.TryGetValue((key, targetKey), out var address))
+                dragAddresses[(key, targetKey)] = address = PropertyAddress(n, key, targetKey, ResolveCached);
+            return address;
+        }
+
+        bool UsesTemplate(TreeNode n, int i, GameObject root)
+        {
+            var w = workspace();
+            var gid = Apply.Gid(root);
+            if (w == null || string.IsNullOrEmpty(gid)) return false;
+            bool Mapped(string key)
+            {
+                var row = new List<object> { key, "", gid, "" };
+                return w.Tables().Any(t => w.IsEffectiveRow(t, row))
+                    || w.GeneratedBindings().Any(group => group.Any(r => r is List<object> p && p.SequenceEqual(row)));
+            }
+            // An all-variants property can apply through each variant's root.
+            if (i < n.scopeLabels.Count && n.scopeLabels[i].kind == "set")
+                return n.names.Where((_, j) => j < n.scopeLabels.Count && n.scopeLabels[j].kind == "variant").Any(Mapped);
+            return Mapped(n.names[i]);
+        }
+
+        string PropertyAddress(TreeNode n, string key, string targetKey, Func<string, Object> resolve)
+        {
+            var i = n.names.IndexOf(key);
+            if (i < 0) return null;
+            var prefab = PrefabGuid(targetKey);
+            var external = ExternalPrefab(n, prefab);
+            if (TreeScope.OwnAt(n, i)) return external ? null : targetKey;
+
+            var target = resolve(targetKey);
+            if (target == null) return null;
+            var go = target as GameObject ?? (target as Component)?.gameObject;
+            if (go && n.role == "instance")
+            {
+                // Before generation the inspector displays the template itself.
+                // After generation it can display a copy nested in a host prefab.
+                var owner = resolve(n.unity) as GameObject;
+                var placed = owner && PrefabUtility.IsAnyPrefabInstanceRoot(owner) && go.transform.IsChildOf(owner.transform);
+                if (placed || external)
+                {
+                    var root = placed ? PrefabUtility.GetCorrespondingObjectFromSource(owner) : go.transform.root.gameObject;
+                    if (!root) return null;
+                    if (TreeScope.At(n, i) == "component")
+                    {
+                        if (!UsesTemplate(n, i, root)) return null;
+                        return placed ? Apply.Gid(PrefabUtility.GetCorrespondingObjectFromSourceAtPath(target, AssetDatabase.GetAssetPath(root))) : targetKey;
+                    }
+                    // A type rule is evaluated on the layer root. It cannot
+                    // address a component selected on a child of the template.
+                    if (go != (placed ? owner : root)) return null;
+                }
+            }
+            return ShouldCollapseToTypeAddr(n, key, targetKey) ? Apply.TypeAddr(target) : targetKey;
         }
 
         Verdict Judge(PayloadKind p, TreeNode n, string[] leaf, DropTarget t)
@@ -565,26 +630,28 @@ namespace F2U
             veil.Focus();
         }
 
-        static bool InPlacement(TreeNode n) => n != null && n.role != null;
+        static bool ExternalPrefab(TreeNode n, string prefab) => prefab != null && n?.role != null
+            && (n.unity == null || !n.unity.StartsWith("GlobalObjectId_V1-1-" + prefab + "-", StringComparison.Ordinal));
 
-        Func<int, bool> LegalScopes(TreeNode n, DropTarget t)
+        public Func<int, bool> LegalScopes(TreeNode n, DropTarget t)
         {
-            var whole = t.prop == null;
+            if (t.prop != null) return PropertyScopes(n, t.typeAddr ?? t.gid);
             var prefab = PrefabGuid(t.assetGid ?? t.gid);
-            var restrict = prefab != null && InPlacement(n)
-                && !(n.unity != null && n.unity.StartsWith("GlobalObjectId_V1-1-" + prefab + "-", StringComparison.Ordinal));
+            var restrict = ExternalPrefab(n, prefab);
             return i =>
             {
                 var own = i < n.scopes.Count && TreeScope.Own(n.scopes[i]);
                 if (restrict && own) return false;
-                if (whole && !own && t.assetGid == null) return false;
+                if (!own && t.assetGid == null) return false;
+                if (prefab != null && !own && (TreeScope.At(n, i) == "type"
+                    || (i < n.scopeLabels.Count && n.scopeLabels[i].kind == "set"))) return false;
                 return true;
             };
         }
 
         bool AnyLegal(TreeNode n, DropTarget t) => Enumerable.Range(0, n.names.Count).Any(LegalScopes(n, t));
 
-        bool HasFreshScope(TreeNode nn, DropTarget t, bool leaf, string field, string prop, Workspace ws, string wt)
+        bool HasFreshScope(TreeNode nn, DropTarget t, string field, string prop, Workspace ws, string wt)
         {
             if (ws == null || string.IsNullOrEmpty(wt)) return false;
             var legal = LegalScopes(nn, t);
@@ -603,12 +670,12 @@ namespace F2U
                 }
                 else
                 {
-                    g = leaf && ShouldCollapseToTypeAddr(nn, nn.names[i], t.gid) ? Apply.TypeAddr(ResolveCached(t.gid)) : t.gid;
+                    g = ResolvePropertyAddress(nn, nn.names[i], t.gid);
                 }
                 if (g == null) continue;
                 probe[0] = nn.names[i];
                 probe[2] = g;
-                if (!ws.HasRow(wt, probe)) return true;
+                if (!ws.IsEffectiveRow(wt, probe)) return true;
             }
             return false;
         }

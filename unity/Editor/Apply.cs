@@ -8,7 +8,7 @@ using Object = UnityEngine.Object;
 
 namespace F2U
 {
-    static class Apply
+    static partial class Apply
     {
         public static string Gid(Object o)
         {
@@ -793,18 +793,31 @@ namespace F2U
             return go.AddComponent(t);
         }
 
+        static readonly System.Type[] PointerHandlers =
+        {
+            typeof(UnityEngine.EventSystems.IPointerClickHandler),
+            typeof(UnityEngine.EventSystems.IPointerDownHandler),
+            typeof(UnityEngine.EventSystems.IDragHandler),
+            typeof(UnityEngine.EventSystems.IScrollHandler),
+            typeof(UnityEngine.EventSystems.IPointerEnterHandler)
+        };
+
+        internal static bool IsInputOnly(System.Type type) =>
+            type != null && !IsUiGraphic(type) && (typeof(UnityEngine.UI.Selectable).IsAssignableFrom(type)
+                || PointerHandlers.Any(handler => handler.IsAssignableFrom(type)));
+
         // A decorative stroke in front of a control must not steal its clicks.
         // For generated objects only, make the explicit handler's rectangle
         // the hit target, even when all the visible art is on children.
-        internal static void ConfigureGeneratedInput(GameObject go, bool newObject)
+        internal static void ConfigureGeneratedInput(GameObject go, bool newObject, bool optionalGraphic = false)
         {
             var selectable = go.GetComponent<UnityEngine.UI.Selectable>();
-            var interactive = selectable != null ||
-                go.GetComponent<UnityEngine.EventSystems.IPointerClickHandler>() != null ||
-                go.GetComponent<UnityEngine.EventSystems.IPointerDownHandler>() != null ||
-                go.GetComponent<UnityEngine.EventSystems.IDragHandler>() != null ||
-                go.GetComponent<UnityEngine.EventSystems.IScrollHandler>() != null ||
-                go.GetComponent<UnityEngine.EventSystems.IPointerEnterHandler>() != null;
+            var interactive = selectable != null;
+            foreach (var handler in PointerHandlers)
+            {
+                if (interactive) break;
+                interactive = go.GetComponent(handler) != null;
+            }
             var graphic = go.GetComponent<UnityEngine.UI.Graphic>();
             if (!interactive)
             {
@@ -813,11 +826,17 @@ namespace F2U
             }
             if (graphic == null)
             {
+                if (optionalGraphic) return;
                 var image = go.AddComponent<UnityEngine.UI.Image>();
                 image.color = Color.clear;
                 graphic = image;
             }
-            graphic.raycastTarget = true;
+            if (!graphic.raycastTarget)
+            {
+                graphic.raycastTarget = true;
+                if (!newObject && PrefabUtility.GetCorrespondingObjectFromSource(graphic) != null)
+                    PrefabUtility.RecordPrefabInstancePropertyModifications(graphic);
+            }
             if (selectable != null && selectable.targetGraphic == null) selectable.targetGraphic = graphic;
         }
 
@@ -971,13 +990,42 @@ namespace F2U
             return c;
         }
 
+        // Instance-only rules can add a handler to the root or to one of the
+        // inherited children. Never modify the source prefab or duplicate an
+        // existing component on a bound object.
+        internal static void AddParts(GameObject go, List<object> parts, bool inherited, System.Action<string> warn, bool optionalGraphic = false)
+        {
+            var addedHandler = false;
+            foreach (var addr in parts ?? Enumerable.Empty<object>())
+            {
+                var type = TypeOf(addr.Str());
+                if (type == null || type == typeof(RectTransform) || type == typeof(Transform) || type == typeof(GameObject)) continue;
+                if (inherited && go.GetComponent(type) != null) continue;
+                try
+                {
+                    if (AddComponentSafe(go, type) == null) warn($"Component {addr} not added on {go.name}");
+                    else addedHandler |= typeof(UnityEngine.EventSystems.IEventSystemHandler).IsAssignableFrom(type);
+                }
+                catch (System.Exception e) { warn($"Component {addr} not added on {go.name}: {e.Message}"); }
+            }
+            if (!inherited || addedHandler) ConfigureGeneratedInput(go, !inherited, optionalGraphic);
+        }
+
         public static string Add(Dictionary<string, object> answer, string records, Transform holder, out List<GameObject> made, out List<string> kernels, out string problem, Dictionary<string, GameObject> known = null, Dictionary<string, GameObject> created = null)
         {
             made = new List<GameObject>();
             kernels = new List<string>();
             var problems = new List<string>();
             var byKernel = created ?? (known != null ? new Dictionary<string, GameObject>(known) : new Dictionary<string, GameObject>());
-            foreach (var entry in answer.At("added").Arr())
+            // Nested prefab members use folded file ids. ResolveAll indexes
+            // those ids in the host asset as well as ordinary Unity ids.
+            var entries = answer.At("added").Arr();
+            var sources = ResolveAll(entries.SelectMany(e => e.At("places").Arr().Concat(e.At("members").Arr())
+                .Concat(e.At("removals").Arr())
+                .Select(p => p.At("source").Str()).Append(e.At("planned").Str())));
+            var references = new List<Redirect>();
+            GameObject Source(string id) => id != null && sources.TryGetValue(id, out var o) ? o as GameObject : null;
+            foreach (var entry in entries)
             {
                 var parentGid = entry.At("parent").Str();
                 GameObject parent;
@@ -996,9 +1044,10 @@ namespace F2U
                     go.name = entry.At("name").Str() ?? src.name;
                     foreach (var member in entry.At("members").Arr())
                     {
-                        var part = Resolve(member.At("source").Str()) as GameObject;
+                        var part = Source(member.At("source").Str());
                         var mine = part != null ? Counterpart(src.transform, part.transform, go.transform) : null;
                         if (mine == null) { problems.Add($"{member.At("key").Str()}: no counterpart in the copy; not made"); continue; }
+                        AddParts(mine.gameObject, member.At("components") as List<object>, true, problems.Add);
                         made.Add(mine.gameObject);
                         kernels.Add(member.At("unity").Str());
                         byKernel[member.At("unity").Str()] = mine.gameObject;
@@ -1010,42 +1059,55 @@ namespace F2U
                     if (src == null) { problems.Add($"{entry.At("key").Str()}: template {template} does not exist; not made"); continue; }
                     go = (GameObject)PrefabUtility.InstantiatePrefab(src, parent.transform);
                     var planned = entry.At("planned").Str();
-                    var at = planned != null ? Resolve(planned) as GameObject : null;
+                    var at = Source(planned);
                     if (at != null && at != src && PrefabUtility.IsPartOfPrefabInstance(at))
                     {
                         var why = CopyOverrides(at, src, go);
                         if (why != null) problems.Add($"{entry.At("key").Str()}: {why}");
                     }
-                    foreach (var place in entry.At("places").Arr())
+                    var places = entry.At("places").Arr();
+                    var members = places.Count == 0 ? null : MembersOf(go);
+                    foreach (var place in places)
                     {
-                        var part = Resolve(place.At("source").Str()) as GameObject;
-                        Transform mine = null;
-                        if (part != null)
-                            foreach (var root in new[] { at, src })
-                                if (root != null && (mine = Counterpart(root.transform, part.transform, go.transform)) != null) break;
-                        if (mine != null) byKernel[place.At("unity").Str()] = mine.gameObject;
+                        var part = Source(place.At("source").Str());
+                        // A planned nested instance may live in a different
+                        // asset. Project its member onto the instantiated
+                        // template before looking it up in this instance.
+                        if (part != null && at != null && at != src && IsUnder(part, at))
+                            part = PrefabUtility.GetCorrespondingObjectFromSourceAtPath(part, AssetDatabase.GetAssetPath(src));
+                        if (part != null && members.TryGetValue(part, out var mine))
+                        {
+                            AddParts(mine, place.At("components") as List<object>, true, problems.Add);
+                            byKernel[place.At("unity").Str()] = mine;
+                        }
+                        else if (place.At("components").Arr().Count > 0)
+                            problems.Add($"{place.At("key").Str()}: no counterpart in the prefab for its components");
                     }
+                    if (entry.At("removals").Arr().Count > 0)
+                        RemoveDefaults(go, entry, sources, references);
                 }
                 else
                 {
                     go = new GameObject(entry.At("name").Str() ?? "node", typeof(RectTransform));
                     go.transform.SetParent(parent.transform, false);
                 }
-                foreach (var addr in entry.At("components").Arr().Select(x => x.Str()))
-                {
-                    var t = TypeOf(addr);
-                    if (t == null || t == typeof(RectTransform) || t == typeof(Transform) || t == typeof(GameObject)) continue;
-                    if ((template != null || copy != null) && go.GetComponent(t) != null) continue;
-                    try { AddComponentSafe(go, t); } catch (System.Exception e) { problems.Add($"{entry.At("key").Str()}: component {addr} not added: {e.Message}"); }
-                }
-                if (template == null && copy == null) ConfigureGeneratedInput(go, true);
+                // Added children of a prefab instance otherwise land after
+                // all inherited siblings, changing draw and input order.
+                var index = TargetOp.SiblingIndex(entry);
+                if (index >= 0 && go.transform.GetSiblingIndex() != index) go.transform.SetSiblingIndex(index);
+                AddParts(go, entry.At("components") as List<object>, template != null || copy != null, problems.Add, entry.At("optionalGraphic").Flag());
                 var kernelId = entry.At("unity").Str();
                 byKernel[kernelId] = go;
                 made.Add(go);
                 kernels.Add(kernelId);
             }
+            foreach (var removal in entries.SelectMany(e => e.At("removals").Arr()))
+                if (removal.At("replacement").Str() is string id &&
+                    (!byKernel.TryGetValue(id, out var replacement) || replacement == null))
+                    throw new System.InvalidOperationException($"Missing replacement for {removal.At("source").Str()}.");
+            RepairReferences(references, byKernel);
             problem = problems.Count > 0 ? string.Join("\n", problems) : null;
-            return records;
+            return RememberCleared(answer, records, entries);
         }
 
         static string CopyOverrides(GameObject at, GameObject template, GameObject go)
@@ -1255,9 +1317,9 @@ namespace F2U
             foreach (var (gid, part) in places)
             {
                 if (part == null) continue;
-                var inAsset = PrefabUtility.GetCorrespondingObjectFromSourceAtPath(part, path);
-                if (inAsset == null) continue;
-                text = text.Replace(Q + gid + Q, Q + Gid(inAsset) + Q);
+                var inAsset = GidInAsset(part, path);
+                if (string.IsNullOrEmpty(inAsset)) continue;
+                text = text.Replace(Q + gid + Q, Q + inAsset + Q);
             }
             return text;
         }

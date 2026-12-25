@@ -126,8 +126,21 @@ namespace F2U
         public TreeNode FindNode(string id) =>
             !string.IsNullOrEmpty(id) && ById.TryGetValue(id, out var n) ? n : null;
 
-        public string FigmaKindOf(string path) =>
-            path != null && FigmaKinds.TryGetValue(path, out var k) ? k.Str() ?? "any" : "any";
+        // Status contains fixed declarations only. Dynamic paths can also arrive
+        // in a preview or sync before the selected layer's fields have loaded.
+        public string FigmaKindOf(string path)
+        {
+            if (path == null) return "any";
+            if (FigmaKinds.TryGetValue(path, out var k)) return k.Str() ?? "any";
+            if (path.StartsWith("componentProperties.", StringComparison.Ordinal))
+            {
+                if (path.EndsWith(".value", StringComparison.Ordinal)) return "string";
+                if (path.EndsWith(".fillPaints", StringComparison.Ordinal)) return "paints";
+            }
+            if (System.Text.RegularExpressions.Regex.IsMatch(path, @"^(fillPaints|strokePaints)\.[0-9]+$")) return "paints";
+            if (System.Text.RegularExpressions.Regex.IsMatch(path, @"^effects\.[0-9]+$")) return "effects";
+            return "any";
+        }
     }
 
     internal static class EditorFold

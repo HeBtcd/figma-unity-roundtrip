@@ -114,6 +114,7 @@ namespace F2U
         string hoveredPropKey;
 
         TreeNode activeFigmaNode;
+        IReadOnlyList<Field> activeFields;
         string activeFigmaFieldPath;
         string activeFieldKind;
 
@@ -125,6 +126,7 @@ namespace F2U
         public event Action<List<List<object>>> UnbindAllRequested;
         public event Action<string, string> JumpToFigmaBindingRequested;
         public event Action<string, string> QuickBindRequested;
+        public event Action<TreeNode, Field, string, string> SourceFieldRequested;
         public event Action<string, string, SerializedPropertyType, string[], Vector2> ConstBindPickerRequested;
         public event Action<string, string, string, Vector2> ConstBindRequested;
 
@@ -310,12 +312,13 @@ namespace F2U
             ClearPager();
         }
 
-        public void SetActiveFigmaSelection(TreeNode node, string fieldPath, string fieldKind)
+        public void SetActiveFigmaSelection(TreeNode node, string fieldPath, string fieldKind, IReadOnlyList<Field> fields = null)
         {
             var changed = activeFieldKind != fieldKind || activeFigmaNode?.id != node?.id
                 || !string.Equals(activeFigmaFieldPath, fieldPath, StringComparison.Ordinal)
                 || (activeFigmaNode?.names?.Count ?? 0) != (node?.names?.Count ?? 0);
             activeFigmaNode = node;
+            activeFields = fields;
             activeFigmaFieldPath = fieldPath;
             activeFieldKind = fieldKind;
             if (!changed) return;
@@ -621,7 +624,8 @@ namespace F2U
             !string.IsNullOrEmpty(m.fieldPath) ? m.fieldPath : (m.declared != null && m.declared.Count > 1 ? m.declared[1] as string : null);
 
         static bool IsConstBindableType(SerializedPropertyType t) =>
-            t == SerializedPropertyType.Boolean
+            t == SerializedPropertyType.Color
+            || t == SerializedPropertyType.Boolean
             || t == SerializedPropertyType.Float
             || t == SerializedPropertyType.Integer
             || t == SerializedPropertyType.Enum
@@ -642,19 +646,44 @@ namespace F2U
             return row != null && CanQuickBindRow(row) && IsCompatible(row);
         }
 
+        public bool AcceptsField(string identity, string propertyPath, Field source)
+        {
+            if (source == null || activeFields?.Contains(source) != true) return false;
+            var row = cachedPropRows.Find(r => r.Identity == identity && r.BindingPath == propertyPath);
+            if (row == null || !CanBindRow(row)) return false;
+            using var property = row.Owner.FindProperty(propertyPath);
+            return Land.AcceptsProperty(source.kind, row.Owner.targetObject, propertyPath, property) == true;
+        }
+
+        void AppendSources(DropdownMenu menu, CachedPropRow row)
+        {
+            if (!CanBindRow(row) || activeFields == null) return;
+            var node = activeFigmaNode;
+            using var property = row.Owner.FindProperty(row.BindingPath);
+            var sources = activeFields.Where(f => !FigmaPropsPane.IsRawField(f, activeFields)
+                && Land.AcceptsProperty(f.kind, row.Owner.targetObject, row.BindingPath, property) == true)
+                .OrderBy(f => f.sectionOrder).ToList();
+            foreach (var source in sources)
+            {
+                var label = sources.Count(f => f.label == source.label) > 1 ? source.path : source.label;
+                var item = $"Bind from {NativeUi.SafeMenuText(node.name)}/{NativeUi.SafeMenuText(label)}";
+                menu.AppendAction(item, _ =>
+                {
+                    if (node == activeFigmaNode && cachedPropRows.Contains(row) && AcceptsField(row.Identity, row.BindingPath, source))
+                        SourceFieldRequested?.Invoke(node, source, row.Identity, row.BindingPath);
+                });
+            }
+        }
+
+        bool CanBindRow(CachedPropRow cr) =>
+            activeFigmaNode?.names?.Count > 0 && cr.Owner?.targetObject != null
+            && string.IsNullOrEmpty(cr.LockReason) && !string.IsNullOrEmpty(cr.Identity);
+
         bool CanQuickBindRow(CachedPropRow cr) =>
-            activeFigmaNode != null
-            && !string.IsNullOrEmpty(activeFigmaFieldPath) && cr.Compatible
-            && string.IsNullOrEmpty(cr.LockReason)
-            && !string.IsNullOrEmpty(cr.Identity);
+            CanBindRow(cr) && !string.IsNullOrEmpty(activeFigmaFieldPath) && cr.Compatible;
 
         bool CanConstBindRow(CachedPropRow cr) =>
-            activeFigmaNode != null
-            && activeFigmaNode.names != null
-            && activeFigmaNode.names.Count > 0
-            && string.IsNullOrEmpty(cr.LockReason)
-            && !string.IsNullOrEmpty(cr.Identity)
-            && IsConstBindableType(cr.PropertyType);
+            CanBindRow(cr) && IsConstBindableType(cr.PropertyType);
 
         void UpdateRowBindAction(CachedPropRow cr)
         {
@@ -685,7 +714,7 @@ namespace F2U
                 });
                 cr.ConstBtn.style.display = DisplayStyle.Flex;
                 cr.ConstBtn.SetEnabled(true);
-                cr.ConstBtn.tooltip = $"Bind constant value → {cr.BindingPath}";
+                cr.ConstBtn.tooltip = cr.PropertyType == SerializedPropertyType.Color ? "Bind constant opacity" : $"Bind constant value → {cr.BindingPath}";
             }
             else
             {
@@ -987,9 +1016,10 @@ namespace F2U
             {
                 if (CanQuickBindRow(cachedRow))
                 {
-                    evt.menu.AppendAction($"Bind '{activeFigmaFieldPath}' → {cachedRow.BindingPath}",
+                    evt.menu.AppendAction($"Bind '{NativeUi.SafeMenuText(activeFigmaFieldPath)}' → {cachedRow.BindingPath}",
                         _ => QuickBindRequested?.Invoke(cachedRow.Identity, cachedRow.BindingPath));
                 }
+                AppendSources(evt.menu, cachedRow);
                 if (CanConstBindRow(cachedRow))
                 {
                     var anchor = new Vector2(row.worldBound.xMin, row.worldBound.yMax);
@@ -1124,13 +1154,13 @@ namespace F2U
 
         static void OnInspectorPointerDown(PointerDownEvent e)
         {
-            if (IsInsidePropertyField(e.target as VisualElement))
+            if (e.button != 1 && IsInsidePropertyField(e.target as VisualElement))
                 e.StopImmediatePropagation();
         }
 
         static void OnInspectorMouseDown(MouseDownEvent e)
         {
-            if (IsInsidePropertyField(e.target as VisualElement))
+            if (e.button != 1 && IsInsidePropertyField(e.target as VisualElement))
                 e.StopImmediatePropagation();
         }
 
