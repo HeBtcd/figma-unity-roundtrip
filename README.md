@@ -2,26 +2,26 @@
 
 [English](README.md) / [简体中文](README.zh-CN.md)
 
-Incremental sync from Figma to Unity UGUI Prefabs that keeps script references and manual overrides intact when designs change.
+Incremental Figma-to-Unity UGUI Prefab reconciler with field-level ownership, priority conflict stops, and nested override preservation.
 
-* Maps Figma components to existing project prefabs once, then syncs later design edits back into the same Unity objects
-* Field-level ownership updates design copy and visuals while leaving developer script bindings untouched
-* Priority-ordered mapping tables stop on equal-priority conflicts rather than silently overwriting values
-* Creates missing shared prefabs under `Components` and tracks nested overrides, with idempotent zero-diff repeat syncs
-* Includes a headless JSON CLI (`--serve`), `plan-export` loss preview, offline rendering IR, and E2E runs via [`unity-editor-simulator`](https://github.com/HeBtcd/unity-editor-simulator)
+* Stable-key node reconciliation between Figma component trees and existing Unity Prefabs
+* Field-level ownership partitions design properties from Unity script bindings and manual overrides
+* Priority-ordered rule tables halt on equal-priority value conflicts
+* Generates missing shared Prefabs under `Components`; tracks nested overrides with idempotent zero-diff repeat sync
+* Headless JSON CLI (`--serve`), `plan-export` loss report, offline rendering IR, and E2E suite on [`unity-editor-simulator`](https://github.com/HeBtcd/unity-editor-simulator)
 
 ![Figma to Unity incremental sync](media/closed-loop/roundtrip-closed-loop.gif)
 
 ## Getting Started
 
-Requires Node.js 22.15+ and Unity 2022.3+ (uGUI + TextMesh Pro).
+Node.js 22.15+, Unity 2022.3+ (uGUI + TextMesh Pro):
 
 ```sh
 npm ci --ignore-scripts && npm run check:adapter
 node --test core/reconcile.laws.test.mjs core/lowering.laws.test.mjs core/slot-algebra.test.mjs
 ```
 
-1. Add [`unity/package.json`](unity/package.json) as a local UPM package in Unity and load `node_modules/figma-adapter/plugin/manifest.json` as a Figma dev plugin.
-2. Export frames as a Roundtrip ZIP, then run **Generate Prefab** / **Sync All** under **Window → Figma Unity Roundtrip**.
+1. Add [`unity/package.json`](unity/package.json) as a local UPM package; load `node_modules/figma-adapter/plugin/manifest.json` in Figma.
+2. Export frames as a Roundtrip ZIP; run **Generate Prefab** / **Sync All** under **Window → Figma Unity Roundtrip**.
 
-Rule tables and slot semantics: [`CORE.md`](CORE.md). Full E2E (`.NET 8`): `npm run check:editor && npm test`. Related: [`figma-format`](https://github.com/HeBtcd/figma-format), [`figma-adapter`](https://github.com/HeBtcd/figma-adapter), [`figma-graph`](https://github.com/HeBtcd/figma-graph). [MIT](LICENSE).
+[`CORE.md`](CORE.md) · `npm run check:editor && npm test` (.NET 8) · [`figma-format`](https://github.com/HeBtcd/figma-format) · [`figma-adapter`](https://github.com/HeBtcd/figma-adapter) · [`figma-graph`](https://github.com/HeBtcd/figma-graph) · [MIT](LICENSE)
