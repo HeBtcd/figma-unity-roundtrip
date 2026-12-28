@@ -1,0 +1,12 @@
+{
+  "name": "Figma Unity Roundtrip",
+  "id": "roundtrip-export",
+  "api": "1.0.0",
+  "main": "code.js",
+  "editorType": ["figma"],
+  "documentAccess": "dynamic-page",
+  "enablePrivatePluginApi": true,
+  "networkAccess": {
+    "allowedDomains": ["none"]
+  }
+}

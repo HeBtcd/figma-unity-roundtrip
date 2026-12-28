@@ -8,6 +8,14 @@
 
 [English](README.md) / [简体中文](README.zh-CN.md)
 
+## Install the Figma plugin
+
+In Figma Desktop, open a design and choose **Plugins → Development → Import plugin from manifest**. Select [FigmaPlugin/manifest.json](FigmaPlugin/manifest.json) in this checkout. Keep `code.js` beside it. No Node.js or npm setup is needed for the plugin.
+
+If you imported from `node_modules` before, remove that development plugin and import from the new location once. After pulling updates, close and rerun **Figma Unity Roundtrip** from the Development menu.
+
+Maintainers updating the adapter should run `npm run sync:plugin` and `npm run check:adapter`, then commit the plugin directory with the dependency update.
+
 Incremental Figma-to-Unity UGUI Prefab reconciler with field-level ownership, priority conflict stops, and nested override preservation.
 
 * Stable-key node reconciliation between Figma component trees and existing Unity Prefabs
@@ -27,7 +35,7 @@ npm ci --ignore-scripts && npm run check:adapter
 node --test core/reconcile.laws.test.mjs core/lowering.laws.test.mjs core/slot-algebra.test.mjs
 ```
 
-1. Add [`unity/package.json`](unity/package.json) as a local UPM package; load `node_modules/figma-adapter/plugin/manifest.json` in Figma.
+1. Add [`unity/package.json`](unity/package.json) as a local UPM package; load `FigmaPlugin/manifest.json` in Figma.
 2. Export frames as a Roundtrip ZIP; run **Generate Prefab** / **Sync All** under **Window → Figma Unity Roundtrip**.
 
 [`CORE.md`](CORE.md) · `npm run check:editor && npm test` (.NET 8) · [`figma-format`](https://github.com/HeBtcd/figma-format) · [`figma-adapter`](https://github.com/HeBtcd/figma-adapter) · [`figma-graph`](https://github.com/HeBtcd/figma-graph) · [MIT](LICENSE)
