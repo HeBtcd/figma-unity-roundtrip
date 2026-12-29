@@ -6,40 +6,39 @@
 
 # figma-unity-roundtrip
 
-[English](README.md) / [简体中文](README.zh-CN.md)
+[Read in English](README.md)
 
-## Figma 插件安装（集成同事）
+Figma Unity Roundtrip 将设计稿生成 Unity 的 uGUI Prefab。设计稿更新后，可以直接同步到已有的 Prefab，保留脚本引用和由 Unity 维护的属性。
 
-1. 拉取仓库后，在 Figma 桌面端打开设计文件，选择「插件 → 开发 → 从 manifest 导入插件」（Plugins → Development → Import plugin from manifest）。
-2. 选择本目录下的 [FigmaPlugin/manifest.json](FigmaPlugin/manifest.json)。保持同目录的 `code.js` 和清单在一起。无需安装 Node.js 或运行 npm。
-3. 选中要导出的画框，从「插件 → 开发」运行 **Figma Unity Roundtrip**，导出 ZIP 后在 Unity Roundtrip 窗口打开。
+同步时，工具按稳定标识匹配节点，再根据规则决定每个字段由哪一侧维护。如果同一字段的最高优先级规则给出了不同的值，工具会报告冲突，停止写入该字段。缺失的共享 Prefab 会生成在 `Components` 下，嵌套实例中仍然适用的属性覆盖会保留。
 
-如果以前从 `node_modules` 导入过，请先移除旧的开发插件，再从新路径导入一次。以后拉取更新后，关闭并重新运行插件即可。
+## 第一次同步
 
-维护者更新适配器后运行 `npm run sync:plugin` 和 `npm run check:adapter`，将插件目录随依赖更新一起提交。
+在 Figma 桌面端打开设计文件，从「插件」菜单进入「开发」，选择「从 manifest 导入插件」，打开 [FigmaPlugin/manifest.json](FigmaPlugin/manifest.json)。把 `code.js` 留在清单旁边。只使用插件无需安装 Node.js。
 
-Figma 到 Unity UGUI Prefab 的增量协调器：字段级所有权、优先级冲突中止与嵌套覆盖保留。
+如果以前从 `node_modules` 导入过插件，请先移除旧版本。以后拉取更新后，关闭并重新运行插件即可。
 
-* 按稳定标识在 Figma 组件树与既有 Unity Prefab 节点间做增量对齐
-* 字段级所有权分离设计属性与 Unity 脚本引用、手动覆盖值
-* 优先级规则表遇同优先级取值冲突时中止写入
-* 在 `Components` 下生成缺失共享 Prefab，追踪嵌套覆盖，重复同步幂等零差异
-* 无头 JSON CLI（`--serve`）、`plan-export` 损失报告、离线渲染 IR，E2E 运行于 [`unity-editor-simulator`](https://github.com/HeBtcd/unity-editor-simulator)
+选中画框，运行 Figma Unity Roundtrip，导出 Roundtrip ZIP。在 Unity 2022.3 或更高版本中准备好 uGUI 和 TextMesh Pro，通过 Package Manager 添加本地包 [unity/package.json](unity/package.json)。
 
-![Figma 到 Unity 增量同步演示](media/closed-loop/roundtrip-closed-loop.gif)
+在 Unity 的 Window 菜单打开 Figma Unity Roundtrip，载入 ZIP，选择 Generate Prefab。下次修改设计稿后，导入新导出的 ZIP，选择 Sync All。
 
-## 快速开始
+## 验证同步结果
 
-Node.js 22.15+，Unity 2022.3+（uGUI + TextMesh Pro）：
+[端到端测试](e2e/closed-loop.mjs)用 [unity-editor-simulator](https://github.com/HeBtcd/unity-editor-simulator) 驱动模拟窗口。测试把 Prefab 中的字号改为 12，同步后检查它是否恢复为设计稿指定的 20。再同步一次，测试会比较两次的结果和 Prefab 结构摘要，确认没有新的变化。
+
+使用 Node.js 22.15 或更高版本运行核心测试。
 
 ```sh
 npm ci --ignore-scripts && npm run check:adapter
 node --test core/reconcile.laws.test.mjs core/lowering.laws.test.mjs core/slot-algebra.test.mjs
 ```
 
-1. 在 Unity 中以本地 UPM 包引入 [`unity/package.json`](unity/package.json)，在 Figma 加载 `FigmaPlugin/manifest.json`。
-2. 导出 Roundtrip ZIP，在 **Window → Figma Unity Roundtrip** 执行 **Generate Prefab** / **Sync All**。
+安装 .NET 8 后，运行 `npm run check:editor && npm test` 检查编辑器集成并执行测试。更新适配器时，依次运行 `npm run sync:plugin` 和 `npm run check:adapter`，将插件目录和依赖变更一起提交。
 
-如需通过 MCP 查询或编辑 Figma 文档，可使用独立工具 [figma-headless](https://github.com/HeBtcd/figma-headless)。
+## 设计数据如何进入 Unity
 
-[`CORE.md`](CORE.md) · `npm run check:editor && npm test`（.NET 8） · [`figma-format`](https://github.com/HeBtcd/figma-format) · [`figma-adapter`](https://github.com/HeBtcd/figma-adapter) · [`figma-graph`](https://github.com/HeBtcd/figma-graph) · [MIT](LICENSE)
+[figma-format](https://github.com/HeBtcd/figma-format) 读写离线 .fig 文件中的 Kiwi 数据。[figma-adapter](https://github.com/HeBtcd/figma-adapter) 将离线文件和插件导出包转换为相同的设计模型。需要矢量渲染时，[figma-graph](https://github.com/HeBtcd/figma-graph) 负责生成填充和描边网格。
+
+[同步内核](CORE.md)支持通过 `--serve` 处理 JSON 请求，也可生成离线渲染所需的中间表示。`plan-export` 会列出转换中无法保留的属性。如需通过 MCP 直接查询或编辑 Figma 文档，可单独使用 [figma-headless](https://github.com/HeBtcd/figma-headless)。
+
+本项目采用 [MIT 许可证](LICENSE)。
