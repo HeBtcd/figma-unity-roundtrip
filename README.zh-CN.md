@@ -40,4 +40,6 @@ node --test core/reconcile.laws.test.mjs core/lowering.laws.test.mjs core/slot-a
 1. 在 Unity 中以本地 UPM 包引入 [`unity/package.json`](unity/package.json)，在 Figma 加载 `FigmaPlugin/manifest.json`。
 2. 导出 Roundtrip ZIP，在 **Window → Figma Unity Roundtrip** 执行 **Generate Prefab** / **Sync All**。
 
+如需通过 MCP 查询或编辑 Figma 文档，可使用独立工具 [figma-headless](https://github.com/HeBtcd/figma-headless)。
+
 [`CORE.md`](CORE.md) · `npm run check:editor && npm test`（.NET 8） · [`figma-format`](https://github.com/HeBtcd/figma-format) · [`figma-adapter`](https://github.com/HeBtcd/figma-adapter) · [`figma-graph`](https://github.com/HeBtcd/figma-graph) · [MIT](LICENSE)

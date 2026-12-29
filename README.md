@@ -38,4 +38,6 @@ node --test core/reconcile.laws.test.mjs core/lowering.laws.test.mjs core/slot-a
 1. Add [`unity/package.json`](unity/package.json) as a local UPM package; load `FigmaPlugin/manifest.json` in Figma.
 2. Export frames as a Roundtrip ZIP; run **Generate Prefab** / **Sync All** under **Window → Figma Unity Roundtrip**.
 
+For direct access to Figma documents through MCP, see the standalone [figma-headless](https://github.com/HeBtcd/figma-headless) tool.
+
 [`CORE.md`](CORE.md) · `npm run check:editor && npm test` (.NET 8) · [`figma-format`](https://github.com/HeBtcd/figma-format) · [`figma-adapter`](https://github.com/HeBtcd/figma-adapter) · [`figma-graph`](https://github.com/HeBtcd/figma-graph) · [MIT](LICENSE)
