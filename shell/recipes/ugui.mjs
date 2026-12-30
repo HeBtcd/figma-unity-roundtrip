@@ -1,6 +1,7 @@
 // A deliberately lossy, host-free profile. Read one tree, produce another.
 // Layout is a snapshot in target-local units, never a claim of pixel parity.
 import { lowerTree, rootsOf, translateFragments } from '../../core/composition.mjs';
+import { unityRect } from './layout.mjs';
 
 const vec = v => Number.isFinite(v?.x) && Number.isFinite(v?.y);
 const point = (x, y) => ({ x, y });
@@ -72,6 +73,7 @@ function appearanceOf(parts, sprites) {
 
 export function toUnity(source, { scale = 1, appearance } = {}) {
   const seen = new Set();
+  const parents = new Map();
   return lowerTree(source?.document ?? source, n => {
     if (!n?.id || typeof n.id !== 'string' || !n.type || !Array.isArray(n.children ?? []))
       throw new TypeError('expected a design node with id, type and optional children');
@@ -79,11 +81,8 @@ export function toUnity(source, { scale = 1, appearance } = {}) {
     const id = n.id;
     seen.add(id);
     const text = n.type === 'TEXT';
-    const rect = { m_AnchorMin: point(0, 1), m_AnchorMax: point(0, 1), m_Pivot: point(0, 1) };
-    if (vec(n.size)) rect.m_SizeDelta = point(scale * n.size.x, scale * n.size.y);
-    const t = n.transform;
-    if (Number.isFinite(t?.m02) && Number.isFinite(t?.m12))
-      rect.m_AnchoredPosition = point(t.m02 * scale, -t.m12 * scale);
+    for (const child of n.children ?? []) parents.set(child, n);
+    const rect = unityRect(n, parents.get(n), scale);
     const attrs = { name: n.name ?? id, active: n.visible !== false };
     const parts = { RectTransform: rect };
     const needs = [];
@@ -129,6 +128,16 @@ function layout(rect, parentSize) {
   return { size, x, y };
 }
 
+function figmaAxis(lo, hi, vertical, delta, offset) {
+  if (lo === 0 && hi === 1) return 'STRETCH';
+  if (channel(lo) && channel(hi) && hi > lo && Math.abs(delta) < 1e-8 && Math.abs(offset) < 1e-8)
+    return 'SCALE';
+  if (lo !== hi) return;
+  if (lo === 0.5) return 'CENTER';
+  if (lo === 0) return vertical ? 'MAX' : 'MIN';
+  if (lo === 1) return vertical ? 'MIN' : 'MAX';
+}
+
 export function toFigma(source, { scale = 1, viewport, appearance, sprites } = {}) {
   if (!Array.isArray(source?.nodes)) throw new TypeError('expected a Unity tree');
   const byId = new Map(source.nodes.map(n => [n.id, n]));
@@ -151,12 +160,30 @@ export function toFigma(source, { scale = 1, viewport, appearance, sprites } = {
     if (txt) {
       if (typeof txt.m_text !== 'string') needs.push(id + '.TMP.m_text');
       else fields.textData = { characters: txt.m_text };
-      if (Number.isFinite(txt.m_fontSize)) fields.fontSize = txt.m_fontSize / scale;
+      if (n.designFields?.fontSize === undefined) {
+        const size = txt.m_enableAutoSizing ? txt.m_fontSizeBase : txt.m_fontSize;
+        if (Number.isFinite(size)) fields.fontSize = size / scale;
+        else if (txt.m_enableAutoSizing) needs.push(id + '.TMP.m_fontSizeBase');
+      }
     }
     if (appearance === 'solid') Object.assign(fields, appearanceOf(parts, sprites));
     const { size, x, y } = box(n);
+    const rect = parts.RectTransform;
+    if (parent != null && x !== undefined && vec(rect?.m_AnchorMin) && vec(rect.m_AnchorMax)) {
+      const h = figmaAxis(rect.m_AnchorMin.x, rect.m_AnchorMax.x, false, rect.m_SizeDelta.x, rect.m_AnchoredPosition.x);
+      const v = figmaAxis(rect.m_AnchorMin.y, rect.m_AnchorMax.y, true, rect.m_SizeDelta.y, rect.m_AnchoredPosition.y);
+      if (h && v) {
+        fields.horizontalConstraint = h;
+        fields.verticalConstraint = v;
+      }
+    }
     if (size) fields.size = point(size.x / scale, size.y / scale);
     if (x !== undefined) fields.transform = { m00: 1, m01: 0, m02: x / scale, m10: 0, m11: 1, m12: y / scale };
+    for (const [key,value] of Object.entries(n.designFields ?? {})) {
+      if (Object.hasOwn(fields,key) && JSON.stringify(fields[key]) !== JSON.stringify(value))
+        throw new Error('conflicting export field ' + id + '.' + key);
+      fields[key] = value;
+    }
     return { nodes: [{ id, parent, order }], writes: part(id, null, fields), needs };
   });
 }
@@ -175,6 +202,8 @@ export function translateUI(direction, source, environment = {}) {
   if (appearance === 'none') omitted.push('paint');
   else omitted.push('non-solid and layered fills', 'masks, shapes and effects', 'inherited opacity', 'rich text and fonts');
   if (!forward && result.tree) {
+    if (result.tree.nodes.some(n => n.parent != null && !n.attrs.horizontalConstraint))
+      omitted.push('unrepresentable child anchors');
     if (appearance === 'solid' && source.nodes.some(n => n.parts?.Image?.m_Sprite?.fileID && n.parts.Image.m_Sprite.fileID !== '0'
       && !spritePaint(n.parts, environment.sprites)))
       omitted.push('sprite imagery (Image tint only)');

@@ -163,3 +163,47 @@ test('Non-rectangular shapes and ambiguous paints do not turn into solid rectang
     assert.equal(readPrefab(content).nodes[0].parts.Image, undefined);
   }
 });
+
+test('artifact translation keeps responsive constraints through prefab and design serialization', () => {
+  const input = { ...base, id: 'p', type: 'FRAME', name: 'Panel', size: point(400, 300),
+    children: [{ ...base, id: 'c', type: 'FRAME', name: 'Scrollbar', size: point(16, 280),
+      transform: { ...base.transform, m02: 374, m12: 10 },
+      horizontalConstraint: 'MAX', verticalConstraint: 'STRETCH' }] };
+  const yaml = translateArtifact(forward, input).content;
+  const tree = readPrefab(yaml);
+  const rect = tree.nodes.find(n => n.parent != null).parts.RectTransform;
+  assert.deepEqual(rect.m_AnchorMin, point(1, 0));
+  assert.deepEqual(rect.m_AnchorMax, point(1, 1));
+  assert.deepEqual(rect.m_SizeDelta, point(16, -20));
+  assert.deepEqual(rect.m_AnchoredPosition, point(-26, -10));
+  const back = JSON.parse(translateArtifact(reverse, tree).content).document.children[0].children[0];
+  assert.equal(back.children[0].horizontalConstraint, 'MAX');
+  assert.equal(back.children[0].verticalConstraint, 'STRETCH');
+  assert.deepEqual(back.children[0].size, point(16, 280));
+  const again = readPrefab(translateArtifact(forward, back).content);
+  again.nodes.find(n => n.parent == null).parts.RectTransform.m_SizeDelta = point(640, 480);
+  const resized = JSON.parse(translateArtifact(reverse, again).content).document.children[0].children[0].children[0];
+  assert.deepEqual(resized.size, point(16, 460));
+  assert.equal(resized.transform.m02, 614);
+  assert.equal(resized.transform.m12, 10);
+});
+
+test('SCALE survives when proportional, driven children and invalid ranges use static geometry', () => {
+  const child = { ...base, id: 'c', type: 'FRAME', name: 'Box', size: point(50, 30),
+    transform: { ...base.transform, m02: 30, m12: 25 },
+    constraints: { horizontal: 'SCALE', vertical: 'SCALE' } };
+  const root = { ...base, id: 'p', type: 'FRAME', name: 'Parent', size: point(200, 100), children: [child] };
+  const convert = () => readPrefab(translateArtifact(forward, root).content);
+  const back = JSON.parse(translateArtifact(reverse, convert()).content).document.children[0].children[0].children[0];
+  assert.equal(back.horizontalConstraint, 'SCALE');
+  assert.equal(back.verticalConstraint, 'SCALE');
+  const min = () => convert().nodes.find(n => n.parent != null).parts.RectTransform.m_AnchorMin;
+  root.layoutMode = 'HORIZONTAL';
+  assert.deepEqual(min(), point(0, 1));
+  child.layoutPositioning = 'ABSOLUTE';
+  const scaled = min();
+  assert.ok(Math.abs(scaled.x - 0.15) < 1e-10 && Math.abs(scaled.y - 0.45) < 1e-10);
+  child.anchorMin = [1, 1];
+  child.anchorMax = [0, 0];
+  assert.deepEqual(min(), point(0, 1));
+});

@@ -70,7 +70,8 @@ function textStyle(node, fallback, omitted) {
     out.textAlignHorizontal = choice(textAlignHorizontal, ['LEFT', 'CENTER', 'RIGHT', 'JUSTIFIED'], id + '.textAlignHorizontal');
   if (textAlignVertical !== undefined)
     out.textAlignVertical = choice(textAlignVertical, ['TOP', 'CENTER', 'BOTTOM'], id + '.textAlignVertical');
-  if (node.textAutoResize !== undefined && node.textAutoResize !== 'NONE') omitted.add('TEXT.textAutoResize (fixed size)');
+  if (node.f2uLabelFit?.local && node.f2uLabelFit.fixedAnchors) out.textAutoResize = choice(node.textAutoResize,['NONE','WIDTH_AND_HEIGHT'],node.id+'.textAutoResize');
+  else if (node.textAutoResize !== undefined && node.textAutoResize !== 'NONE') omitted.add('TEXT.textAutoResize (fixed size)');
   for (const key of Object.keys(textData))
     if (key !== 'characters') omitted.add('TEXT.textData.' + key);
   return out;
@@ -121,6 +122,32 @@ export function writeDesignResult(roots, options = {}) {
     }
     const base = { id, type, name, visible, size: target,
       transform: { ...identity, m02: transform.m02, m12: transform.m12 } };
+    if (n.horizontalConstraint && n.verticalConstraint) {
+      const modes = ['MIN', 'MAX', 'CENTER', 'STRETCH', 'SCALE'];
+      base.horizontalConstraint = choice(n.horizontalConstraint, modes, n.id + '.horizontalConstraint');
+      base.verticalConstraint = choice(n.verticalConstraint, modes, n.id + '.verticalConstraint');
+    }
+    for (const key of ['f2uGrid','f2uList','f2uPicker','f2uFit','f2uElement','f2uBackground','f2uFlow','f2uLabelFit','layoutPositioning'])
+      if (n[key] !== undefined) base[key] = n[key];
+    if (type === 'FRAME' && n.layoutMode) {
+      base.layoutMode = base.stackMode = choice(n.layoutMode, ['HORIZONTAL','VERTICAL'], n.id + '.layoutMode');
+      base.layoutWrap = choice(n.layoutWrap ?? 'NO_WRAP', ['WRAP','NO_WRAP'], n.id + '.layoutWrap');
+      if (base.layoutWrap === 'WRAP' && Number.isFinite(n.counterAxisSpacing)) base.counterAxisSpacing = n.counterAxisSpacing;
+      for (const [key, alias] of Object.entries({
+        itemSpacing:'stackSpacing', paddingLeft:'stackHorizontalPadding', paddingTop:'stackVerticalPadding',
+        paddingRight:'stackPaddingRight', paddingBottom:'stackPaddingBottom',
+        primaryAxisAlignItems:'stackPrimaryAlignItems', counterAxisAlignItems:'stackCounterAlignItems',
+        primaryAxisSizingMode:'stackPrimarySizing', counterAxisSizingMode:'stackCounterSizing',
+      })) if (n[key] !== undefined) base[key] = base[alias] = n[key];
+    }
+    if (base.layoutMode && n.f2uFit) {
+      const fit = n.f2uFit.filter(f=>f.enabled);
+      if (fit.length === 1) {
+        const horizontal = base.layoutMode === 'HORIZONTAL';
+        if (fit[0][horizontal?'horizontal':'vertical'] === 2) base.primaryAxisSizingMode = base.stackPrimarySizing = 'AUTO';
+        if (fit[0][horizontal?'vertical':'horizontal'] === 2) base.counterAxisSizingMode = base.stackCounterSizing = 'AUTO';
+      }
+    }
     const style = { fillPaints: fills(n, omitted, options.sprites, images) };
     if (n.opacity !== undefined) style.opacity = unit(n.opacity, n.id + '.opacity');
     if (type === 'TEXT') Object.assign(style, textStyle(n, fontName, omitted));

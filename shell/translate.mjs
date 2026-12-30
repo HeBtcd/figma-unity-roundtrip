@@ -67,17 +67,46 @@ export function translateArtifact(direction, source, config = {}, sprites) {
 // The editor supplies the saved prefab and only its known dependencies.
 // This route returns the same serialized design as the file command. It has
 // no write access to the Unity project or to an online design.
-export function exportDesign({ source, guid, assetName, dependencies = {}, config = {}, reportUnused = false, bundle = false, designFile = 'design.json', sprites }) {
+function savedPrefab({ source, guid, assetName, dependencies = {}, config = {}, reportUnused = false, omitWorldBranches = false }) {
   validate(config);
   if (typeof source !== 'string' || typeof reportUnused !== 'boolean') throw new Error('expected prefab text and override policy');
   if (!dependencies || typeof dependencies !== 'object' || Array.isArray(dependencies))
     throw new Error('expected prefab dependencies by GUID');
   const unused = [];
   const tree = readPrefab(source, {
-    guid, assetName, fieldTypes: config.fieldTypes,
+    guid, assetName, fieldTypes: config.fieldTypes, omitWorldBranches,
     resolvePrefab: key => Object.hasOwn(dependencies, key) ? dependencies[key] : undefined,
     onUnusedOverride: reportUnused ? diagnostic => unused.push(diagnostic) : undefined,
   });
+  return {tree, unused};
+}
+
+export function readCompanions(req) {
+  const {tree} = savedPrefab(req);
+  const scripts = new Map(req.scripts.map(s=>typeof s==='string'?[s,null]:[s.script,s.reference]));
+  const components = new Map(tree.nodes.flatMap(n=>Object.values(n.parts).map(p=>[p.$fileID,p])));
+  const inputs = [];
+  for (const node of tree.nodes) {
+    for (const part of Object.values(node.parts)) {
+      const script = part.m_Script?.guid;
+      if (!scripts.has(script)) continue;
+      const ref = part[scripts.get(script)];
+      const linked = ref && !ref.guid && components.get(ref.fileID);
+      inputs.push({id:node.id, script, part:linked ? {...part,$reference:linked,$rect:node.parts.RectTransform} : part});
+    }
+  }
+  return {inputs};
+}
+
+export function exportDesign(req) {
+  const { assetName, config = {}, bundle = false, designFile = 'design.json', sprites, companionValues } = req;
+  const {tree, unused} = savedPrefab(req);
+  if (companionValues) {
+    const pending = new Set(Object.keys(companionValues));
+    for (const n of tree.nodes)
+      if (pending.delete(n.id)) n.designFields = companionValues[n.id];
+    if (pending.size) throw new Error('stale companion target');
+  }
   const { content, report } = translateArtifact('unity-to-figma', tree, config, bundle ? sprites : undefined);
   if (unused.length) report.unusedOverrides = unused;
   if (bundle) {
