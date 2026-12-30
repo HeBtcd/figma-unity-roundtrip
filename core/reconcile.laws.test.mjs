@@ -1016,3 +1016,42 @@ test('LAW A3 sealed prefab barrier: unmapped internal members inside a bound pre
     { target: { seed: 'openInst/internal' }, attr: 'm_vis', v: true, by: [['openInst/internal', 'vis']] },
   ]);
 });
+
+test('a paired stock screen reuses its business hierarchy, while explicit Add and authored fields still work',()=>{
+  const screen=n=>named(n,null,{facts:{x:{set:10}}});
+  const S={nodes:[screen('front'),screen('back'),named('preview','front'),named('icon','preview'),named('art','back')]};
+  const T={nodes:[{id:'host',parent:null,parts:{},instantiable:true},{id:'badge',parent:'host',parts:{},instantiable:false}]};
+  const rows=[['front','','=host',''],['back','','=host',''],['icon','','=badge',''],['front','x','.','width'],['back','x','.','width']];
+  const plan=rules=>reconcile(S,T,[rules],{records:[],claims:[['host','children']],written:[]});
+  const shared=plan(rows);
+  assert.deepEqual(shared.faults,[]);
+  assert.deepEqual(shared.plan.creates,[]);
+  assert.equal(shared.plan.puts.length,1);
+  assert.ok(shared.plan.pairs.some(([id,t])=>id==='icon'&&t==='badge'));
+  assert.ok(plan([...rows,['art','','^host','']]).plan.creates.some(c=>c.seed==='art'));
+  S.nodes[1].facts.x.set=11;
+  const conflict=plan(rows);
+  assert.ok(conflict.faults.some(f=>f.kind==='conflict'));
+  assert.deepEqual(conflict.plan.puts,[]);
+});
+test('local prefab templates take precedence over component defaults without consuming the asset',()=>{
+  const S={nodes:[named('screen'),named('button'),named('slot','screen',{from:'button',names:[{key:'slot',reach:'spec'},{key:'local',reach:'comp',role:'member'}]})]};
+  const T={nodes:['holder','hint','default'].map(id=>({id,parent:null,parts:{},instantiable:true}))};
+  const rows=[['screen','','^holder',''],['button','','=default','']];
+  const plan=rules=>reconcile(S,T,[rules],{records:[],claims:[],written:[]});
+  const subject=r=>plan(r).plan.creates.find(c=>c.seed==='slot')?.from;
+  assert.equal(subject(rows),'default');
+  const local=[...rows,['local','','=hint','']];
+  assert.equal(subject(local),'hint');
+  const ambiguous=plan([...local,['local','','=default','']]);
+  assert.ok(ambiguous.faults.some(f=>f.kind==='conflict'));
+  assert.ok(!ambiguous.plan.creates.some(c=>c.seed==='slot'));
+});
+
+test('a template declaration is a default for its instances, an actual instance is still checked',()=>{
+  const S={nodes:[named('generic'),named('local',null,{from:'generic',anchor:true}),named('actual',null,{from:'local'})]};
+  const T={nodes:['default','specific','other'].map(id=>({id,parent:null,parts:{},instantiable:true}))};
+  const plan=target=>reconcile(S,T,[[['generic','','=default',''],['local','','=specific',''],['actual','','='+target,'']]],{records:[],claims:[],written:[]});
+  assert.deepEqual(plan('specific').faults,[]);
+  assert.deepEqual(plan('other').faults.filter(x=>x.kind==='mismatch').map(f=>[f.source,f.master]),[['actual','specific']]);
+});

@@ -14,13 +14,15 @@
     <Compile Include="../Runtime/FigmaMirror.cs" />
     <Compile Include="../Runtime/FigmaPure.cs" />
     <Compile Include="../Editor/AssemblyInfo.cs" />
-    <Compile Include="../Editor/Json.cs" />
-    <Compile Include="../Editor/EditorPure.cs" />
-    <Compile Include="../Editor/TextCache.cs" />
-    <Compile Include="../Editor/Model.cs" />
+    <Compile Include="../Editor/Adapters/Json.cs" />
+    <Compile Include="../Editor/Core/EditorPure.cs" />
+    <Compile Include="../Editor/Core/RuleTable.cs" />
+    <Compile Include="../Editor/Core/Companions/*.cs" />
+    <Compile Include="../Editor/Host/TextCache.cs" />
+    <Compile Include="../Editor/Adapters/Model.cs" />
     <Compile Include="../Editor/EditorFold.cs" />
-    <Compile Include="../Editor/Gids.cs" />
-    <Compile Include="../Editor/Mirror.cs" />
+    <Compile Include="../Editor/Adapters/Gids.cs" />
+    <Compile Include="../Editor/Adapters/Mirror.cs" />
     <Compile Include="Program.cs" />
   </ItemGroup>
 </Project>

@@ -168,7 +168,7 @@ test('Aμ1: where a master sits, and whether its library is loaded, does not cha
 
 const BLOCKING = new Set(['unplaceable', 'unplaced', 'ambiguous', 'conflict']);
 const editorKinds = () => {
-  const src = fs.readFileSync(new URL('../unity/Editor/Model.cs', import.meta.url), 'utf8');
+  const src = fs.readFileSync(new URL('../unity/Editor/Adapters/Model.cs', import.meta.url), 'utf8');
   return new Set([...src.matchAll(/\["([a-z-]+)"\] = "/g)].map(m => m[1]));
 };
 
@@ -208,7 +208,7 @@ const emittedKinds = () => {
   const files = ['core', 'shell'].flatMap(dir => fs.readdirSync(new URL(`../${dir}/`, import.meta.url))
     .filter(f => f.endsWith('.mjs') && !f.endsWith('.test.mjs')).map(f => `${dir}/${f}`));
   const OP_KINDS = new Set(['create-go', 'instantiate-prefab', 'swap-prefab', 'remove-go', 'reorder', 'set-prop', 'set-mod', 'revert-mod', 'add-components']);
-  const editor = fs.readFileSync(new URL('../unity/Editor/RoundtripActions.cs', import.meta.url), 'utf8');
+  const editor = fs.readFileSync(new URL('../unity/Editor/Host/RoundtripActions.cs', import.meta.url), 'utf8');
   for (const kind of OP_KINDS) assert.ok(editor.includes(`"${kind}"`), `operation ${kind} has no Unity implementation`);
   const kinds = new Set();
   for (const f of files)

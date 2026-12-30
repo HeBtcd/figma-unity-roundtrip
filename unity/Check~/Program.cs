@@ -22,6 +22,8 @@ namespace F2U
             MirrorLaws.Run(Check);
             PureFixLaws.Run(Check);
             WireModelLaws.Run(Check);
+            CheckRuleTables();
+            CheckCompanions();
             string firstLeaves = null;
             foreach (var file in args)
             {
@@ -31,6 +33,45 @@ namespace F2U
             }
             Console.WriteLine($"F2UCheck: {args.Length} transcript(s), {failures} failures");
             return failures == 0 ? 0 : 1;
+        }
+
+        static void CheckCompanions()
+        {
+            var text = new Dictionary<string, object> { ["m_fontSize"] = 27d, ["m_fontSizeBase"] = 34d };
+            Check(TextRules.ReadSize(text).Num() == 27, "fixed text reads actual size");
+            text["m_enableAutoSizing"] = 1d;
+            Check(TextRules.ReadSize(text).Num() == 34, "auto-sized text preserves its authored size");
+            var item = new Dictionary<string, object> { ["x"] = 336d, ["y"] = 0d, ["width"] = 302d, ["height"] = 302d };
+            var grid = new Dictionary<string, object>
+            {
+                ["layoutMode"] = "HORIZONTAL", ["layoutWrap"] = "WRAP", ["itemSpacing"] = 30d, ["counterAxisSpacing"] = 24d,
+                ["size.x"] = 642d, ["paddingLeft"] = 4d, ["paddingRight"] = 4d, ["paddingTop"] = 0d, ["paddingBottom"] = 0d,
+                ["$items"] = new List<object> { new Dictionary<string, object>(item) { ["x"] = 4d }, item }
+            };
+            var snapshot = Json.Write(grid);
+            var loop = LayoutRules.WriteGrid(grid, true, 0, 0);
+            var standard = LayoutRules.WriteGrid(grid, false, 0, 0, 0, 7);
+            Check(loop["mFixedRowOrColumnCount"].Num() == 2 && loop["mItemPadding.y"].Num() == 24, "virtual grid derives columns");
+            Check(standard["m_ConstraintCount"].Num() == 7 && standard["m_Spacing.x"].Num() == 30, "flexible grid retains latent count");
+            Check(snapshot == Json.Write(grid), "calculating layout preserves all evidence");
+            item["x"] = 337d;
+            try { LayoutRules.WriteGrid(grid, true, 0, 0); Check(false, "irregular grid must fail"); }
+            catch (InvalidOperationException e) { Check(e.Message.Contains("不规则网格"), "reject inconsistent cell origins"); }
+        }
+
+        static void CheckRuleTables()
+        {
+            var row = new List<object> { "panel", "name", "asset-a", "label" };
+            var sibling = new List<object> { "panel", "name", "asset-b", "label" };
+            var inputs = new List<List<object>> { row, sibling, row.ToList() };
+            var removed = new List<List<object>> { row.ToList(), new List<object> { "bad" } };
+            var filtered = new RuleTable(inputs, removed);
+            Check(filtered.Effective.SequenceEqual(new[] { sibling }), "only exact rows in this source are excluded");
+            var patch = filtered.Patch();
+            Check(patch.At("rows").Arr().Count == 3 && patch.At("remove").Arr().Count == 2, "transmit all and only present exclusions");
+            var other = new RuleTable(inputs, Array.Empty<List<object>>());
+            Check(other.Patch().Arr().Count == 3 && other.Effective.SequenceEqual(inputs), "another table retains its declarations");
+            Check(new RuleTable(new List<List<object>> { sibling }, removed).Patch().Arr().Count == 1, "stale exclusions are inert");
         }
 
         static string Replay(string file)
