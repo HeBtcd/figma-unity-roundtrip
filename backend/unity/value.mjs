@@ -1,7 +1,3 @@
-const AUTORESIZE = new Set(['NONE', 'HEIGHT', 'TRUNCATE', 'WIDTH_AND_HEIGHT']);
-const H_ALIGN = new Set(['LEFT', 'CENTER', 'RIGHT', 'JUSTIFIED']);
-const V_ALIGN = new Set(['TOP', 'CENTER', 'BOTTOM']);
-
 const isObj = v => v != null && typeof v === 'object' && !Array.isArray(v);
 const num = (v, d = 0) => (typeof v === 'number' && Number.isFinite(v) ? v : d);
 

@@ -239,14 +239,16 @@ const isUnityRef = v =>
   v != null && typeof v === 'object' && !Array.isArray(v) && 'fileID' in v
   && Object.keys(v).every(k => ['fileID', 'guid', 'type'].includes(k));
 
-export const unityRefs = v => {
-  if (isUnityRef(v)) {
-    const out = { $ref: v.fileID === 0 || v.fileID === '0' ? null : `${v.fileID}` };
-    if (v.guid !== undefined) { out.guid = `${v.guid}`; out.type = v.type ?? 3; }
-    return out;
-  }
-  if (Array.isArray(v)) return v.map(unityRefs);
-  if (v != null && typeof v === 'object')
-    return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, unityRefs(x)]));
-  return v;
-};
+export function mapUnityRefs(value, transform, isRef = isUnityRef, copy = true) {
+  if (!value || typeof value !== 'object') return value;
+  if (isRef(value)) return transform(value);
+  const out = copy ? (Array.isArray(value) ? value.slice() : { ...value }) : value;
+  for (const key of Object.keys(value)) out[key] = mapUnityRefs(value[key], transform, isRef, copy);
+  return out;
+}
+
+export const unityRefs = value => mapUnityRefs(value, v => {
+  const out = { $ref: v.fileID === 0 || v.fileID === '0' ? null : `${v.fileID}` };
+  if (v.guid !== undefined) { out.guid = `${v.guid}`; out.type = v.type ?? 3; }
+  return out;
+});

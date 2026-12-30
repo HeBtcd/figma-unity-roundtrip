@@ -83,10 +83,22 @@ export function prefabDocuments(text, fieldTypes) {
   const docs = parseUnityYaml(prepare(text, fieldTypes));
   if (!docs.length) fail('no YAML documents');
   const byID = new Map();
+  let legacy=null;
   for (const doc of docs) {
     const { fileID: id, members: m } = doc;
     if (!doc.typeName || !/^-?[1-9]\d{0,18}$/.test(id) || byID.has(id)
         || BigInt.asIntN(64, BigInt(id)).toString() !== id) fail('invalid or duplicate document ' + id);
+    if (doc.classId===1001 && doc.typeName==='Prefab' && !doc.stripped && m.serializedVersion===2 &&
+        m.m_IsPrefabParent===1 && m.m_ParentPrefab?.fileID==='0' && m.m_Modification?.m_TransformParent?.fileID==='0' &&
+        m.m_Modification?.m_Modifications?.length===0 && m.m_Modification?.m_RemovedComponents?.length===0){
+      const root=docs.find(d=>d.fileID===m.m_RootGameObject?.fileID);
+      if(root?.classId!==1||docs.some(d=>d!==doc&&(d.stripped||d.members.m_PrefabInternal?.fileID!==id||
+         d.members.m_PrefabParentObject?.fileID!=='0'||d.fileID===id)))fail('invalid legacy prefab '+id);
+      const rect=docs.find(d=>d.classId===224&&d.members.m_GameObject?.fileID===root.fileID);
+      if(rect?.members.m_Father?.fileID!=='0')fail('invalid legacy root '+root.fileID);
+      legacy=id;
+      continue;
+    }
     if (classNames.has(doc.classId) && classNames.get(doc.classId) !== doc.typeName)
       fail('class ID and type mismatch on ' + id);
     if (!doc.stripped && ((m.m_PrefabInstance?.fileID ?? '0') !== '0'
@@ -94,5 +106,6 @@ export function prefabDocuments(text, fieldTypes) {
       fail('unsupported non-stripped template link on ' + id);
     byID.set(id, doc);
   }
+  if(legacy)for(const doc of byID.values())delete doc.members.m_PrefabInternal;
   return byID;
 }

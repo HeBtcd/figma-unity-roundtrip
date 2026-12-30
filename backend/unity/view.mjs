@@ -1,10 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { parseUnityYaml, unityRefs } from './yaml.mjs';
-import { fold } from './ids.mjs';
-import { assign } from './cells.mjs';
-import { insertAddedChildren } from './unityfile.mjs';
+import { mapUnityRefs, parseUnityYaml, unityRefs } from './yaml.mjs';
+import { fold, instanceIds } from './ids.mjs';
+import { applyModification, GID_FILE, gidOf, insertAddedChildren, removedTargets, resolveModTarget } from './unityfile.mjs';
 
 const GUID = /^guid: ([0-9a-f]{32})\s*$/m;
 
@@ -50,14 +49,9 @@ const unpackPrefab = e => ({ ...e, objects: new Map(Object.entries(e.objects)) }
 
 const PREFAB_CACHE_V = 4;
 
-const isLocalRef = v => v != null && typeof v === 'object' && !Array.isArray(v)
-  && typeof v.$ref === 'string' && v.guid === undefined;
-const relink = (v, f) => {
-  if (isLocalRef(v)) return v.$ref === '0' ? v : { ...v, $ref: f(v.$ref) };
-  if (Array.isArray(v)) return v.map(x => relink(x, f));
-  if (v != null && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, relink(x, f)]));
-  return v;
-};
+const isLocalRef = v => !Array.isArray(v) && typeof v.$ref === 'string' && v.guid === undefined;
+const relink = (members, resolve) => mapUnityRefs(members,
+  ref => ref.$ref === '0' ? ref : { ...ref, $ref: resolve(ref.$ref) }, isLocalRef);
 
 export const instancesOf = entry => {
   const out = [];
@@ -67,7 +61,7 @@ export const instancesOf = entry => {
       out.push({ fid, guid: o.members.m_SourcePrefab.guid,
         parent: parent == null || parent === '0' ? null : `${parent}`,
         mods: o.members.m_Modification?.m_Modifications ?? [],
-        removed: [...(o.members.m_Modification?.m_RemovedComponents ?? []), ...(o.members.m_Modification?.m_RemovedGameObjects ?? [])] });
+        removed: removedTargets(o.members) });
     }
   return out;
 };
@@ -75,6 +69,11 @@ export const instancesOf = entry => {
 export const expandNested = (entry, sourceOf) => {
   const insts = instancesOf(entry);
   if (insts.length === 0) return entry;
+  for (const via of insts) via.source = sourceOf(via.guid);
+  return expandInstances(entry, insts);
+};
+
+function expandInstances(entry, insts) {
   const objects = new Map();
   const originMap = new Map();
   const viaOriginsByPi = new Map();
@@ -84,52 +83,37 @@ export const expandNested = (entry, sourceOf) => {
   let { rootGameObject, rootTransform } = entry;
   let variantOf;
   for (const via of insts) {
-    const source = via.guid === undefined ? undefined : sourceOf(via.guid);
+    const { source } = via;
     if (!source) continue;
-    const at = id => fold([via.fid, `${id}`]);
+    const ids = instanceIds(via.fid, source.objects);
+    const at = id => ids.get(id) ?? fold([via.fid, id]);
     const viaOrigins = new Map();
     viaOriginsByPi.set(via.fid, viaOrigins);
     for (const [fid, o] of source.objects) {
-      const targetId = at(fid);
-      const directSrc = `GlobalObjectId_V1-1-${via.guid}-${fid}-0`;
+      const targetId = ids.get(fid);
+      const directSrc = gidOf(GID_FILE, via.guid, fid);
       const srcChain = [directSrc, ...(o.srcChain ?? [])];
       objects.set(targetId, { ...o, stripped: false, srcChain, members: relink(o.members, at) });
       viaOrigins.set(`${via.guid}:${fid}`, targetId);
-      originMap.set(`${via.guid}:${fid}`, targetId);
       const cso = o.members?.m_CorrespondingSourceObject;
-      if (cso?.guid && cso.$ref != null) {
-        viaOrigins.set(`${cso.guid}:${cso.$ref}`, targetId);
-        originMap.set(`${cso.guid}:${cso.$ref}`, targetId);
-      }
+      if (cso?.guid && cso.$ref != null) viaOrigins.set(`${cso.guid}:${cso.$ref}`, targetId);
     }
-    if (source.originMap) {
-      for (const [origKey, srcFid] of source.originMap) {
-        const targetId = at(srcFid);
-        viaOrigins.set(origKey, targetId);
-        originMap.set(origKey, targetId);
-      }
-    }
-    const rt = objects.get(at(source.rootTransform));
+    for (const [key, srcFid] of source.originMap ?? []) viaOrigins.set(key, at(srcFid));
+    for (const [key, id] of viaOrigins) originMap.set(key, id);
+    via.rootTransform = at(source.rootTransform);
+    const rt = objects.get(via.rootTransform);
     if (rt && via.parent !== null) rt.members = { ...rt.members, m_Father: { $ref: via.parent } };
-    const resolveTargetFid = ref => {
-      if (!ref || ref.$ref == null) return null;
-      if (ref.guid === via.guid) return at(ref.$ref);
-      return viaOrigins.get(`${ref.guid}:${ref.$ref}`) ?? null;
-    };
     for (const m of via.mods) {
-      const targetFid = resolveTargetFid(m.target);
+      const targetFid = resolveModTarget(m.target, via.guid, viaOrigins, at);
       rawMods.push({ instance: via.fid, sourceGuid: via.guid, target: m.target, targetFid, propertyPath: m.propertyPath, value: m.value, objectReference: m.objectReference });
-      if (!targetFid) continue;
       const o = objects.get(targetFid);
       if (!o) continue;
-      const ref = m.objectReference;
-      const v = ref != null && typeof ref === 'object' && ref.$ref != null && `${ref.$ref}` !== '0' ? ref : m.value;
-      o.members = assign(o.members, m.propertyPath, v);
+      o.members = applyModification(o.members, m);
       o.mods = [...(o.mods ?? []), m];
     }
     if (entry.rootTransform === '' && via.parent === null) {
       rootGameObject = at(source.rootGameObject);
-      rootTransform = at(source.rootTransform);
+      rootTransform = via.rootTransform;
       variantOf = via.guid;
     }
   }
@@ -180,18 +164,15 @@ export const expandNested = (entry, sourceOf) => {
     if (o.classId === 224 || o.classId === 4) hang(fid, o.members?.m_Father?.$ref, 'm_Father', 'm_Children', { $ref: fid });
     if (o.classId !== 1) hang(fid, o.members?.m_GameObject?.$ref, 'm_GameObject', 'm_Component', { component: { $ref: fid } });
   }
-  if (standInMap.size > 0) {
-    const remap = id => standInMap.get(id) ?? id;
-    for (const [fid, o] of [...objects]) {
-      if (o.stripped) continue;
-      objects.set(fid, { ...o, members: relink(o.members, remap) });
-    }
+  const remap = id => standInMap.get(id) ?? id;
+  if (standInMap.size) {
+    for (const [fid, o] of objects)
+      if (!o.stripped) objects.set(fid, { ...o, members: relink(o.members, remap) });
   }
   for (const via of insts) {
-    const source = via.guid === undefined ? undefined : sourceOf(via.guid);
-    if (source && via.parent !== null) {
-      const childRt = fold([via.fid, `${source.rootTransform}`]);
-      const pFid = standInMap.get(via.parent) ?? via.parent;
+    if (via.rootTransform && via.parent !== null) {
+      const childRt = via.rootTransform;
+      const pFid = remap(via.parent);
       const p = objects.get(pFid);
       if (p && !p.stripped && objects.has(childRt)) {
         const kids = p.members?.m_Children ?? [];
@@ -202,7 +183,7 @@ export const expandNested = (entry, sourceOf) => {
     }
     for (const r of via.removed) {
       if (!r || r.$ref == null) continue;
-      const fid = r.guid === via.guid ? fold([via.fid, `${r.$ref}`]) : (originMap.get(`${r.guid}:${r.$ref}`) ?? null);
+      const fid = resolveModTarget(r, via.guid, viaOriginsByPi.get(via.fid), id => fold([via.fid, id]));
       rawRemoved.push({ instance: via.fid, sourceGuid: via.guid, target: r, targetFid: fid });
       if (fid) objects.delete(fid);
     }
@@ -215,7 +196,7 @@ export const expandNested = (entry, sourceOf) => {
     if (!parent) continue;
     const inherited = parent.members.m_Children.filter(({ $ref }) =>
       !added.has($ref) && !removed.has(objects.get($ref)?.members?.m_GameObject?.$ref));
-    const children = insertAddedChildren(inherited, added, modification, ref => standInMap.get(ref) ?? ref);
+    const children = insertAddedChildren(inherited, added, modification, remap);
     objects.set(id, { ...parent, members: { ...parent.members, m_Children: children } });
   }
   return {
@@ -223,7 +204,7 @@ export const expandNested = (entry, sourceOf) => {
     provenance: { mods: rawMods, removed: rawRemoved, added: rawAdded },
     ...(variantOf ? { variantOf } : {}),
   };
-};
+}
 
 class PrefabMap extends Map {
   constructor() {
@@ -316,7 +297,6 @@ export function viewOf(projectRoot, { trust = [], writable = [], work = null, pa
   const cache = loadCache(work);
   const guidOfPath = new Map();
   const pathOfGuid = new Map();
-  const metas = [];
   const roots = rootsOf(projectRoot, packages);
   const files = [];
   const sig = [];
@@ -327,7 +307,6 @@ export function viewOf(projectRoot, { trust = [], writable = [], work = null, pa
   }
   const metas2 = {};
   let dirty = !cache;
-  const prefabWork = work ? path.join(work, 'prefabs') : null;
   for (const [pkgRoot, m, prefix] of files) {
     const relM = prefix + rel(pkgRoot, m);
     const st = stat(m);
@@ -355,30 +334,20 @@ export function viewOf(projectRoot, { trust = [], writable = [], work = null, pa
   const knownGuids = new Set([...pathOfGuid.keys(), ...trust]);
 
   const prefabs = new PrefabMap();
-  const prefabDir = prefabWork;
+  const prefabDir = work ? path.join(work, 'prefabs') : null;
   prefabs.load = guid => {
     const c = prefabs.candidates.get(guid);
     if (!c) return undefined;
-    let entry;
-    if (prefabDir) {
-      const cf = path.join(prefabDir, crypto.createHash('md5').update(c.p).digest('hex') + '.json');
-      const cc = readJsonSafe(cf);
-      if (cc && cc.v === PREFAB_CACHE_V && cc.m === c.m && cc.s === c.s && cc.h === (c.h ??= digest(c.file))) {
-        entry = unpackPrefab(cc.e);
-      }
-      if (!entry) {
-        let text;
-        try { text = fs.readFileSync(c.file, 'utf8'); } catch { return undefined; }
-        entry = parsePrefab(text, c.p);
-        if (entry) {
-          c.h ??= crypto.createHash('sha1').update(text).digest('hex');
-          writeJsonCache(prefabDir, cf, { v: PREFAB_CACHE_V, m: c.m, s: c.s, h: c.h, e: packPrefab(entry) });
-        }
-      }
-    } else {
-      let text;
-      try { text = fs.readFileSync(c.file, 'utf8'); } catch { return undefined; }
-      entry = parsePrefab(text, c.p);
+    const cf = prefabDir && path.join(prefabDir, crypto.createHash('md5').update(c.p).digest('hex') + '.json');
+    const cc = cf && readJsonSafe(cf);
+    if (cc?.v === PREFAB_CACHE_V && cc.m === c.m && cc.s === c.s && cc.h === (c.h ??= digest(c.file)))
+      return unpackPrefab(cc.e);
+    let text;
+    try { text = fs.readFileSync(c.file, 'utf8'); } catch { return undefined; }
+    const entry = parsePrefab(text, c.p);
+    if (entry && cf) {
+      c.h ??= crypto.createHash('sha1').update(text).digest('hex');
+      writeJsonCache(prefabDir, cf, { v: PREFAB_CACHE_V, m: c.m, s: c.s, h: c.h, e: packPrefab(entry) });
     }
     return entry;
   };

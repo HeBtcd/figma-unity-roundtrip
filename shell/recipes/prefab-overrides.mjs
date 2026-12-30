@@ -138,8 +138,12 @@ export function applyOverrides(via, objects, fieldTypes, removed) {
     }
     doc.members = assign(doc.members, path, value);
   }
-  for (const { doc, steps, where } of grown) {
+  for (const { doc, steps, where, from } of grown) {
     const array = steps.reduce((v, k) => v?.[k], doc.members);
+    if (array?.includes(undefined) && steps.length===1 && ['m_fontMaterials','m_fontSharedMaterials'].includes(steps[0]) &&
+        doc.members.m_Script?.guid==='f4688fdb7df04437aeb418b961361dc5' && from===0){
+      for(let i=0;i<array.length;i++)if(array[i]===undefined)array[i]={fileID:'0'};
+    }
     if (array?.includes(undefined)) fail('uninitialized array elements on ' + where);
   }
   for (const item of packed) pack(item);

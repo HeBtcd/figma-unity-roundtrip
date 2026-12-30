@@ -3,34 +3,10 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { open } from '../frontend/figma/session.mjs';
 import { docOf } from '../frontend/figma/doc.mjs';
-import { relKey } from '../backend/unity/ids.mjs';
+import { isInternalPage, isMasterType, scopeOf, namesOf } from '../frontend/figma/identity.mjs';
 import { viewOf, signOf } from '../backend/unity/view.mjs';
 
-export const isInternalPage = p => p.internalOnly === true || p.id === '0:dependencies';
-export const isMasterType = n => n.type === 'SYMBOL' || n.type === 'COMPONENT';
-
-const scopeOf = (node, outer) => {
-  const own = (isMasterType(node) || node.type === 'INSTANCE') && node.component !== undefined
-    ? node.component : null;
-  return own === null ? outer : [...outer, { token: own, addr: node.address, node }];
-};
-
-export const componentName = (token, rel) => (rel === '' ? token : `${token}/${rel}`);
-export const relOf = n => n.key === n.token ? '' : n.key.startsWith(`${n.token}/`) ? n.key.slice(n.token.length + 1) : null;
-
-const namesOf = (node, scope) => {
-  if (scope.length === 0) return [{ key: node.address, at: 'only' }, { key: node.type, at: 'type' }];
-  const out = [{ key: node.address, at: 'own' }];
-  for (const c of scope) {
-    const r = relKey(node.address, c.addr);
-    const variant = c.node.componentSet !== undefined;
-    out.push({ key: componentName(c.token, r), at: 'component', token: c.token, scopeKind: variant ? 'variant' : 'component' });
-    if (variant)
-      out.push({ key: componentName(c.node.componentSet, r), at: 'component', token: c.node.componentSet, scopeKind: 'set' });
-  }
-  out.push({ key: node.type, at: 'type' });
-  return out;
-};
+export { isInternalPage, isMasterType, componentName, relOf } from '../frontend/figma/identity.mjs';
 
 export function framesOf(doc) {
   const out = [];

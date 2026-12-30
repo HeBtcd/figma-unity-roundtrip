@@ -1,4 +1,5 @@
-import { fold } from '../../backend/unity/ids.mjs';
+import { instanceIds } from '../../backend/unity/ids.mjs';
+import { mapUnityRefs } from '../../backend/unity/yaml.mjs';
 import { fail, prefabDocuments } from './prefab-yaml.mjs';
 import { applyOverrides } from './prefab-overrides.mjs';
 
@@ -17,14 +18,11 @@ function contextual(where, fn) {
 // references on ordinary documents live in the containing file. Remap each
 // exactly once, including references inside user-defined script arrays.
 function relink(value, resolve, copy = true) {
-  if (!value || typeof value !== 'object') return value;
-  const out = copy ? (Array.isArray(value) ? value.slice() : { ...value }) : value;
-  if (Object.hasOwn(value, 'fileID') && Object.keys(value).every(k => ['fileID', 'guid', 'type'].includes(k))) {
-    if (value.guid === undefined && value.fileID !== '0') out.fileID = resolve(value.fileID);
-  } else {
-    for (const key of Object.keys(value)) out[key] = relink(value[key], resolve, copy);
-  }
-  return out;
+  return mapUnityRefs(value, ref => {
+    const out = copy ? { ...ref } : ref;
+    if (ref.guid === undefined && ref.fileID !== '0') out.fileID = resolve(ref.fileID);
+    return out;
+  }, undefined, copy);
 }
 
 function closeReferences(objects, removed) {
@@ -50,8 +48,7 @@ function instance(doc, sourceOf, onUnusedOverride) {
   }
   const guid = prefab.guid.toLowerCase(), label = 'instance ' + doc.fileID + ' source ' + guid;
   const source = contextual(label, () => sourceOf(guid));
-  const ids = new Map();
-  for (const id of source.objects.keys()) ids.set(id, fold([doc.fileID, id]));
+  const ids = instanceIds(doc.fileID, source.objects);
 
   function unused(mod, reason) {
     if (typeof onUnusedOverride !== 'function') fail(reason);
@@ -90,14 +87,14 @@ function markRemoved(via, objects, removed) {
     removed.add(id);
     if (doc.classId === 1) {
       for (const link of doc.members.m_Component) remove(link.component.fileID);
-    } else if (doc.classId === 224) {
+    } else if (doc.classId === 224 || doc.classId===4) {
       for (const link of doc.members.m_Children) remove(objects.get(link.fileID).members.m_GameObject.fileID);
     }
   };
   for (const ref of via.mod.m_RemovedComponents ?? []) {
     const id = via.target(ref, 'removed component', { target: ref, propertyPath: 'm_RemovedComponents' });
     if (!id) continue;
-    if ([1, 224].includes(objects.get(id).classId)) fail('cannot remove transform or GameObject as a component ' + id);
+    if ([1, 4, 224].includes(objects.get(id).classId)) fail('cannot remove transform or GameObject as a component ' + id);
     remove(id);
   }
   for (const ref of via.mod.m_RemovedGameObjects ?? []) {
@@ -182,7 +179,7 @@ function expand(raw, sourceOf, fieldTypes, onUnusedOverride) {
         if (!via.ids.has(ref)) fail('dangling local reference ' + ref + ' on ' + src);
         return via.ids.get(ref);
       });
-      if (src === via.source.root.parts.RectTransform.$fileID)
+      if (src === (via.source.root.parts.RectTransform??via.source.root.parts.Transform).$fileID)
         members.m_Father = { fileID: via.mod.m_TransformParent.fileID };
       put({ ...base, fileID: id, members });
     }
@@ -205,7 +202,7 @@ function expand(raw, sourceOf, fieldTypes, onUnusedOverride) {
     for (const id of removed) objects.delete(id);
     for (const { classId, members } of objects.values()) {
       if (classId === 1) members.m_Component = members.m_Component.filter(item => !removed.has(item.component.fileID));
-      if (classId === 224) members.m_Children = members.m_Children.filter(item => !removed.has(item.fileID));
+      if (classId === 224 || classId===4) members.m_Children = members.m_Children.filter(item => !removed.has(item.fileID));
     }
   }
 
@@ -224,7 +221,7 @@ function expand(raw, sourceOf, fieldTypes, onUnusedOverride) {
   return { objects, origins };
 }
 
-export function expandPrefab(text, { resolvePrefab, guid, fieldTypes, onUnusedOverride, assetName }, project) {
+export function expandPrefab(text, { resolvePrefab, guid, fieldTypes, onUnusedOverride, assetName, omitWorldBranches=false }, project) {
   if (guid !== undefined && !isGUID(guid)) fail('invalid asset GUID');
   if (onUnusedOverride !== undefined && typeof onUnusedOverride !== 'function')
     fail('expected onUnusedOverride callback');
@@ -246,7 +243,7 @@ export function expandPrefab(text, { resolvePrefab, guid, fieldTypes, onUnusedOv
     if (linked && typeof resolvePrefab !== 'function')
       fail('template or stripped document ' + linked.fileID + ' requires instance expansion with resolvePrefab');
     const result = linked ? expand(raw, sourceOf, fieldTypes, onUnusedOverride) : { objects: raw, origins: new Map() };
-    const tree = project(result.objects);
+    const tree = project(result.objects,omitWorldBranches===true&&!!onUnusedOverride, yaml===text?onUnusedOverride:null,yaml!==text);
     if (!linked) closeReferences(raw);
     return { ...result, tree, root: tree.nodes[0] };
   }

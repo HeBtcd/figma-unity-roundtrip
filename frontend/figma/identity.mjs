@@ -116,3 +116,37 @@ export function identity(design, fileKey = design?._origin?.fileKey ?? null) {
     },
   };
 }
+
+const relKey = (address, instAddress) => {
+  if (address === instAddress) return '';
+  const local = a => a.split(';').slice(1).map(stripI);
+  const segs = local(address), head = local(instAddress);
+  return segs.length > head.length && head.every((h, i) => segs[i] === h)
+    ? segs.slice(head.length).join(';') : segs.join(';');
+};
+
+export const isInternalPage = p => p.internalOnly === true || p.id === '0:dependencies';
+export const isMasterType = n => n.type === 'SYMBOL' || n.type === 'COMPONENT';
+
+export const scopeOf = (node, outer) => {
+  const own = (isMasterType(node) || node.type === 'INSTANCE') && node.component !== undefined
+    ? node.component : null;
+  return own === null ? outer : [...outer, { token: own, addr: node.address, node }];
+};
+
+export const componentName = (token, rel) => (rel === '' ? token : `${token}/${rel}`);
+export const relOf = n => n.key === n.token ? '' : n.key.startsWith(`${n.token}/`) ? n.key.slice(n.token.length + 1) : null;
+
+export const namesOf = (node, scope) => {
+  if (scope.length === 0) return [{ key: node.address, at: 'only' }, { key: node.type, at: 'type' }];
+  const out = [{ key: node.address, at: 'own' }];
+  for (const c of scope) {
+    const r = relKey(node.address, c.addr);
+    const variant = c.node.componentSet !== undefined;
+    out.push({ key: componentName(c.token, r), at: 'component', token: c.token, scopeKind: variant ? 'variant' : 'component' });
+    if (variant)
+      out.push({ key: componentName(c.node.componentSet, r), at: 'component', token: c.node.componentSet, scopeKind: 'set' });
+  }
+  out.push({ key: node.type, at: 'type' });
+  return out;
+};

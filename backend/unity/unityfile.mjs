@@ -1,5 +1,6 @@
 ﻿import { parseUnityYaml, unityRefs } from './yaml.mjs';
 import { assign } from './cells.mjs';
+import { fold } from './ids.mjs';
 
 export const GID_FILE = '1';
 export const GID_REF = '3';
@@ -51,33 +52,36 @@ export const membersOf = (model, id) => {
 
 const modsOf = members => members?.m_Modification?.m_Modifications ?? [];
 
-const resolveModTarget = (ref, guid, src) => {
-  if (!ref || ref.$ref == null) return null;
-  if (ref.guid === guid) return `${ref.$ref}`;
-  return src?.originMap?.get(`${ref.guid}:${ref.$ref}`) ?? null;
+export const resolveModTarget = (ref, guid, origins, direct = String) => {
+  if (ref?.$ref == null) return null;
+  if (ref.guid === guid) return direct(ref.$ref);
+  return origins?.get(`${ref.guid}:${ref.$ref}`) ?? null;
 };
 
-const removedBy = (inst, guid, src) => new Set([
+export const removedTargets = inst => [
   ...(inst?.m_Modification?.m_RemovedComponents ?? []),
   ...(inst?.m_Modification?.m_RemovedGameObjects ?? []),
-].map(r => resolveModTarget(r, guid, src)).filter(Boolean));
+];
+
+export function applyModification(members, { objectReference, propertyPath, value }) {
+  const ref = objectReference?.$ref;
+  return assign(members, propertyPath, ref != null && String(ref) !== '0' ? objectReference : value);
+}
 
 const instanceMembers = (model, prefab, object, sourceOf) => {
   const inst = membersOf(model, prefab)?.members;
   const guid = inst?.m_SourcePrefab?.guid;
   const src = guid ? sourceOf(guid) : undefined;
   const base = src?.objects?.get(`${object}`);
-  const removed = removedBy(inst, guid, src);
+  const removed = new Set(removedTargets(inst).map(r => resolveModTarget(r, guid, src?.originMap)).filter(Boolean));
   if (!base || removed.has(`${object}`)) return undefined;
   let members = base.members;
   const appliedMods = [];
   for (const m of modsOf(inst)) {
-    const resolved = resolveModTarget(m.target, guid, src);
+    const resolved = resolveModTarget(m.target, guid, src?.originMap);
     if (resolved !== `${object}`) continue;
     appliedMods.push(m);
-    const ref = m.objectReference;
-    const v = ref && typeof ref === 'object' && ref.$ref != null && `${ref.$ref}` !== '0' ? ref : m.value;
-    members = assign(members, m.propertyPath, v);
+    members = applyModification(members, m);
   }
   return {
     typeName: base.typeName,
@@ -109,7 +113,7 @@ export const objectOf = (model, g, sourceOf) => {
     if (b && m && !b.stripped) return { ...m, classId: b.cls, g };
     for (const [id, blk] of model.blocks) {
       if (blk.cls !== 1001 || blk.stripped) continue;
-      const member = `${BigInt.asUintN(64, BigInt(g.object) ^ BigInt(id)) & 0x7fffffffffffffffn}`;
+      const member = fold([g.object, id]);
       const o = instanceMembers(model, id, member, sourceOf);
       if (o) return { ...o, g: { ...g, object: member, prefab: id } };
     }

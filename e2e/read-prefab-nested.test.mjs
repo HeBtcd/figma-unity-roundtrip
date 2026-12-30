@@ -140,6 +140,64 @@ test('a variant can override a nested source by scoped origin, derived ID or exp
     { resolvePrefab: id => id === B ? pair : resolvePrefab(id), onUnusedOverride: () => {} }), /ambiguous m_text/);
 });
 
+test('nested readers agree on source targets and redirects while preserving host identity and scalar types', () => {
+  const middle = instance(1000, A, 0, [[13, 'peer', '', ref(777)]]) + stripped(777, 1000, 1, 10);
+  const top = instance(3000, B, 0, [
+    [10, 'm_Name', '007', ref(0), A], [12, 'm_fontSize', 27, ref(0), A],
+    [13, 'rows.Array.data[0].target', '', ref(778), A],
+  ], '    m_RemovedComponents:\n    - ' + asset(14, A) + '\n') + stripped(778, 3000, 1, 10, A);
+  const [root] = read(top, { resolvePrefab: id => id === B ? middle : resolvePrefab(id) }).nodes;
+  const mid = expandNested(parsePrefab(middle), id => id === A && parsePrefab(base));
+  const host = expandNested(parsePrefab(top), id => id === B && mid);
+  const member = id => host.objects.get(host.originMap.get(A + ':' + id))?.members;
+  assert.equal(root.id, '778');
+  assert.equal(host.rootGameObject, String(3000 ^ 1000 ^ 10));
+  assert.equal(root.attrs.name, '007');
+  assert.equal(member(10).m_Name, 7);
+  assert.equal(root.parts.TMP.$fileID, host.originMap.get(A + ':12'));
+  assert.equal(root.parts.TMP.m_fontSize, 27);
+  assert.equal(member(12).m_fontSize, 27);
+  assert.equal(root.parts.Animator, undefined);
+  assert.equal(member(14), undefined);
+  assert.equal(host.provenance.removed[0].targetFid, String(3000 ^ 1000 ^ 14));
+  assert.equal(custom(root).peer.fileID, root.id);
+  assert.equal(member(13).peer.$ref, host.rootGameObject);
+  assert.equal(custom(root).rows[0].target.fileID, root.id);
+  assert.equal(member(13).rows[0].target.$ref, host.rootGameObject);
+  assert.equal(custom(root).colorSource.guid, C);
+  assert.equal(member(13).colorSource.guid, C);
+});
+
+test('nested removals stay on the declaring sibling in either serialization order', () => {
+  const middle = instance(1000, A, 0);
+  const mid = expandNested(parsePrefab(middle), id => id === A && parsePrefab(base));
+  const records = '    m_RemovedComponents:\n    - ' + asset(14, A)
+    + '\n    m_RemovedGameObjects:\n    - ' + asset(20, A) + '\n';
+  const first = instance(5000, B, 2, [], records) + stripped(778, 5000, 224, 11, A);
+  const second = instance(6000, B, 2) + stripped(779, 6000, 224, 11, A);
+  for (const siblings of [first + second, second + first]) {
+    const top = go(1, 2, 0, [778, 779]) + siblings;
+    const host = expandNested(parsePrefab(top), id => id === B && mid);
+    assert.deepEqual(host.provenance.removed.map(r => [r.instance, r.targetFid]), [['5000', '4206'], ['5000', '4212']]);
+    assert.equal(host.objects.has('4206'), false);
+    assert.equal(host.objects.has('4212'), false);
+    assert.equal(host.objects.get('5270').members.m_GameObject.$ref, '5266');
+    assert.equal(host.objects.get('5260').members.m_Name, 'Node20');
+    const { nodes } = read(top, { resolvePrefab: id => id === B ? middle : resolvePrefab(id) });
+    assert.deepEqual(nodes.filter(n => n.parent === '1').map(n => [n.id, n.parts.Animator?.$fileID]),
+      [['4202', undefined], ['5266', '5270']]);
+    assert.deepEqual(nodes.filter(n => n.attrs.name === 'Node20').map(n => [n.id, n.parent]), [['5260', '5266']]);
+  }
+});
+
+test('a missing source leaves an unresolved project instance but rejects offline materialization', () => {
+  const text = instance(1000, B, 0);
+  const host = expandNested(parsePrefab(text), () => undefined);
+  assert.equal(host.objects.get('1000').members.m_SourcePrefab.guid, B);
+  assert.equal(host.rootGameObject, '');
+  assert.throws(() => read(text), /missing prefab dependency/);
+});
+
 test('remove a subtree and a component, insert local records, null removed references and replace one Animator', () => {
   const records = `    m_RemovedComponents:
     - ${asset(12, A)}
@@ -292,7 +350,7 @@ test('only an explicit diagnostic callback permits stale overrides and it cannot
 
 test('a reusable resolver indexes only explicit roots and never serves stale YAML or picks a duplicate', t => {
   const root = mkdtempSync(join(tmpdir(), 'fur-prefabs-'));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 3 }));
   const lib = join(root, 'library');
   mkdirSync(lib);
   const file = join(lib, 'Base.prefab');
