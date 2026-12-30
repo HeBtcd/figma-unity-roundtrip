@@ -25,6 +25,8 @@ namespace F2U
             var issues = new List<string>();
             var writes = 0;
             var masters = plan.At("masters").Arr();
+            Dictionary<string, object> firstPlan = null;
+            var plans = new List<(string key, string gid, string path, string fingerprint)>();
             for (var i = 0; i < masters.Count; i++)
             {
                 var key = masters[i].At("key").Str();
@@ -40,8 +42,17 @@ namespace F2U
                 var stage = PrefabStageUtility.GetCurrentPrefabStage();
                 if (stage != null && stage.assetPath == path && stage.scene.isDirty)
                     throw new InvalidOperationException("Save unsaved prefab changes first: " + path);
-                status?.Invoke($"Syncing components ({i + 1}/{masters.Count})");
-                if (await RefreshMasterStructure(file, key, gid, path, types, fingerprint)) writes++;
+                status?.Invoke($"Checking components ({i + 1}/{masters.Count})");
+                var answer = await PlanMasterStructure(file, key, gid, path, types, fingerprint);
+                if (plans.Count == 0) firstPlan = answer;
+                plans.Add((key, gid, path, fingerprint));
+            }
+            for (var i = 0; i < plans.Count; i++)
+            {
+                var (key, gid, path, fingerprint) = plans[i];
+                status?.Invoke($"Syncing components ({i + 1}/{plans.Count})");
+                var current = i == 0 ? firstPlan : await PlanMasterStructure(file, key, gid, path, types, fingerprint);
+                if (RefreshMasterStructure(file, key, gid, path, current)) writes++;
                 await Sync(group, componentRoot: key, componentPath: path, refreshMaster: gid,
                     componentSlots: table.At("prefabSlots").At(key) as List<object>, additiveTypes: types);
                 writes += lastWrites;

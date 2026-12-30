@@ -64,7 +64,19 @@ namespace F2U
             return new Dictionary<string,object> { ["unity"] = ids[key], ["added"] = added };
         }
 
-        async Task<bool> RefreshMasterStructure(string file, string key, string gid, string path, List<object> types, string fingerprint)
+        internal sealed class StructureConflict : InvalidOperationException
+        {
+            public readonly string componentName;
+            public readonly List<(string layer, string current, string expected)> mismatches;
+
+            public StructureConflict(string message, string name, List<(string, string, string)> mismatches) : base(message)
+            {
+                componentName = name;
+                this.mismatches = mismatches;
+            }
+        }
+
+        async Task<Dictionary<string,object>> PlanMasterStructure(string file, string key, string gid, string path, List<object> types, string fingerprint)
         {
             var table = Workspace.TableOf(w.TextOf(file));
             var answer = await Kernel.Run("add", reqFactory(new Dictionary<string, object> {
@@ -77,7 +89,27 @@ namespace F2U
             if (answer.At("faults").Arr().Any(f => f.At("kind").Str() == "unplaceable")
                 || answer.At("added").Arr().Any(e => e.At("copy") != null)
                 || answer.At("outcomes").Obj().Values.Any(v => v.Str() == "blocked" || v.Str() == "waiting" || v.Str() == "kept"))
-                throw new InvalidOperationException("Incomplete master recipe for " + key);
+            {
+                var name = answer.At("added").Arr().FirstOrDefault().At("name").Str() ?? Path.GetFileNameWithoutExtension(path);
+                var rejected = answer.At("outcomes").Obj().Where(x => x.Value.Str() == "kept" || x.Value.Str() == "blocked" || x.Value.Str() == "waiting")
+                    .Select(x => x.Key).ToList();
+                string Label(string id) => Path.GetFileNameWithoutExtension(AssetPathOf(id)) ?? id;
+                var mismatches = answer.At("faults").Arr().Where(f => f.At("kind").Str() == "mismatch"
+                    && rejected.Contains(f.At("source").Str())).ToList();
+                var conflicts = mismatches.Select(f =>
+                    $"{f.At("source").Str().Split(';').Last()}  当前 {Label(f.At("target").Str())}，映射 {Label(f.At("master").Str())}").ToList();
+                string AssetName(string id) => Path.GetFileNameWithoutExtension(AssetPathOf(id)) ?? "Missing prefab";
+                var choices = mismatches.Select(f => (f.At("source").Str(), AssetName(f.At("target").Str()), AssetName(f.At("master").Str()))).ToList();
+                var details = conflicts.Count > 0 ? string.Join("\n", conflicts.Take(6))
+                    : "未能生成完整的组件层级，请检查嵌套引用和放置规则。 " + string.Join(", ", rejected.Take(6));
+                throw new StructureConflict($"{name} 结构冲突，已停止同步。\n{details}\n请在 Rules 核对组件映射和原实例，确认后再同步。\n{path}", name, choices);
+            }
+            return answer;
+        }
+
+        bool RefreshMasterStructure(string file, string key, string gid, string path, Dictionary<string,object> answer)
+        {
+            var table = Workspace.TableOf(w.TextOf(file));
             var desired = MasterStructure(key, answer);
             var bindings = table.At("prefabBindings").At(key).Arr();
             var oldIds = MasterIds(bindings);
@@ -112,6 +144,7 @@ namespace F2U
                         Apply.CheckMasterLinks(removed, paths);
                     }
                     before = File.ReadAllText(path);
+                    w.Writes?.Track(path);
                     if (PrefabUtility.SaveAsPrefabAsset(root, path) == null)
                         throw new InvalidOperationException("Could not save " + path);
                     asset = AssetDatabase.LoadAssetAtPath<GameObject>(path);
@@ -138,15 +171,6 @@ namespace F2U
                     .Select(Apply.Gid));
                 written.RemoveAll(r => AssetPathOf(r[1]) == path && !current.Contains(r[1]));
                 content = Workspace.RecordsText(Workspace.RowsOf(table), written, table);
-            }
-            catch
-            {
-                if (before != null)
-                {
-                    File.WriteAllText(path, before);
-                    AssetDatabase.ImportAsset(path, ImportAssetOptions.ForceUpdate);
-                }
-                throw;
             }
             finally { PrefabUtility.UnloadPrefabContents(root); }
             if (before != null)

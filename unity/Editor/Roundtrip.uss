@@ -61,16 +61,7 @@
     border-left-color: var(--unity-colors-error-text);
 }
 
-.f2u-export-option > .unity-base-field__label {
-    min-width: 0;
-    flex-grow: 1;
-    flex-shrink: 1;
-    white-space: normal;
-}
 
-.f2u-export-option > .unity-base-field__input {
-    flex-grow: 0;
-}
 
 .f2u-origin {
     background-color: var(--unity-colors-highlight-background-hover);
@@ -145,29 +136,6 @@
 
 .f2u-topbar-chain:hover {
     background-color: var(--unity-colors-highlight-background-hover);
-}
-
-.f2u-crumb {
-    flex-shrink: 1;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-}
-
-.f2u-crumb--ro {
-    opacity: 0.55;
-}
-
-.f2u-crumb--write {
-    -unity-font-style: bold;
-}
-
-.f2u-crumb-sep {
-    opacity: 0.45;
-    margin-left: 2px;
-    margin-right: 2px;
-    flex-shrink: 0;
 }
 
 .f2u-col {
@@ -499,12 +467,6 @@
     background-color: var(--unity-colors-highlight-background-hover);
 }
 
-#f2u-rule-rank {
-    width: 24px;
-    -unity-text-align: middle-center;
-    opacity: 0.76;
-}
-
 .f2u-rule-info {
     flex-grow: 1;
     flex-shrink: 1;
@@ -546,18 +508,6 @@
 
 .f2u-config-btn:hover {
     background-color: var(--unity-colors-highlight-background-hover);
-}
-
-.f2u-fault-line {
-    color: var(--unity-colors-error-text);
-    padding-left: 8%;
-    padding-right: 4px;
-    margin-left: 2px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    flex-shrink: 1;
-    min-width: 0;
 }
 
 .f2u-topbar-spacer {
@@ -758,14 +708,6 @@
     opacity: 0.55;
 }
 
-.f2u-bind-count {
-    font-size: 9px;
-    -unity-font-style: bold;
-    margin-left: 2px;
-    opacity: 0.85;
-    flex-shrink: 0;
-}
-
 .f2u-hover-strip {
     flex-direction: row;
     align-items: center;
@@ -800,14 +742,6 @@
     -unity-font-style: italic;
 }
 
-.f2u-fault-count {
-    font-size: 9px;
-    color: var(--unity-colors-error-text);
-    margin-left: 2px;
-    margin-right: 2px;
-    flex-shrink: 0;
-}
-
 .f2u-swap-banner {
     padding: 3px 6px;
     border-bottom-width: 1px;
@@ -835,12 +769,6 @@
     color: var(--unity-colors-error-text);
 }
 
-.f2u-dir-seg {
-    flex-direction: row;
-    flex-shrink: 0;
-    margin-left: 4px;
-    margin-right: 4px;
-}
 
 .f2u-empty-doc {
     flex-grow: 1;
@@ -852,14 +780,4 @@
 .f2u-empty-doc .unity-button {
     margin-top: 6px;
     min-width: 112px;
-}
-
-.f2u-export-preview {
-    margin-top: 6px;
-    padding: 6px;
-    border-width: 1px;
-    border-color: var(--unity-colors-box-border);
-    background-color: var(--unity-colors-alternated_rows-background);
-    white-space: normal;
-    font-size: 11px;
 }

@@ -74,6 +74,7 @@ namespace F2U
         public string ScopePendingNodeId { get; private set; }
 
         public event Action<string> LitKeyChanged;
+        internal Action<TreeNode,string,string,string,Vector2> BindProperty;
         public event Action<List<object>> PairWriteRequested;
         public event Action<TreeNode, string, string> AddComponentTypeRequested;
 
@@ -327,6 +328,11 @@ namespace F2U
 
             if (t.prop != null)
             {
+                if (leaf != null && BindProperty != null)
+                {
+                    BindProperty(n,leaf[2],t.typeAddr ?? t.gid,t.prop,at);
+                    return;
+                }
                 ChooseScope(n, at, key =>
                 {
                     var targetAddr = ResolvePropertyAddress(n, key, t.typeAddr ?? t.gid);
@@ -590,7 +596,7 @@ namespace F2U
                 var chip = new Button(() => { CloseScope(); write(key); })
                 {
                     name = "f2u-scope-" + (c.component ? "comp" : c.type ? "type" : "own") + "-" + key,
-                    tooltip = (subject ?? (c.type ? key : n.name)) + "\n" + c.count +
+                    tooltip = (subject ?? (c.type ? NativeUi.OptionLabel(key) : n.name)) + "\n" + c.count +
                         (c.count == 1 ? " matching layer in this document" : " matching layers in this document"),
                 };
                 chip.AddToClassList("f2u-scope");
@@ -608,7 +614,13 @@ namespace F2U
                 detail.style.unityTextAlign = TextAnchor.MiddleLeft;
                 chip.Add(detail);
                 var linked = nodes.Count(x => !string.IsNullOrEmpty(x.unity) && x.names.Contains(key));
-                var count = new Label(linked > 0 && linked < c.count ? $"{linked} linked / {c.count}" : c.count.ToString());
+                if (linked > 0 && linked < c.count)
+                {
+                    var status = new Label($"{linked} linked");
+                    status.AddToClassList("f2u-muted");
+                    chip.Add(status);
+                }
+                var count = new Label(c.count.ToString());
                 count.tooltip = $"{linked} linked to Unity out of {c.count} matching layers in this document";
                 count.style.minWidth = 36;
                 count.style.unityTextAlign = TextAnchor.MiddleRight;
@@ -694,7 +706,7 @@ namespace F2U
             var token = key.Split('/')[0];
             for (var i = 0; i < nodes.Count; i++)
                 if (nodes[i].names.Contains(token)) return nodes[i].name;
-            return token;
+            return "Component";
         }
     }
 }

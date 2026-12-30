@@ -248,7 +248,7 @@ namespace F2U
                 if (Is("mask geometry")) return "Masks";
                 if (Is("Linear text gradient")) return "Text gradients";
                 if (Is("fillGeometry") || Is("mixed windingRule") || Is("booleanOperation")) return "Vector paths";
-                return s;
+                return "Appearance";
             }
         }
         public static string Block(IEnumerable<RenderNotice> rows)
@@ -363,6 +363,7 @@ namespace F2U
     {
         public string id, key, name, type, parent, state, unity, frame, skip, role, characters;
         public string pass, corrKind, mismatchMaster;
+        public bool validationPending;
         public SwapInfo swap;
         public bool isInternal;
         public int overrideCount, faultCount, suppressedCount;
@@ -505,6 +506,9 @@ namespace F2U
                 pair = new List<object> { p.At("key"), f.At("path"), p.At("unity"), p.At("property") },
                 declared = p.At("declared") as List<object>,
                 declarationOnly = p.Obj()?.ContainsKey("value") != true && !p.At("clear").Flag(),
+                at = p.At("at").Str(),
+                frame = FrameBox.Read(p.At("frame")),
+                box = p.At("box") as List<object>,
                 contributors = Leaf.Sources(p.At("contributors")),
                 value = p.At("value"),
                 clear = p.At("clear").Flag(),
@@ -538,10 +542,10 @@ namespace F2U
         {
             if (!(value is List<object> sources)) return value as string;
             return string.Join(", ", sources.Select(x =>
-                x is List<object> pair && pair.Count == 2 ? $"{pair[0]} · {pair[1]}" : x as string ?? Json.Write(x)));
+                x is List<object> pair && pair.Count == 2 ? $"{pair[0]}.{pair[1]}" : x as string ?? Json.Write(x)));
         }
         public string at;
-        public object value;
+        public object value, mediated;
         public FrameBox frame;
         public List<object> box;
         public bool clear;
@@ -594,8 +598,6 @@ namespace F2U
         public List<object> added = new List<object>();
         public List<PreviewLeaf> leaves = new List<PreviewLeaf>();
         public List<TargetOp> ops = new List<TargetOp>();
-        public List<SwapPlan> replaces = new List<SwapPlan>();
-        public List<SuppressedEntry> suppressed = new List<SuppressedEntry>();
 
         public static PreviewAnswer Read(Dictionary<string, object> answer) => new PreviewAnswer
         {
@@ -606,8 +608,6 @@ namespace F2U
             added = answer.At("added").Arr(),
             leaves = answer.At("leaves").Arr().ConvertAll(PreviewLeaf.Read),
             ops = answer.At("ops").Arr().Select(TargetOp.Read).Where(x => x != null).ToList(),
-            replaces = answer.At("replaces").Arr().Select(SwapPlan.Read).Where(x => x != null).ToList(),
-            suppressed = answer.At("suppressed").Arr().Select(SuppressedEntry.Read).Where(x => x != null).ToList(),
         };
     }
 
@@ -652,13 +652,8 @@ namespace F2U
             ["sealed"] = "inside a bound prefab; absorbed by the prefab's own implementation",
         };
 
-        // Unplaced dependency definitions are expected. Leave them in the
-        // raw ledger and keep actual instances and unresolved assets visible.
-        static List<object> Actionable(List<object> faults) =>
-            faults.Where(f => f.At("kind").Str() != "unplaced" || !f.At("templateOnly").Flag()).ToList();
-
         public static string Of(Dictionary<string, object> answer, string command)
-            => Describe(Actionable(answer.At("faults").Arr()), command);
+            => Describe(answer.At("faults").Arr().FindAll(f => f.At("kind").Str() != "unplaced" || !f.At("templateOnly").Flag()), command);
 
         // Generation ends with a real document-wide sync. Split the final
         // report for the operator without filtering the plan or its ledger.
@@ -670,8 +665,6 @@ namespace F2U
             if (!(report.At("local") is List<object> local) || !(report.At("outside") is List<object> outside)
                 || local.Count + outside.Count != answer.At("faults").Arr().Count)
                 return Of(answer, "sync");
-            local = Actionable(local);
-            outside = Actionable(outside);
             var writes = report.At("outsideWrites").Int();
             if (writes != 0 || outside.Count != 0)
             {

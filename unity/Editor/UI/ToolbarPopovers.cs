@@ -10,6 +10,120 @@ using UnityEngine.UIElements;
 
 namespace F2U
 {
+    sealed class OperationResult
+    {
+        public readonly string title;
+        public readonly UnityEngine.Object output;
+        public readonly List<(string advice, string source)> steps = new List<(string, string)>();
+        public List<object> fonts;
+        public List<RenderNotice> notices;
+        public bool CanReview => steps.Count != 0 || output != null || fonts?.Count > 0 || notices?.Count > 0;
+
+        public OperationResult(string title, UnityEngine.Object output = null)
+        {
+            this.title = title;
+            this.output = output;
+        }
+
+        public static OperationResult Sync(string title, RoundtripActions actions, UnityEngine.Object output)
+        {
+            var review = actions.ReviewItems;
+            if (actions.LastResultIssue == null && (review.Count > 0 || actions.LastRenderNotices.Count > 0 || actions.LastFontIssues.Count > 0))
+                title += " — review needed";
+            var result = new OperationResult(title, output) { fonts = actions.LastFontIssues, notices = actions.LastRenderNotices };
+            foreach (var item in review)
+            {
+                if (item.kind == "unencodable" && item.field == "fontName" && result.fonts.Count > 0) continue;
+                var action = Advice(item.kind);
+                if (item.outside) action = "Elsewhere in the document\n" + action;
+                result.steps.Add((action, item.source));
+            }
+            if (result.steps.Count == 0 && result.fonts.Count == 0 && !string.IsNullOrEmpty(actions.LastResultIssue))
+                result.steps.Add(("Review the affected pairings before syncing again.", null));
+            return result;
+        }
+
+        static string Advice(string kind)
+        {
+            switch (kind)
+            {
+                case "awaits-create": return "Generate these layers or pair them with existing Unity objects.";
+                case "unplaced":
+                case "unplaceable": return "Pair the parent first or generate a separate prefab.";
+                case "missing-part": return "Add the missing component or choose another target.";
+                case "missing-target":
+                case "dead-target":
+                case "orphan":
+                case "unpaired-ref": return "Choose a replacement for the missing Unity target.";
+                case "conflict":
+                case "ambiguous":
+                case "stale": return "Check which pairing should apply and remove the conflicting one.";
+                case "mismatch":
+                case "non-owned-swap": return "Check the prefab for this instance before replacing it.";
+                case "underived":
+                case "uninstantiable": return "Check whether this layer should use an existing prefab.";
+                case "missing-fact": return "Choose a property available on the source layer.";
+                case "claimed": return "The Unity component controls this property. Check its settings.";
+                case "unencodable": return "Check the property pairing. Ask the component owner if the value is unsupported.";
+                case "component": return "Check the paired prefab before updating its instances.";
+                case "skipped": return "Check the pairing before generating this layer again.";
+                case "dropped": return "Unity kept the current value. Check the property and its overrides.";
+                default: return "Some changes could not be applied. Ask the project maintainer to check this document.";
+            }
+        }
+
+        public static OperationResult Problem(string raw, RoundtripActions actions)
+        {
+            if (string.IsNullOrEmpty(raw)) return null;
+            if (actions != null && ReferenceEquals(raw, actions.LastResultIssue))
+                return Sync(actions.LastOutput == null ? "Sync incomplete" : "Generation needs review", actions, actions.LastOutput);
+            OperationResult Issue(string heading, string advice, string source = null)
+            {
+                var result = new OperationResult(heading);
+                result.steps.Add((advice, source));
+                return result;
+            }
+            var error = actions != null && ReferenceEquals(raw, actions.LastFailure) ? actions.Failure : null;
+            if (error is RoundtripActions.StructureConflict conflict)
+            {
+                var result = new OperationResult("Prefab conflict in " + conflict.componentName);
+                foreach (var mismatch in conflict.mismatches)
+                    result.steps.Add(("The instance uses " + mismatch.current + ". The pairing points to " + mismatch.expected +
+                        ".\nCheck the instance or change its pairing before syncing.", mismatch.layer));
+                if (result.steps.Count == 0)
+                    result.steps.Add(("Check the nested prefabs and parent pairings before syncing.", null));
+                return result;
+            }
+            if (error is PairValueExecution.BlockedChange failure)
+            {
+                var name = NativeUi.UnityTargetLabel(failure.source.Unity);
+                var property = NativeUi.PropertyName(failure.source.declared?.ElementAtOrDefault(3).Str() ?? failure.source.Property);
+                var location = name + " / " + property + "\n";
+                return failure.independent
+                    ? Issue("Sync failed: Unity has independent changes.", location + "Your Unity edit was kept. Restore the previous value to sync from Figma, or remove the pairing to keep editing in Unity.", failure.source.at ?? failure.source.Key)
+                    : Issue("Sync blocked", location + "Review the target and its other pairings. Ask the component owner if they are correct.", failure.source.at ?? failure.source.Key);
+            }
+            bool Starts(string s) => raw.StartsWith(s, StringComparison.OrdinalIgnoreCase);
+            if (raw.Contains("请由程序迁移") || raw.Contains("同步基线损坏"))
+                return Issue("Project update needed", "Ask the project maintainer to repair the project settings before syncing again.");
+            if (raw.Contains("Save unsaved prefab changes first"))
+                return Issue("Unsaved prefab changes", "Save or discard your prefab edits in Unity before syncing.");
+            if (Starts("Pair the layer")) return Issue("Pair the layer first", "Choose the corresponding prefab before pairing its properties.");
+            if (Starts("Missing document") || Starts("Failed to load") || Starts("No open document"))
+                return Issue("Document unavailable", "Open the Figma export again and select the layer.");
+            if (Starts("No compatible asset")) return Issue("Incompatible asset", "Choose a different Unity asset for this property.");
+            if (Starts("Could not save") || Starts("Cannot write") || Starts("Not in current document") || Starts("Read-only"))
+                return Issue("Rules were not saved", "Check write access or choose another destination under Rules.");
+            if (Starts("The document changed") || raw.Contains("同步基线已变化"))
+                return Issue("Document changed", "Select the layers again and retry.");
+            if (Starts("Generation failed") || Starts("Failed:") || Starts("Skipped (ineligible)") || Starts("No object generated"))
+                return Issue("Generation incomplete", "Check the selected layers and their parent pairings before generating again.");
+            if (Starts("Prefab swap failed")) return Issue("Replacement failed", "Check the replacement prefab and instance overrides.");
+            return Issue(Starts("Sync failed") ? "Sync failed" : "Operation incomplete",
+                "Check the document and selected pairings. If this persists, ask the project maintainer to review the operation.");
+        }
+    }
+
     enum ToolbarPopoverKind
     {
         None,
@@ -17,7 +131,6 @@ namespace F2U
         Paths,
         Discard,
         Result,
-        Export,
     }
 
     sealed class ToolbarPopovers
@@ -30,8 +143,11 @@ namespace F2U
         VisualElement box;
         VisualElement body;
 
-        public ToolbarPopovers(VisualElement root, Action onChanged)
+        readonly RoundtripActions actions;
+
+        public ToolbarPopovers(VisualElement root, RoundtripActions actions, Action onChanged)
         {
+            this.actions = actions;
             this.root = root;
             this.onChanged = onChanged;
         }
@@ -131,16 +247,15 @@ namespace F2U
             }
         }
 
-        public void ShowResult(Vector2 anchor, string detail, UnityEngine.Object output,
-            System.Collections.Generic.List<object> fonts, Action<string> showLayer, string exportedFile = null,
-            Action<string> previewExported = null,
-            System.Collections.Generic.List<RenderNotice> notices = null, Func<string[], Action> locate = null)
+        public void ShowResult(Vector2 anchor, OperationResult result, Action<string> showLayer, Func<string[], Action> locate)
         {
-            if (string.IsNullOrEmpty(detail)) return;
+            if (result?.CanReview != true) return;
+            var fonts = result.fonts;
+            var notices = result.notices;
+            var output = result.output;
             Show(ToolbarPopoverKind.Result, anchor);
             box.style.width = Mathf.Min(490f, root.contentRect.width - 8f);
-            var lines = detail.Split('\n');
-            var heading = new Label(lines[0]);
+            var heading = new Label(result.title);
             heading.style.unityFontStyleAndWeight = FontStyle.Bold;
             heading.AddToClassList("f2u-detail");
             body.Add(heading);
@@ -166,38 +281,19 @@ namespace F2U
                     body.Add(row);
                 }
             }
-            // Show only notices belonging to this result. Copy details still
-            // carries the unabridged diagnostic, including every object ID.
-            var rawBlock = notices?.Count > 0 ? RenderNotice.Block(notices) : "";
-            var sameReport = rawBlock.Length > 0 && detail.Contains(rawBlock);
-            var readableDetail = sameReport ? detail.Replace(rawBlock, "") : detail;
-            var more = string.Join("\n", readableDetail.Split('\n').Skip(1 + (fonts?.Count ?? 0)));
-            if (more.Length > 0)
+            foreach (var group in result.steps.GroupBy(step => step.advice))
             {
-                var split = more.IndexOf("Elsewhere in the document", StringComparison.Ordinal);
-                var local = split < 0 ? more : more.Substring(0, split).TrimEnd();
-                void AddDetails(string title, string text, bool expanded)
-                {
-                    if (string.IsNullOrWhiteSpace(text)) return;
-                    var fold = new Foldout { value = expanded, text = title };
-                    // Keep exact identifiers in Copy details without obscuring the layer names.
-                    var readable = System.Text.RegularExpressions.Regex.Replace(text, @" \(GlobalObjectId_V1-[\da-fA-F-]+\)  ", "  ");
-                    readable = System.Text.RegularExpressions.Regex.Replace(readable, @"\bmaster:([a-f0-9]{8})[a-f0-9]{32}\b", "master:$1…");
-                    var detailText = new Label(readable) { tooltip = readable == text ? null : "Copy details includes full object and master IDs." };
-                    detailText.AddToClassList("f2u-detail");
-                    fold.Add(detailText);
-                    body.Add(fold);
-                }
-                AddDetails("Details", local, !(fonts?.Count > 0));
-                if (split >= 0)
-                {
-                    var rest = more.Substring(split);
-                    var end = rest.IndexOf('\n');
-                    if (end < 0) body.Add(new Label(rest));
-                    else AddDetails(rest.Substring(0, end), rest.Substring(end + 1), false);
-                }
+                var hint = new Label(group.Key) { name = "f2u-review-step" };
+                hint.AddToClassList("f2u-detail");
+                body.Add(hint);
+                var sources = group.Select(x => x.source).Where(x => !string.IsNullOrEmpty(x)).Distinct().ToArray();
+                var jump = sources.Length > 0 ? locate(sources) : null;
+                if (jump == null) continue;
+                body.Add(new Button(() => { Close(); jump(); }) {
+                    text = sources.Length == 1 ? "Show layer" : $"Select {sources.Length} layers"
+                });
             }
-            if (sameReport)
+            if (notices?.Count > 0)
             {
                 var title = new Label("Check these visual differences in Unity");
                 title.AddToClassList("f2u-detail");
@@ -226,7 +322,7 @@ namespace F2U
                             {
                                 var row = new VisualElement();
                                 row.AddToClassList("f2u-rule-row");
-                                var label = new Label(group.Key) { tooltip = group.Key + "\n" + string.Join("\n", group.Select(t => t.reason).Distinct()) };
+                                var label = new Label(group.Key) { tooltip = group.Key };
                                 label.AddToClassList("f2u-bar-label");
                                 row.Add(label);
                                 var sources = group.Select(t => t.source).Distinct().ToArray();
@@ -243,142 +339,11 @@ namespace F2U
                 }
             }
             var buttons = new VisualElement { style = { flexDirection = FlexDirection.Row, justifyContent = Justify.FlexEnd, flexShrink = 0f, marginTop = 4f } };
-            if (!string.IsNullOrEmpty(exportedFile))
-            {
-                if (previewExported != null && exportedFile.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
-                    buttons.Add(new Button(() => { Close(); previewExported(exportedFile); })
-                        { text = "Preview in Figma Pane", name = "f2u-preview-exported" });
-                buttons.Add(new Button(() => { Close(); EditorUtility.RevealInFinder(exportedFile); })
-                    { text = "Show file", name = "f2u-show-file" });
-            }
             if (output != null)
                 buttons.Add(new Button(() => { Close(); EditorGUIUtility.PingObject(output); })
                     { text = "Locate in Unity", name = "f2u-locate" });
-            buttons.Add(new Button(() => { EditorGUIUtility.systemCopyBuffer = detail; Close(); })
-                { text = "Copy details", name = "f2u-copy-result" });
             buttons.Add(new Button(Close) { text = "Close", name = "f2u-close-result" });
             box.Add(buttons);
-        }
-
-        internal static Vector2 SuggestedParentSize(string prefab)
-        {
-            // A fixed-size, centered standalone artboard fits its own canvas.
-            // For a stretched or offset root the size of its parent is unknown.
-            var go = AssetDatabase.LoadAssetAtPath<GameObject>(prefab);
-            var center = new Vector2(0.5f, 0.5f);
-            if (go != null && go.transform is RectTransform rect && rect.anchorMin == center &&
-                rect.anchorMax == center && rect.pivot == center && rect.anchoredPosition == Vector2.zero &&
-                rect.rect.width > 0 && rect.rect.height > 0) return rect.rect.size;
-            return new Vector2(1920, 1080);
-        }
-
-        public void ShowExport(Vector2 anchor, string prefab, Action<string, Vector2, bool, bool, bool, bool> export,
-            Func<Vector2, bool, bool, bool, bool, Task<string>> preview = null)
-        {
-            Show(ToolbarPopoverKind.Export, anchor);
-            var name = Path.GetFileNameWithoutExtension(prefab);
-            AddSectionHeader("Export " + name, null);
-            var hint = new Label("Export static frames, text and solid colors. A restore bundle also includes standalone PNG and JPEG sprites. Scripts and live layout stay in Unity.")
-                { tooltip = prefab };
-            hint.AddToClassList("f2u-detail");
-            body.Add(hint);
-
-            var viewport = new Vector2Field("Parent size") { value = SuggestedParentSize(prefab),
-                name = "f2u-export-viewport", tooltip = "Width and height of the parent in Unity UI units. Required to place a stretched or centered root." };
-            body.Add(viewport);
-            var resize = new Toggle("Clamp small sizes to Figma minimums") { name = "f2u-export-resize" };
-            var wrap = new Toggle("Wrap text layers that have children") { name = "f2u-export-wrap" };
-            var unused = new Toggle("Skip and report stale Prefab overrides") { name = "f2u-export-unused" };
-            var bundle = new Toggle("Include restore manifest and standalone sprites") { name = "f2u-export-bundle" };
-            foreach (var toggle in new[] { resize, wrap, unused, bundle })
-            {
-                toggle.AddToClassList("f2u-export-option");
-                body.Add(toggle);
-            }
-
-            var previewLabel = new Label(preview != null ? "Planning export…" : "") { name = "f2u-export-preview" };
-            previewLabel.AddToClassList("f2u-export-preview");
-            if (preview == null) previewLabel.style.display = DisplayStyle.None;
-            body.Add(previewLabel);
-
-            var dir = Path.Combine(Kernel.WorkDirectory, "Exports");
-            var destination = Path.Combine(dir, name + ".design.json");
-            for (int i = 2; File.Exists(destination) || File.Exists(destination + ".meta"); i++)
-                destination = Path.Combine(dir, name + "-" + i + ".design.json");
-            var output = new TextField { name = "f2u-export-output", value = destination };
-            output.AddToClassList("f2u-grow");
-            var file = new VisualElement { style = { flexDirection = FlexDirection.Row, alignItems = Align.Center, marginTop = 6 } };
-            file.Add(output);
-            file.Add(new Button(() =>
-            {
-                var path = EditorUtility.SaveFilePanel("New Figma design file", Directory.Exists(dir) ? dir : Kernel.ProjectRoot, name + ".design", "json");
-                if (!string.IsNullOrEmpty(path)) output.value = path;
-            }) { text = "Browse…" });
-            body.Add(file);
-            var warning = new Label();
-            warning.AddToClassList("f2u-error-text");
-            body.Add(warning);
-
-            var buttons = new VisualElement { style = { flexDirection = FlexDirection.Row, justifyContent = Justify.FlexEnd, flexShrink = 0f } };
-            buttons.Add(new Button(Close) { text = "Cancel" });
-            var save = new Button(() =>
-            {
-                var path = output.value;
-                Close();
-                export(path, viewport.value, resize.value, wrap.value, unused.value, bundle.value);
-            }) { text = "Export design", name = "f2u-export-confirm" };
-            buttons.Add(save);
-            body.Add(buttons);
-            var previewSeq = 0;
-            async void RefreshPreview()
-            {
-                if (preview == null) return;
-                var size = viewport.value;
-                if (!(size.x > 0f && size.y > 0f && !float.IsInfinity(size.x) && !float.IsInfinity(size.y)))
-                {
-                    previewLabel.text = "Enter a positive parent size to preview export.";
-                    return;
-                }
-                var seq = ++previewSeq;
-                previewLabel.text = "Checking export plan…";
-                try
-                {
-                    var text = await preview(size, resize.value, wrap.value, unused.value, bundle.value);
-                    if (seq != previewSeq || previewLabel.panel == null) return;
-                    previewLabel.text = text;
-                }
-                catch (Exception ex)
-                {
-                    if (seq != previewSeq || previewLabel.panel == null) return;
-                    previewLabel.text = "Blocked: " + ex.Message;
-                }
-            }
-            void Validate()
-            {
-                var path = output.value;
-                output.tooltip = path;
-                var size = viewport.value;
-                var bundleConflict = bundle.value && !string.IsNullOrWhiteSpace(path)
-                    && (string.Equals(Path.GetFileName(path), "manifest.json", StringComparison.OrdinalIgnoreCase)
-                        || File.Exists(Path.Combine(Path.GetDirectoryName(path) ?? "", "manifest.json")));
-                var issue = !(size.x > 0f && size.y > 0f && !float.IsInfinity(size.x) && !float.IsInfinity(size.y))
-                    ? "Enter a positive parent size."
-                    : string.IsNullOrWhiteSpace(path) || !path.EndsWith(".json", StringComparison.OrdinalIgnoreCase)
-                    ? "Choose a new .json file."
-                    : File.Exists(path) || File.Exists(path + ".meta") ? "Choose a new name. This asset exists."
-                    : bundleConflict ? "Reserve manifest.json for the bundle. Choose a new folder or another design name." : null;
-                warning.text = issue;
-                warning.style.display = issue == null ? DisplayStyle.None : DisplayStyle.Flex;
-                save.SetEnabled(issue == null);
-            }
-            output.RegisterValueChangedCallback(_ => Validate());
-            viewport.RegisterValueChangedCallback(_ => { Validate(); RefreshPreview(); });
-            resize.RegisterValueChangedCallback(_ => RefreshPreview());
-            wrap.RegisterValueChangedCallback(_ => RefreshPreview());
-            unused.RegisterValueChangedCallback(_ => RefreshPreview());
-            bundle.RegisterValueChangedCallback(_ => { Validate(); RefreshPreview(); });
-            Validate();
-            RefreshPreview();
         }
 
         public void ShowDiscard(Vector2 anchor, Action discard)
@@ -389,7 +354,8 @@ namespace F2U
             AddSectionHeader("Discard unsaved rule edits?", null);
             foreach (var path in paths)
             {
-                var file = new Label(path) { tooltip = path };
+                var label = Path.GetFileNameWithoutExtension(path);
+                var file = new Label(paths.Count(p => Path.GetFileNameWithoutExtension(p) == label) > 1 ? path : label);
                 file.AddToClassList("f2u-rule-path");
                 body.Add(file);
             }
@@ -415,25 +381,14 @@ namespace F2U
             label.style.unityFontStyleAndWeight = FontStyle.Bold;
             origin.Add(label);
             var table = binding.ruleTitle + (binding.writable ? " (write target)" : " (inherited)");
-            origin.Add(new Label(table) { tooltip = binding.ruleTable });
+            origin.Add(new Label(table));
             var explanation = new Label(binding.writable
                 ? "Unbind removes this rule. A lower priority rule may then apply."
                 : "This rule comes from another table. Edits go to the write target below.");
             explanation.AddToClassList("f2u-detail");
             origin.Add(explanation);
             if (!string.IsNullOrEmpty(binding.leaf.contributors))
-            {
-                var sources = new Label("Shared " + (binding.leaf.clear ? "clear" : "write")
-                    + " from " + binding.leaf.contributors);
-                sources.AddToClassList("f2u-detail");
-                origin.Add(sources);
-            }
-            var value = Json.Write(binding.leaf.declared ?? binding.leaf.pair);
-            var declaration = new Label(value) { name = "f2u-origin-row", tooltip = value };
-            declaration.AddToClassList("f2u-detail");
-            var details = new Foldout { text = "Rule declaration", value = false };
-            details.Add(declaration);
-            origin.Add(details);
+                origin.Add(new Label("Multiple layers share this value."));
             body.Insert(0, origin);
         }
 
@@ -443,8 +398,7 @@ namespace F2U
             {
                 var picked = EditorUtility.OpenFilePanel("Rule Table", RoundtripSettings.Bindings, "json");
                 if (string.IsNullOrEmpty(picked)) return;
-                RoundtripSettings.AddTable(picked);
-                RefreshAll();
+                if (actions.AddTable(picked)) RefreshAll();
             }, "Add an existing JSON rule table");
 
             var w = Workspace.instance;
@@ -460,15 +414,6 @@ namespace F2U
                 hint.AddToClassList("f2u-detail");
                 body.Add(hint);
             }
-            bool Pinned(string p) => w.IsWriteTarget(p) || RoundtripSettings.SamePath(p, docRule);
-            int Adjacent(int idx, int delta)
-            {
-                if (idx < 0 || Pinned(tables[idx])) return -1;
-                for (var i = idx + delta; i >= 0 && i < tables.Count; i += delta)
-                    if (!Pinned(tables[i])) return i;
-                return -1;
-            }
-
             for (int rank = 0; rank < chain.Count; rank++)
             {
                 var path = chain[rank];
@@ -479,13 +424,13 @@ namespace F2U
                 var present = w.TablePresent(path);
                 var isDirty = dirty.Any(t => RoundtripSettings.SamePath(t, path));
                 var label = doc ? "Document" : builtin ? RoundtripSettings.BuiltinDefaultLabel : Path.GetFileNameWithoutExtension(path);
-                var reason = !present && !doc ? "Missing rule file" : builtin ? "Built-in rule table" : EditorState.Unwritable(path);
-                var location = builtin ? RoundtripSettings.BuiltinDefaultPath : path;
+                var reason = !present && !doc ? "Missing rule file" : builtin ? "Built-in rule table" : EditorState.Unwritable(path) == null ? null : "Not writable. Choose another table.";
 
-                var row = new VisualElement { name = "f2u-rule-" + rank, tooltip = location };
+                var row = new VisualElement { name = "f2u-rule-" + rank };
+                if (!doc && !builtin && chain.Count(p => Path.GetFileNameWithoutExtension(p) == label) > 1)
+                    row.tooltip = path;
                 row.AddToClassList("f2u-rule-row");
                 row.EnableInClassList("f2u-rule-row--active", active);
-                row.Add(new Label((rank + 1).ToString()) { name = "f2u-rule-rank", pickingMode = PickingMode.Ignore });
                 var info = new VisualElement { pickingMode = PickingMode.Ignore };
                 info.AddToClassList("f2u-rule-info");
                 var name = new Label(label + (isDirty ? " *" : ""));
@@ -501,22 +446,19 @@ namespace F2U
 
                 if (idx >= 0)
                 {
-                    int up = Adjacent(idx, -1), down = Adjacent(idx, 1);
+                    int up = actions.AdjacentTable(path, -1), down = actions.AdjacentTable(path, 1);
                     var pinnedTip = "The write target and document rule take priority";
-                    row.Add(MakeIconButton(EditorIconKind.ChevronUp, Pinned(path) ? pinnedTip : "Raise priority", up >= 0, () =>
+                    row.Add(MakeIconButton(EditorIconKind.ChevronUp, actions.TablePinned(path) ? pinnedTip : "Raise priority", up >= 0, () =>
                     {
-                        RoundtripSettings.MoveTable(idx, up - idx);
-                        RefreshAll();
+                        if (actions.MoveTable(path, -1)) RefreshAll();
                     }));
-                    row.Add(MakeIconButton(EditorIconKind.ChevronDown, Pinned(path) ? pinnedTip : "Lower priority", down >= 0, () =>
+                    row.Add(MakeIconButton(EditorIconKind.ChevronDown, actions.TablePinned(path) ? pinnedTip : "Lower priority", down >= 0, () =>
                     {
-                        RoundtripSettings.MoveTable(idx, down - idx);
-                        RefreshAll();
+                        if (actions.MoveTable(path, 1)) RefreshAll();
                     }));
                     row.Add(MakeIconButton(EditorIconKind.Remove, isDirty ? "Save or discard edits first" : "Remove table from settings (keeps the file)", !isDirty, () =>
                     {
-                        RoundtripSettings.RemoveTable(path);
-                        RefreshAll();
+                        if (actions.RemoveTable(path)) RefreshAll();
                     }));
                 }
 
@@ -525,13 +467,12 @@ namespace F2U
                     var reset = active && configured;
                     var write = new Button(() =>
                     {
-                        RoundtripSettings.SetWriteTarget(reset || doc ? "" : path);
-                        RefreshAll();
+                        if (actions.ChooseWriteTarget(reset || doc ? "" : path)) RefreshAll();
                     })
                     {
                         name = "f2u-rules-write-" + Path.GetFileNameWithoutExtension(path),
                         text = active ? (reason != null ? "Blocked" : "Write target") : "Write here",
-                        tooltip = reset ? "Return to document rules" : reason ?? (active ? location : "Send new edits here and give this table first priority"),
+                        tooltip = reset ? "Return to document rules" : reason ?? (active ? "New edits go here" : "Send new edits here and give this table first priority"),
                     };
                     write.AddToClassList("f2u-write-btn");
                     write.EnableInClassList("f2u-icon-btn--active", active);
@@ -543,47 +484,38 @@ namespace F2U
 
             if (configured && !chain.Any(p => RoundtripSettings.SamePath(p, docRule)))
             {
-                body.Add(new Button(() => { RoundtripSettings.SetWriteTarget(""); RefreshAll(); })
+                body.Add(new Button(() => { if (actions.ChooseWriteTarget("")) RefreshAll(); })
                     { text = "Write to document instead", name = "f2u-rules-reset" });
             }
             if (!tables.Any(RoundtripSettings.IsBuiltinDefault))
             {
-                body.Add(new Button(() => { RoundtripSettings.AddTable(RoundtripSettings.BuiltinDefaultId); RefreshAll(); })
+                body.Add(new Button(() => { if (actions.AddTable(RoundtripSettings.BuiltinDefaultId)) RefreshAll(); })
                     { text = "Add " + RoundtripSettings.BuiltinDefaultLabel, name = "f2u-rules-builtin" });
             }
         }
 
         void BuildPaths()
         {
-            AddSectionHeader("Paths", null);
-
-            var bindingsField = new TextField("Bindings") { value = RoundtripSettings.Bindings };
-            var generatedField = new TextField("Generated") { value = RoundtripSettings.Generated };
-            var recordsField = new TextField("Records") { value = RoundtripSettings.Records };
-
-            void CommitPaths()
+            AddSectionHeader("Generated prefabs", null);
+            var folder = new ObjectField("Output folder") { objectType = typeof(DefaultAsset), allowSceneObjects = false };
+            DefaultAsset Current() => AssetDatabase.LoadAssetAtPath<DefaultAsset>(RoundtripSettings.Generated);
+            folder.SetValueWithoutNotify(Current());
+            var hint = new Label(RoundtripSettings.Generated);
+            hint.AddToClassList("f2u-detail");
+            folder.RegisterValueChangedCallback(e =>
             {
-                var b = (bindingsField.value ?? "").Trim();
-                var g = (generatedField.value ?? "").Trim();
-                var r = (recordsField.value ?? "").Trim();
-                if (b == (RoundtripSettings.Bindings ?? "")
-                    && g == (RoundtripSettings.Generated ?? "")
-                    && r == (RoundtripSettings.Records ?? ""))
-                    return;
-
-                RoundtripSettings.SetPaths(b, g, r);
-                onChanged?.Invoke();
-            }
-
-            foreach (var f in new[] { bindingsField, generatedField, recordsField })
-            {
-                f.RegisterCallback<FocusOutEvent>(_ => CommitPaths());
-                f.RegisterCallback<KeyDownEvent>(e =>
+                var path = AssetDatabase.GetAssetPath(e.newValue);
+                if (!actions.ChooseOutputFolder(path))
                 {
-                    if (e.keyCode == KeyCode.Return || e.keyCode == KeyCode.KeypadEnter) CommitPaths();
-                });
-                body.Add(f);
-            }
+                    folder.SetValueWithoutNotify(Current());
+                    hint.text = "Choose a folder in Assets. Keeping " + RoundtripSettings.Generated;
+                    return;
+                }
+                hint.text = path;
+                onChanged?.Invoke();
+            });
+            body.Add(folder);
+            body.Add(hint);
         }
 
         void RefreshAll()

@@ -67,7 +67,16 @@ namespace F2U
             public override bool Landed => value != null;
         }
 
-        public static HashSet<Leaf> Materialize(List<Leaf> leaves, Func<string, string> kindOf, Dictionary<string, Object> resolved, Scratch scratch, Dictionary<string, object> factsByNode = null)
+        internal static void InspectFields(List<Field> fields, Func<string, string> kindOf, Dictionary<string, object> facts)
+        {
+            var leaves = fields.SelectMany(f => f.pairs).ToList();
+            if (leaves.Count == 0) return;
+            var resolved = Apply.ResolveAll(leaves.Select(l => l.Unity));
+            using var scratch = new Scratch();
+            Materialize(leaves, kindOf, resolved, scratch, facts, inspect: true);
+        }
+
+        public static HashSet<Leaf> Materialize(List<Leaf> leaves, Func<string, string> kindOf, Dictionary<string, Object> resolved, Scratch scratch, Dictionary<string, object> factsByNode = null, bool inspect = false)
         {
             var placed = Facts(leaves, kindOf, resolved, scratch);
             foreach (var l in leaves)
@@ -75,12 +84,12 @@ namespace F2U
                 IReadOnlyDictionary<string, object> nodeFacts = null;
                 if (factsByNode != null && l.at != null && factsByNode.TryGetValue(l.at, out var raw))
                     nodeFacts = raw as IReadOnlyDictionary<string, object>;
-                l.resolution = Resolve(l, kindOf, resolved, scratch, nodeFacts);
+                l.resolution = Resolve(l, kindOf, resolved, scratch, nodeFacts, inspect);
             }
             return placed;
         }
 
-        static LandedResolution Resolve(Leaf l, Func<string, string> kindOf, Dictionary<string, Object> resolved, Scratch scratch, IReadOnlyDictionary<string, object> nodeFacts = null)
+        static LandedResolution Resolve(Leaf l, Func<string, string> kindOf, Dictionary<string, Object> resolved, Scratch scratch, IReadOnlyDictionary<string, object> nodeFacts, bool inspect)
         {
             var u = l.Unity;
             if (u == null)
@@ -93,12 +102,21 @@ namespace F2U
                 return new LandedResolution { fault = LeafFault.DeadTarget, detail = "target object does not exist" };
             if (l.clear)
             {
+                if (RoundtripCompanions.IsLocked(o, l.Property, nodeFacts, out var reason))
+                    return new LandedResolution { target = o, driven = true, drivenReason = reason };
                 var cp = scratch.ReadProperty(o, l.Property);
                 if (cp == null) return new LandedResolution { target = o, fault = LeafFault.NoPath, detail = $"property '{l.Property}' not found on {o.GetType().Name}" };
                 if (!PrefabUtility.IsPartOfPrefabInstance(o)) return new LandedResolution { target = o, fault = LeafFault.Domain, detail = "the value is cleared, but the object is not part of a prefab instance and has nothing to take" };
                 return new LandedResolution { target = o, value = cp, clear = true, matches = !Apply.IsOverridden(o, l.Property) };
             }
-            var r = One(l, kindOf(l.FieldPath), o, scratch);
+            LandedResolution r;
+            if (inspect && RoundtripCompanions.Binding(o, l.FieldPath, l.Property) != null)
+            {
+                r = scratch.ReadProperty(o, l.Property) == null
+                    ? new LandedResolution { fault = LeafFault.NoPath, detail = $"property '{l.Property}' not found on {o.GetType().Name}" }
+                    : new LandedResolution();
+            }
+            else r = One(l, kindOf(l.FieldPath), o, scratch);
             r.target = o;
             if (!r.Broken && RoundtripCompanions.IsLocked(o, l.Property, nodeFacts, out var lockReason))
             {
@@ -108,11 +126,37 @@ namespace F2U
             return r;
         }
 
+        static readonly HashSet<string> LayoutPaths = new HashSet<string>
+        {
+            "m_AnchorMin.x", "m_AnchorMin.y", "m_AnchorMax.x", "m_AnchorMax.y",
+            "m_Pivot.x", "m_Pivot.y", "m_SizeDelta.x", "m_SizeDelta.y",
+            "m_AnchoredPosition.x", "m_AnchoredPosition.y",
+        };
+
+        static bool IsLayoutField(string field, string property) =>
+            LayoutPaths.Contains(property ?? "") &&
+            field == "layout." + char.ToLowerInvariant(property[2]) + property.Substring(3);
+
         static LandedResolution One(Leaf l, string kind, Object o, Scratch scratch)
         {
             var type = o.GetType().Name;
             var curProp = scratch.ReadProperty(o, l.Property);
-            var ok = AcceptsProperty(kind, o, l.Property, curProp);
+            if (IsLayoutField(l.FieldPath, l.Property))
+            {
+                if (curProp == null)
+                    return new LandedResolution { fault = LeafFault.NoPath, detail = $"property '{l.Property}' not found on {type}" };
+                if (!(o is RectTransform) || curProp.propertyType != SerializedPropertyType.Float)
+                    return new LandedResolution { fault = LeafFault.Domain, detail = $"layout property '{l.Property}' does not fit {type}" };
+                if (!(l.value is double d) || double.IsNaN(d) || Math.Abs(d) > float.MaxValue)
+                    return new LandedResolution { fault = LeafFault.Value, detail = ValueDetail("figma") };
+                var lp = scratch.WorkProperty(o, l.Property);
+                if (lp == null || lp.propertyType != SerializedPropertyType.Float)
+                    return new LandedResolution { fault = LeafFault.NoPath, detail = $"property '{l.Property}' not found on {type}" };
+                lp.floatValue = (float)d;
+                var layoutMatches = curProp != null && SerializedProperty.DataEquals(curProp, lp);
+                return new LandedResolution { value = lp, matches = layoutMatches };
+            }
+            var ok = l.mediated!=null && RoundtripCompanions.Binding(o,l.FieldPath,l.Property)?.WriteGroup!=null ? true : AcceptsProperty(kind, o, l.Property, curProp);
             if (ok == null)
                 return new LandedResolution { fault = LeafFault.NoPath, detail = $"property '{l.Property}' not found on {type}" };
             if (ok == false)
@@ -126,7 +170,8 @@ namespace F2U
             else
             {
                 p = scratch.WorkProperty(o, l.Property);
-                var why = Into(o, l.Property, p, kind, l.value, l.frame);
+                var why = l.mediated == null ? Into(o, l.Property, p, kind, l.value, l.frame) :
+                    PairValueExecution.Assign(p, l.mediated) ? null : "figma";
                 if (why != null)
                     return new LandedResolution { fault = LeafFault.Value, detail = ValueDetail(why) };
             }

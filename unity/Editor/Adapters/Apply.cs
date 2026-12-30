@@ -1331,12 +1331,6 @@ namespace F2U
             return text;
         }
 
-        public static string AssetGid(GameObject member)
-        {
-            var source = PrefabUtility.GetCorrespondingObjectFromSource(member);
-            return source == null ? null : Gid(source);
-        }
-
         public static string Move(string text, string from, string to, GameObject made)
         {
             if (!Parse(from, out var ft, out var fg, out var ff, out _) || ft != 1 || made == null) return MoveInstance(text, from, to);

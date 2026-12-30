@@ -214,14 +214,15 @@ namespace F2U
         public int TargetVersion => targetVersion;
 
         public event Action<Object, string> TargetSelected;
-        public event Action<TreeNode, List<object>> UnpairRequested;
+        internal readonly Func<IReadOnlyList<TreeNode>, Action> PrepareUnpair;
         public event Action<string> JumpToFigmaNodeRequested;
         public event Action<string> QuickPairRequested;
         public event Action<string> QuickAddComponentRequested;
         public event Action<string> QuickRemoveComponentRequested;
 
-        public UnityTargetPane(Func<List<object>, bool> isRowWritable)
+        public UnityTargetPane(Func<List<object>, bool> isRowWritable, Func<IReadOnlyList<TreeNode>, Action> prepareUnpair)
         {
+            PrepareUnpair = prepareUnpair;
             this.isRowWritable = isRowWritable ?? (_ => false);
 
             Root = new VisualElement();
@@ -929,7 +930,7 @@ namespace F2U
                 row.name = "";
                 refs.HasHoverAction = false;
                 refs.HoverStrip.style.display = DisplayStyle.None;
-                NativeUi.SetBindIndicator(refs.BindSlot, null, 0, null);
+                NativeUi.SetBindIndicator(refs.BindSlot, null, null);
                 return;
             }
 
@@ -953,7 +954,7 @@ namespace F2U
             if (hasHits)
             {
                 var tip = string.Join("\n", hits.Select(h => h.name));
-                NativeUi.SetBindIndicator(refs.BindSlot, directHits.Count > 0 ? "direct" : "inherited", hits.Count, tip);
+                NativeUi.SetBindIndicator(refs.BindSlot, directHits.Count > 0 ? "direct" : "inherited", tip);
 
                 var capturedHits = hits;
                 ReplaceClick(refs.JumpBtn, () =>
@@ -980,7 +981,7 @@ namespace F2U
             }
             else
             {
-                NativeUi.SetBindIndicator(refs.BindSlot, null, 0, null);
+                NativeUi.SetBindIndicator(refs.BindSlot, null, null);
                 ReplaceClick(refs.JumpBtn, null);
                 NativeUi.UpdateHoverIconBtn(refs.JumpBtn, EditorIconKind.Jump, "Jump to Figma", visible: false);
             }
@@ -1005,22 +1006,15 @@ namespace F2U
                 {
                     if (capturedDirect.Count == 1)
                     {
-                        UnpairRequested?.Invoke(capturedDirect[0], capturedDirect[0].pair);
+                        PrepareUnpair(capturedDirect)();
                         return;
                     }
                     var menu = new GenericMenu();
-                    menu.AddItem(new GUIContent("Unpair All"), false, () =>
-                    {
-                        foreach (var dn in capturedDirect)
-                            UnpairRequested?.Invoke(dn, dn.pair);
-                    });
+                    menu.AddItem(new GUIContent("Unpair All"), false, PrepareUnpair(capturedDirect).Invoke);
                     menu.AddSeparator("");
                     foreach (var dn in capturedDirect)
-                    {
-                        var capturedNode = dn;
                         menu.AddItem(new GUIContent("Unpair " + NativeUi.SafeMenuText(dn.name)), false,
-                            () => UnpairRequested?.Invoke(capturedNode, capturedNode.pair));
-                    }
+                            PrepareUnpair(new[] { dn }).Invoke);
                     menu.ShowAsContext();
                 });
                 var unbindTip = directHits.Count == 1
@@ -1145,7 +1139,6 @@ namespace F2U
             NativeUi.SetBindIndicator(
                 refs.BindSlot,
                 bound ? (writable ? "direct" : "inherited") : null,
-                1,
                 bound ? $"{entry.shortName} {(writable ? "(direct)" : "(inherited)")}" : null);
 
             var canHaveComponentRule = activeFigmaNode != null

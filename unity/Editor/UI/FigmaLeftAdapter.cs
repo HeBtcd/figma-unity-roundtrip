@@ -99,7 +99,6 @@ namespace F2U
         readonly ConditionalWeakTable<VisualElement, Func<string[]>> dragPayloads;
 
         IReadOnlyDictionary<string, LeafFault> keyStates = new Dictionary<string, LeafFault>();
-        IReadOnlyDictionary<string, List<string>> keyFaultDetails = new Dictionary<string, List<string>>();
         Func<TreeNode, string, bool> isOwnRule = (_, __) => false;
         Func<List<object>, bool> isRowWritable = _ => false;
 
@@ -236,7 +235,7 @@ namespace F2U
                 _ => facetPass ? DropdownMenuAction.Status.Checked : DropdownMenuAction.Status.Normal));
             filterItems.Add(new DropdownMenuAction("Excluded", _ => { facetExcluded = !facetExcluded; UpdateFilterMenu(); RebuildShown(expandMatches: HasActiveFacet(), seekSelected: true); },
                 _ => facetExcluded ? DropdownMenuAction.Status.Checked : DropdownMenuAction.Status.Normal));
-            filterItems.Add(new DropdownMenuAction("Faults", _ => { facetFaults = !facetFaults; UpdateFilterMenu(); RebuildShown(expandMatches: HasActiveFacet(), seekSelected: true); },
+            filterItems.Add(new DropdownMenuAction("Needs attention", _ => { facetFaults = !facetFaults; UpdateFilterMenu(); RebuildShown(expandMatches: HasActiveFacet(), seekSelected: true); },
                 _ => facetFaults ? DropdownMenuAction.Status.Checked : DropdownMenuAction.Status.Normal));
             filterItems.Add(new DropdownMenuSeparator(""));
             filterItems.Add(new DropdownMenuAction("Hide Pass-through", _ => { hidePassThrough = !hidePassThrough; UpdateFilterMenu(); RebuildShown(expandMatches: HasActiveFacet(), seekSelected: true); },
@@ -527,14 +526,6 @@ namespace F2U
             }
         }
 
-        public void SetNodeFaults(IReadOnlyDictionary<string, List<string>> details, bool refresh = true)
-        {
-            keyFaultDetails = details ?? new Dictionary<string, List<string>>();
-            if (!refresh) return;
-            if (facetFaults) RebuildShown(expandMatches: true);
-            else listView.RefreshItems();
-        }
-
         public void SelectNode(string nodeId, bool notify)
         {
             var n = FindNode(nodeId);
@@ -820,7 +811,7 @@ namespace F2U
             if (facetUnpaired) active.Add("Unpaired");
             if (facetPass) active.Add("Pass-through");
             if (facetExcluded) active.Add("Excluded");
-            if (facetFaults) active.Add("Faults");
+            if (facetFaults) active.Add("Needs attention");
             if (hidePassThrough) active.Add("Hide Pass");
             filterMenu.tooltip = active.Count > 0 ? "Filter: " + string.Join(", ", active) : "Filter";
         }
@@ -908,7 +899,7 @@ namespace F2U
             if (preview.Count > 0) GenerateTooltip += "\n" + string.Join("\n", preview);
             if (GeneratableCount > preview.Count) GenerateTooltip += $"\n… and {GeneratableCount - preview.Count} more";
             batchCountLabel.tooltip = SelectionSummary + "\n" + GenerateTooltip;
-            writablePairCount = selNodes.Count(CanUnpairNode);
+            writablePairCount = selNodes.Count(x => x.corrKind != "record" && CanUnpairNode(x));
             bulkSkip = DescribeBulkSkip(selNodes);
 
             NativeUi.UpdateHoverIconBtn(batchSkipBtn, bulkSkip.Icon, bulkSkip.Tooltip, visible: true, active: bulkSkip.Active);
@@ -956,6 +947,7 @@ namespace F2U
             if (IsExcluded(node)) return IsExcluded(FindNode(node.parent))
                 ? "The parent is excluded. Include the parent first."
                 : "This layer and its children are excluded.";
+            if (node.validationPending) return "Checking bindings. Wait before generating.";
             if (IsPassThrough(node)) return "Pass-through skips this layer and keeps its children.";
             if (!CanGenerateNode(node)) return "Already linked. Sync updates linked objects in this document.";
             var title = NativeUi.Tip(GenerateTitle(node), $"{NativeUi.ModKey}+G");
@@ -1100,7 +1092,7 @@ namespace F2U
         public static string ResolveExcludeKey(TreeNode n)
         {
             if (n == null) return null;
-            if (!string.IsNullOrEmpty(n.skip)) return n.skip;
+            if (!string.IsNullOrEmpty(n.skip)) return n.names.Contains(n.skip) ? n.skip : null;
             if (n.pair != null && n.pair.Count >= 3 && string.Equals(n.pair[2] as string, "none", StringComparison.Ordinal) && n.pair[0] is string pk && !string.IsNullOrEmpty(pk))
                 return pk;
             return n.names != null && n.names.Count > 0 ? n.names[0] : null;
@@ -1119,11 +1111,13 @@ namespace F2U
         }
 
         public static bool CanGenerateNode(TreeNode n) =>
-            n != null && !string.IsNullOrEmpty(n.id) && string.IsNullOrEmpty(n.unity)
+            n != null && !n.validationPending && !string.IsNullOrEmpty(n.id) && string.IsNullOrEmpty(n.unity)
                 && n.state != "paired" && !IsExcluded(n) && !IsPassThrough(n);
 
+        internal Func<TreeNode, bool> CanDetachRecord;
         bool CanUnpairNode(TreeNode n) =>
-            n != null && n.pair != null && isRowWritable(n.pair);
+            n != null && !n.validationPending && n.pair != null &&
+            (n.corrKind == "record" ? CanDetachRecord?.Invoke(n) == true : isRowWritable(n.pair));
 
         bool HasNodeFault(TreeNode n)
         {
@@ -1132,7 +1126,6 @@ namespace F2U
             foreach (var k in n.names)
             {
                 if (keyStates.TryGetValue(k, out var st) && st != LeafFault.None) return true;
-                if (keyFaultDetails.TryGetValue(k, out var details) && details != null && details.Count > 0) return true;
             }
             return false;
         }
@@ -1299,7 +1292,6 @@ namespace F2U
             public Label SwapBadge;
             public VisualElement BindIndicator;
             public VisualElement ErrorIcon;
-            public Label FaultCount;
         }
 
         VisualElement MakeRow()
@@ -1467,11 +1459,6 @@ namespace F2U
             statusTail.Add(errIcon);
             refs.ErrorIcon = errIcon;
 
-            var faultCount = new Label { name = "f2u-fault-count", pickingMode = PickingMode.Ignore };
-            faultCount.AddToClassList("f2u-fault-count");
-            faultCount.style.display = DisplayStyle.None;
-            statusTail.Add(faultCount);
-            refs.FaultCount = faultCount;
 
             row.RegisterCallback<PointerEnterEvent>(_ =>
             {
@@ -1504,7 +1491,7 @@ namespace F2U
                         {
                             if (sel.Count == SelectedCount && sel.All(s => IsSelected(s.id) && FindNode(s.id) == s))
                                 BulkGenerateRequested?.Invoke(sel);
-                        });
+                        }, DropdownMenuAction.Status.Normal);
                     }
                     else evt.menu.AppendAction("No eligible layers", _ => { }, DropdownMenuAction.Status.Disabled);
                     evt.menu.AppendSeparator();
@@ -1527,7 +1514,7 @@ namespace F2U
                     evt.menu.AppendAction(NativeUi.Tip(NativeUi.SafeMenuText(GenerateTitle(n)) + " and sync all document links", $"{NativeUi.ModKey}+G"), _ =>
                     {
                         if (FindNode(n.id) == n && CanGenerateNode(n)) GenerateNodeRequested?.Invoke(n);
-                    });
+                    }, DropdownMenuAction.Status.Normal);
                 }
                 else
                 {
@@ -1537,7 +1524,9 @@ namespace F2U
                 evt.menu.AppendSeparator();
                 if (CanTogglePass(n))
                     evt.menu.AppendAction(isPass ? "Include this layer again (P)" : "Skip this layer, keep children (P)", _ => TriggerSingleSkip(n));
-                evt.menu.AppendAction(isExcluded ? "Include again (X)" : HasChildren(n) ? "Exclude this layer and children (X)" : "Exclude this layer (X)", _ => ExcludeRequested?.Invoke(n, !isExcluded));
+                if (isExcluded && ResolveExcludeKey(n) == null)
+                    evt.menu.AppendAction("Include the excluded ancestor first", _ => { }, DropdownMenuAction.Status.Disabled);
+                else evt.menu.AppendAction(isExcluded ? "Include again (X)" : HasChildren(n) ? "Exclude this layer and children (X)" : "Exclude this layer (X)", _ => ExcludeRequested?.Invoke(n, !isExcluded));
                 if (CanUnpairNode(n))
                     evt.menu.AppendAction("Unpair", _ => UnpairRequested?.Invoke(n, n.pair));
                 if (n.swap != null)
@@ -1586,7 +1575,7 @@ namespace F2U
             var isBulkRow = selectedIds.Count > 1 && selectedIds.Contains(n.id);
             NativeUi.SetHoverStripBulkCount(refs.HoverActions, isBulkRow ? selectedIds.Count : 0);
 
-            var showGen = isBulkRow ? GeneratableCount > 0 : CanGenerateNode(n);
+            var showGen = (isBulkRow ? GeneratableCount > 0 : CanGenerateNode(n));
             var genTip = isBulkRow ? GenerateTooltip : NodeGenerateTooltip(n);
             NativeUi.UpdateHoverIconBtn(refs.GenBtn, EditorIconKind.Generate, genTip, visible: showGen);
 
@@ -1606,13 +1595,12 @@ namespace F2U
                 canSwap ? $"Confirm {swapDesc}" : "",
                 visible: canSwap);
 
-            // Once generated, keep destructive actions in the context menu, away from the old Generate hit area.
-            var showUnpair = isBulkRow ? writablePairCount > 0 : string.IsNullOrEmpty(n.unity) && CanUnpairNode(n);
-            var unpairTip = isBulkRow ? batchUnpairBtn.tooltip : "Unpair";
+            var showUnpair = isBulkRow ? writablePairCount > 0 : CanUnpairNode(n);
+            var unpairTip = isBulkRow ? batchUnpairBtn.tooltip : n.corrKind == "record" ? "Unpair this layer. Keep the Unity object. Takes effect immediately. Undo with " + NativeUi.ModKey + "+Z." : "Unpair";
             NativeUi.UpdateHoverIconBtn(refs.UnpairBtn, EditorIconKind.Unpair, unpairTip, visible: showUnpair);
 
             var skipDesc = isBulkRow ? bulkSkip : DescribeSingleSkip(n);
-            NativeUi.UpdateHoverIconBtn(refs.SkipBtn, skipDesc.Icon, skipDesc.Tooltip, visible: string.IsNullOrEmpty(n.unity) || isPass || isExcluded, active: skipDesc.Active);
+            NativeUi.UpdateHoverIconBtn(refs.SkipBtn, skipDesc.Icon, skipDesc.Tooltip, visible: (string.IsNullOrEmpty(n.unity) || isPass || isExcluded) && (!isExcluded || ResolveExcludeKey(n) != null), active: skipDesc.Active);
             refs.SkipBtn.EnableInClassList("f2u-icon-btn--mixed", skipDesc.Mixed);
 
             refs.HasHoverActions = showGen || !string.IsNullOrEmpty(n.unity) || canSwap || showUnpair
@@ -1641,58 +1629,22 @@ namespace F2U
                 n.swap != null ? swapDesc + (n.swap.owned ? "" : " (read-only)") : null);
 
             if (!string.IsNullOrEmpty(n.unity))
-                NativeUi.SetBindIndicator(refs.BindIndicator, n.pair != null ? "direct" : "inherited", 1, uName);
+                NativeUi.SetBindIndicator(refs.BindIndicator, n.pair != null ? "direct" : "inherited", uName);
             else
-                NativeUi.SetBindIndicator(refs.BindIndicator, null, 0, null);
+                NativeUi.SetBindIndicator(refs.BindIndicator, null, null);
 
-            List<string> faultList = null;
-            var firstFault = LeafFault.None;
-            foreach (var k in n.names)
-            {
-                if (keyStates.TryGetValue(k, out var st) && st != LeafFault.None && firstFault == LeafFault.None)
-                    firstFault = st;
-                if (keyFaultDetails.TryGetValue(k, out var details) && details != null && details.Count > 0)
-                {
-                    faultList ??= new List<string>();
-                    faultList.AddRange(details);
-                }
-            }
-            var faultCount = faultList?.Count ?? 0;
-            var totalFaults = Math.Max(faultCount, n.faultCount);
-            if (totalFaults == 0 && firstFault != LeafFault.None) totalFaults = 1;
-
-            if (totalFaults > 0)
-            {
-                var errTip = faultCount > 0 ? string.Join("\n", faultList) : (firstFault != LeafFault.None ? firstFault.ToString() : $"{totalFaults} fault(s)");
-                refs.ErrorIcon.tooltip = errTip;
-                refs.ErrorIcon.pickingMode = PickingMode.Position;
-                refs.ErrorIcon.style.display = DisplayStyle.Flex;
-            }
-            else
-            {
-                refs.ErrorIcon.tooltip = null;
-                refs.ErrorIcon.pickingMode = PickingMode.Ignore;
-                refs.ErrorIcon.style.display = DisplayStyle.None;
-            }
-
-            if (totalFaults > 1)
-            {
-                refs.FaultCount.text = $"×{totalFaults}";
-                refs.FaultCount.style.display = DisplayStyle.Flex;
-            }
-            else
-            {
-                refs.FaultCount.style.display = DisplayStyle.None;
-            }
-
-            refs.HasStatusTail = needsChoice || showExcluded || showPass || n.swap != null || totalFaults > 0 || !string.IsNullOrEmpty(n.unity);
+            var needsAttention = HasNodeFault(n);
+            refs.ErrorIcon.tooltip = needsAttention ? "Review the pairing for this layer" : null;
+            refs.ErrorIcon.pickingMode = needsAttention ? PickingMode.Position : PickingMode.Ignore;
+            refs.ErrorIcon.style.display = needsAttention ? DisplayStyle.Flex : DisplayStyle.None;
+            refs.HasStatusTail = needsChoice || showExcluded || showPass || n.swap != null || needsAttention || !string.IsNullOrEmpty(n.unity);
             var showHover = refs.HasHoverActions && string.Equals(hoveredNodeId, n.id, StringComparison.Ordinal);
             refs.HoverActions.style.display = showHover ? DisplayStyle.Flex : DisplayStyle.None;
             refs.StatusTail.style.display = refs.HasStatusTail ? DisplayStyle.Flex : DisplayStyle.None;
 
             var tipParts = new List<string>(7);
             if (!string.IsNullOrEmpty(n.name) || !string.IsNullOrEmpty(n.type))
-                tipParts.Add(string.IsNullOrEmpty(n.type) ? n.name : $"{n.name} ({n.type})");
+                tipParts.Add(string.IsNullOrEmpty(n.type) ? n.name : $"{n.name} ({NativeUi.OptionLabel(n.type)})");
             if (!string.IsNullOrEmpty(page)) tipParts.Add(page);
             if (!string.IsNullOrEmpty(n.characters) && n.characters != n.name) tipParts.Add(n.characters);
             if (!string.IsNullOrEmpty(uName)) tipParts.Add("Unity: " + uName);
@@ -1700,9 +1652,6 @@ namespace F2U
             if (!n.visible) tipParts.Add("Hidden in Figma");
             if (n.inComponent) tipParts.Add("Component or instance layer");
             if (isAncestorOnly) tipParts.Add("Select All only selects matching layers");
-            if (n.overrideCount > 0) tipParts.Add($"Overrides: {n.overrideCount}");
-            if (n.suppressedCount > 0) tipParts.Add($"Suppressed: {n.suppressedCount}");
-            if (faultCount > 0) tipParts.Add("Faults:\n" + string.Join("\n", faultList));
             row.tooltip = string.Join("\n", tipParts);
         }
     }
@@ -1716,22 +1665,16 @@ namespace F2U
             ComponentItem,
             SectionHeader,
             FieldItem,
-            FaultItem,
-            SuppressedItem,
             RefItem,
-            ComponentPropItem,
         }
 
         sealed class PropsRow
         {
             public PropsRowKind kind;
             public string text;
-            public string subtext;
             public string sectionName;
             public bool sectionOpen;
             public Field field;
-            public Leaf leaf;
-            public SuppressedEntry suppressed;
             public List<object> compRow;
             public List<List<object>> allCompRows;
             public string compKey;
@@ -1755,15 +1698,9 @@ namespace F2U
         readonly Button showAllFields;
 
         bool overridesOnly;
-        bool showSkipped;
-        bool showRaw;
 
         readonly ConditionalWeakTable<VisualElement, Func<string[]>> dragPayloads;
-        readonly HashSet<string> collapsedSections = new HashSet<string>(StringComparer.Ordinal)
-        {
-            "Skipped & Claims",
-            "Component Props",
-        };
+        readonly HashSet<string> collapsedSections = new HashSet<string>(StringComparer.Ordinal);
         readonly List<PropsRow> displayRows = new List<PropsRow>();
 
         string selectedFieldPath;
@@ -1774,10 +1711,7 @@ namespace F2U
         TreeNode currentNode;
         IReadOnlyList<Field> currentFields;
         object currentComponentsInfo;
-        IReadOnlyList<SuppressedEntry> currentNodeSuppressed;
         SwapInfo currentSwapInfo;
-        object currentComponentProps;
-        Func<TreeNode, string, bool> currentIsOwnRule;
         Func<List<object>, bool> currentIsWritableRow;
 
         public event Action<TreeNode, Field> FieldSelected;
@@ -1816,31 +1750,8 @@ namespace F2U
             filterMenu.AddToClassList("f2u-filter-menu");
             filterMenu.Add(NativeUi.Icon("FilterByType"));
             var filterItems = filterMenu.menu.MenuItems();
-            filterItems.Add(new DropdownMenuAction("Overrides Only (O)", _ =>
-            {
-                overridesOnly = !overridesOnly;
-                UpdateFilterMenu();
-                RebuildDisplayRows();
-            }, _ => overridesOnly ? DropdownMenuAction.Status.Checked : DropdownMenuAction.Status.Normal));
-            filterItems.Add(new DropdownMenuAction("Show Skipped & Claims", _ =>
-            {
-                showSkipped = !showSkipped;
-                UpdateFilterMenu();
-                RebuildDisplayRows();
-            }, _ => showSkipped ? DropdownMenuAction.Status.Checked : DropdownMenuAction.Status.Normal));
-            filterItems.Add(new DropdownMenuAction("Show Raw & Debug", _ =>
-            {
-                showRaw = !showRaw;
-                UpdateFilterMenu();
-                RebuildDisplayRows();
-            }, _ => showRaw ? DropdownMenuAction.Status.Checked : DropdownMenuAction.Status.Normal));
-            filterItems.Add(new DropdownMenuSeparator(""));
-            filterItems.Add(new DropdownMenuAction("Reset Filters", _ =>
-            {
-                overridesOnly = showSkipped = showRaw = false;
-                UpdateFilterMenu();
-                RebuildDisplayRows();
-            }, _ => (overridesOnly || showSkipped || showRaw) ? DropdownMenuAction.Status.Normal : DropdownMenuAction.Status.Disabled));
+            filterItems.Add(new DropdownMenuAction("Overrides Only (O)", _ => ToggleOverridesOnly(),
+                _ => overridesOnly ? DropdownMenuAction.Status.Checked : DropdownMenuAction.Status.Normal));
             UpdateFilterMenu();
             bar.Add(filterMenu);
 
@@ -1936,9 +1847,9 @@ namespace F2U
             swapConfirmBtn.SetEnabled(false);
         }
 
-        public void ShowError(TreeNode node, string reason)
+        public void ShowError(TreeNode node)
         {
-            ResetFields(node, "Could not load fields. Select the layer to retry.", reason);
+            ResetFields(node, "Could not load fields. Select the layer to retry.");
         }
 
         void SetHeader(TreeNode node)
@@ -1949,15 +1860,13 @@ namespace F2U
             headerIconLabel.tooltip = node?.name;
         }
 
-        void ResetFields(TreeNode node, string message, string detail = null)
+        void ResetFields(TreeNode node, string message)
         {
             refreshingFields = false;
             currentNode = null;
             currentFields = null;
             currentComponentsInfo = null;
-            currentNodeSuppressed = null;
             currentSwapInfo = null;
-            currentComponentProps = null;
             selectedFieldPath = null;
             if (node == null || message != null || pendingFieldNodeId != node.id)
             {
@@ -1969,7 +1878,6 @@ namespace F2U
             showAllFields.style.display = DisplayStyle.None;
             swapBanner.style.display = DisplayStyle.None;
             emptyMessage.text = message;
-            emptyMessage.tooltip = detail;
             emptyMessage.style.display = message == null ? DisplayStyle.None : DisplayStyle.Flex;
             listView.style.display = DisplayStyle.None;
             displayRows.Clear();
@@ -1987,13 +1895,12 @@ namespace F2U
             }
             pendingFieldNodeId = null;
             pendingFieldPath = null;
-            var match = currentFields?.FirstOrDefault(f => f.path == fieldPath);
+            var match = currentFields?.FirstOrDefault(f => f.path == fieldPath && IsVisibleField(f, currentFields));
             selectedFieldPath = match?.path;
             if (match != null)
             {
-                collapsedSections.Remove(match.section ?? "Other");
+                collapsedSections.Remove(Section(match));
                 if (!IsOverriddenField(match)) overridesOnly = false;
-                if (IsRawField(match, currentFields)) showRaw = true;
                 UpdateFilterMenu();
             }
             RebuildDisplayRows();
@@ -2004,12 +1911,7 @@ namespace F2U
         }
 
         public void ShowFields(TreeNode node, IReadOnlyList<Field> fields, object componentsInfo,
-            Func<TreeNode, string, bool> isOwnRule, Func<List<object>, bool> isWritableRow) =>
-            ShowFields(node, fields, componentsInfo, isOwnRule, isWritableRow, null, node?.swap, null);
-
-        public void ShowFields(TreeNode node, IReadOnlyList<Field> fields, object componentsInfo,
-            Func<TreeNode, string, bool> isOwnRule, Func<List<object>, bool> isWritableRow,
-            IReadOnlyList<SuppressedEntry> nodeSuppressed, SwapInfo swapInfo, object componentProps)
+            Func<List<object>, bool> isWritableRow, SwapInfo swapInfo = null)
         {
             refreshingFields = false;
             listView.SetEnabled(true);
@@ -2022,10 +1924,7 @@ namespace F2U
             currentNode = node;
             currentFields = fields;
             currentComponentsInfo = componentsInfo;
-            currentNodeSuppressed = nodeSuppressed;
             currentSwapInfo = swapInfo ?? node?.swap;
-            currentComponentProps = componentProps;
-            currentIsOwnRule = isOwnRule;
             currentIsWritableRow = isWritableRow;
 
             if (node == null)
@@ -2043,7 +1942,7 @@ namespace F2U
                 swapLabel.text = $"Swap: {fromLabel} → {toLabel} (keep {currentSwapInfo.keepCount}, drop {currentSwapInfo.dropCount})";
                 swapLabel.tooltip = swapLabel.text;
                 swapConfirmBtn.SetEnabled(currentSwapInfo.owned);
-                swapConfirmBtn.tooltip = currentSwapInfo.owned ? "Replace prefab instance and migrate overrides" : "Target object is not owned by Figma Unity Roundtrip";
+                swapConfirmBtn.tooltip = currentSwapInfo.owned ? "Replace prefab instance and migrate overrides" : "Only generated instances can be replaced here";
                 swapBanner.style.display = DisplayStyle.Flex;
             }
             else
@@ -2061,16 +1960,6 @@ namespace F2U
                 FieldFocusChanged?.Invoke(node, fields?.FirstOrDefault(f => f.path == selectedFieldPath));
         }
 
-        static bool IsIdentityMatrixField(Field f) =>
-            f != null
-            && f.path != null
-            && f.path.StartsWith("transform.m", StringComparison.Ordinal)
-            && f.path != "transform.m02"
-            && f.path != "transform.m12"
-            && (f.pairs == null || f.pairs.Count == 0)
-            && f.value is double m
-            && m == (f.path == "transform.m00" || f.path == "transform.m11" ? 1 : 0);
-
         static bool IsOverriddenField(Field f)
         {
             if (f == null || string.IsNullOrEmpty(f.overrideSource)) return false;
@@ -2083,29 +1972,92 @@ namespace F2U
         static bool IsTemplateDomainFault(Leaf l) =>
             l?.resolution != null && l.resolution.fault == LeafFault.Domain && Land.IsTemplateRow(l);
 
-        static readonly HashSet<string> RawFieldPaths = new HashSet<string>(StringComparer.Ordinal)
+        static string Section(Field f)
         {
-            "absoluteBoundingBox", "absoluteRenderBounds", "borderStrokeWeightsIndependent", "dashPattern", "drawn",
-            "strokeJoin", "strokeMiterAngle",
-        };
-
-        internal static bool IsRawField(Field f, IReadOnlyList<Field> fields)
-        {
-            if (f.pairs?.Count > 0) return false;
-            if (IsIdentityMatrixField(f) || (!IsOverriddenField(f) && RawFieldPaths.Contains(f.path))) return true;
-            if (f.overrideSource != "synthetic") return false;
-            // Derived content is bindable even on an unpaired instance. Prefer
-            // its named property when the export also supplies a legacy alias.
-            if (f.section != "Content") return true;
-            bool Named(Field x) => x.path.StartsWith("componentProperties.", StringComparison.Ordinal);
-            return !Named(f) && fields.Any(x => x.kind == f.kind && Named(x));
+            if (f.section != null && f.section != "Other") return f.section;
+            switch (f.path)
+            {
+                case "layoutSizingHorizontal":
+                case "layoutSizingVertical":
+                case "constraints": return "Layout";
+                case "mask": return "Appearance";
+                case "paragraphIndent":
+                case "paragraphSpacing":
+                case "textDecoration":
+                case "textCase":
+                case "textTruncation":
+                case "maxLines": return "Typography";
+                default: return "Additional properties";
+            }
         }
+
+        internal static bool IsVisibleField(Field f, IReadOnlyList<Field> fields)
+        {
+            if (f == null || string.IsNullOrEmpty(f.path)) return false;
+            if (f.pairs.Count > 0 || f.refs.Count > 0) return true;
+            if (f.overrideSource == "synthetic")
+            {
+                if (f.section != "Content") return false;
+                bool Named(Field x) => x.path.StartsWith("componentProperties.", StringComparison.Ordinal);
+                if (!Named(f) && fields.Any(x => x.kind == f.kind && Named(x))) return false;
+            }
+            if (f.path == "textData.characterStyleIDs" || f.path == "textData.styleOverrideTable" ||
+                f.path == "drawn" || f.path == "transform.m01" || f.path == "transform.m10" || f.path == "transform.m11") return false;
+            if (Section(f) == "Additional properties" && (f.kind == "any" || string.IsNullOrEmpty(f.kind))) return false;
+            if (f.value is List<object> list && list.Count == 0 && f.kind == "any") return false;
+            return f.value != null || !string.IsNullOrEmpty(f.displayValue);
+        }
+
+        internal static string FieldName(Field field)
+        {
+            if (!string.IsNullOrEmpty(field?.label) && field.label != field.path) return field.label;
+            switch (field?.path)
+            {
+                case "layoutSizingHorizontal": return "Width sizing";
+                case "layoutSizingVertical": return "Height sizing";
+                case "layoutAlign": return "Alignment";
+                case "layoutPositioning": return "Position";
+                case "layoutGrow": return "Grow";
+                default: return NativeUi.PropertyName(field?.path);
+            }
+        }
+
+        static object FieldValue(Field f)
+        {
+            if (!string.IsNullOrEmpty(f.displayValue)) return f.displayValue;
+            if (f.kind == "ref.component") return null;
+            if (f.value is string token && (f.kind == "any" || f.kind == "align.h" || f.kind == "align.v" || f.kind == "autoresize"))
+                return NativeUi.OptionLabel(token);
+            if (f.value is Dictionary<string, object> map)
+            {
+                if (map.TryGetValue("horizontal", out var x) && map.TryGetValue("vertical", out var y))
+                    return NativeUi.OptionLabel(x.Str()) + " / " + NativeUi.OptionLabel(y.Str());
+                if (map.TryGetValue("value", out var amount) && amount is double size)
+                    return size.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture) + (map.At("unit").Str() == "PERCENT" ? "%" : "");
+                if (map.At("unit").Str() == "AUTO") return "Auto";
+                if (map.ContainsKey("type")) return new List<object> { map };
+                if (!map.ContainsKey("r")) return null;
+            }
+            if (f.kind == "text.runs" && f.value is List<object> runs)
+                return string.Concat(runs.Select(run => run.At("characters").Str()));
+            return f.value;
+        }
+
 
         public List<Leaf> VisiblePairs(Field field)
         {
             var pairs = field?.pairs;
             if (pairs == null) return new List<Leaf>();
-            return showSkipped || !pairs.Exists(IsTemplateDomainFault) ? pairs : pairs.FindAll(l => !IsTemplateDomainFault(l));
+            if (pairs.Exists(IsTemplateDomainFault)) pairs = pairs.FindAll(l => !IsTemplateDomainFault(l));
+            var showTemplates = !pairs.Exists(l => !l.declarationOnly);
+            return pairs.FindAll(leaf =>
+            {
+                if (!showTemplates && leaf.declarationOnly) return false;
+                var declared = leaf.declared;
+                if (declared?.Count != 4 || declared[3].Str() == leaf.Property) return true;
+                return !pairs.Exists(p => p.Unity == leaf.Unity && p.Property == declared[3].Str()
+                    && p.declarationOnly == leaf.declarationOnly && Workspace.Same(p.declared ?? p.pair, declared));
+            });
         }
 
         public void ToggleOverridesOnly()
@@ -2117,15 +2069,8 @@ namespace F2U
 
         void UpdateFilterMenu()
         {
-            var any = overridesOnly || showSkipped || showRaw;
-            filterMenu.EnableInClassList("f2u-filter-menu--active", any);
-            var active = new List<string>(3);
-            if (overridesOnly) active.Add("Overrides");
-            if (showSkipped) active.Add("Skipped");
-            if (showRaw) active.Add("Raw");
-            filterMenu.tooltip = active.Count > 0
-                ? $"Filters: {string.Join(", ", active)} (O)"
-                : NativeUi.Tip("Filters", "O");
+            filterMenu.EnableInClassList("f2u-filter-menu--active", overridesOnly);
+            filterMenu.tooltip = NativeUi.Tip(overridesOnly ? "Showing overrides only" : "Filter properties", "O");
         }
 
         void RebuildDisplayRows()
@@ -2157,7 +2102,7 @@ namespace F2U
                     {
                         kind = PropsRowKind.ComponentsHeader,
                         compKey = key,
-                        text = $"Component rules ({rows.Count})",
+                        text = "Components",
                     });
                     foreach (var r in rows)
                     {
@@ -2171,16 +2116,15 @@ namespace F2U
                 }
             }
 
-            // 2. Fields grouped by section (downstream filters applied here — zero silent upstream drops!)
             if (currentFields != null)
             {
                 var bySection = new Dictionary<string, List<Field>>();
                 foreach (var f in currentFields)
                 {
-                    if (!showRaw && IsRawField(f, currentFields)) continue;
+                    if (!IsVisibleField(f, currentFields)) continue;
                     if (overridesOnly && !IsOverriddenField(f)) continue;
 
-                    var sec = f.section ?? "Other";
+                    var sec = Section(f);
                     if (!bySection.TryGetValue(sec, out var list))
                     {
                         list = new List<Field>();
@@ -2200,37 +2144,12 @@ namespace F2U
                 {
                     var secName = kv.Key;
                     var isOpen = !collapsedSections.Contains(secName);
-                    var headerText = $"{secName} ({kv.Value.Count})";
-                    if (!isOpen)
-                    {
-                        var boundCount = 0;
-                        var overrideCount = 0;
-                        var faultCount = 0;
-                        foreach (var f in kv.Value)
-                        {
-                            if (IsOverriddenField(f)) overrideCount++;
-                            if (f.pairs == null) continue;
-                            var hasVisiblePair = false;
-                            foreach (var l in f.pairs)
-                            {
-                                if (IsTemplateDomainFault(l) && !showSkipped) continue;
-                                hasVisiblePair = true;
-                                if (Land.VisibleFault(l) && !IsTemplateDomainFault(l)) faultCount++;
-                            }
-                            if (hasVisiblePair) boundCount++;
-                        }
-                        var summaryParts = new List<string>(3);
-                        if (boundCount > 0) summaryParts.Add($"{boundCount} bound");
-                        if (overrideCount > 0) summaryParts.Add($"{overrideCount} ov");
-                        if (faultCount > 0) summaryParts.Add($"{faultCount} fault{(faultCount > 1 ? "s" : "")}");
-                        if (summaryParts.Count > 0) headerText += " (" + string.Join(", ", summaryParts) + ")";
-                    }
                     displayRows.Add(new PropsRow
                     {
                         kind = PropsRowKind.SectionHeader,
                         sectionName = secName,
                         sectionOpen = isOpen,
-                        text = headerText,
+                        text = secName,
                     });
                     if (!isOpen) continue;
 
@@ -2241,71 +2160,6 @@ namespace F2U
                             kind = PropsRowKind.FieldItem,
                             field = f,
                         });
-
-                        if (f.pairs != null)
-                        {
-                            foreach (var l in f.pairs)
-                            {
-                                if (IsTemplateDomainFault(l))
-                                {
-                                    if (showSkipped)
-                                    {
-                                        displayRows.Add(new PropsRow
-                                        {
-                                            kind = PropsRowKind.SuppressedItem,
-                                            field = f,
-                                            leaf = l,
-                                            text = $"Skipped {NativeUi.UnityTargetLabel(l.Unity)}.{l.Property}",
-                                            subtext = l.resolution?.detail ?? "Template mapping does not match target type",
-                                        });
-                                    }
-                                    continue;
-                                }
-                                if (l.resolution != null && l.resolution.driven)
-                                {
-                                    if (showSkipped)
-                                    {
-                                        displayRows.Add(new PropsRow
-                                        {
-                                            kind = PropsRowKind.SuppressedItem,
-                                            field = f,
-                                            leaf = l,
-                                            text = $"Driven {NativeUi.UnityTargetLabel(l.Unity)}.{l.Property}",
-                                            subtext = l.resolution.drivenReason ?? "Driven by Unity component",
-                                        });
-                                    }
-                                    continue;
-                                }
-                                if (!Land.VisibleFault(l)) continue;
-                                displayRows.Add(new PropsRow
-                                {
-                                    kind = PropsRowKind.FaultItem,
-                                    field = f,
-                                    leaf = l,
-                                    text = $"{NativeUi.UnityTargetLabel(l.Unity)}.{l.Property} — {l.resolution.detail}",
-                                });
-                            }
-                        }
-
-                        if (showSkipped && f.suppressed != null && f.suppressed.Count > 0)
-                        {
-                            foreach (var sup in f.suppressed)
-                            {
-                                var target = !string.IsNullOrEmpty(sup.target) ? NativeUi.UnityTargetLabel(sup.target) : "";
-                                var prop = !string.IsNullOrEmpty(sup.tattr) ? "." + sup.tattr : "";
-                                var why = sup.Explanation;
-                                var prefix = IsDrivenSuppressed(sup.kind) ? "Driven" : "Skipped";
-                                var targetPart = $"{target}{prop}";
-                                displayRows.Add(new PropsRow
-                                {
-                                    kind = PropsRowKind.SuppressedItem,
-                                    field = f,
-                                    suppressed = sup,
-                                    text = string.IsNullOrEmpty(targetPart) ? prefix : $"{prefix} {targetPart}",
-                                    subtext = why,
-                                });
-                            }
-                        }
 
                         if (f.refs != null)
                         {
@@ -2335,71 +2189,12 @@ namespace F2U
                                             refLabel = r.label,
                                             refRow = rr,
                                         });
-                                        // Show the winning document font in place. Raw mode retains all declarations.
-                                        if (!showRaw && currentIsWritableRow?.Invoke(rr) == true
+                                        if (currentIsWritableRow?.Invoke(rr) == true
                                             && rr.Count == 4 && rr[2] is string gid && Apply.Resolve(gid) != null) break;
                                     }
                                 }
                             }
                         }
-                    }
-                }
-            }
-
-            // 3. Top-level node suppressed items (when Show Skipped & Claims is ON)
-            if (showSkipped && currentNodeSuppressed != null && currentNodeSuppressed.Count > 0)
-            {
-                var secName = "Skipped & Claims";
-                var isOpen = !collapsedSections.Contains(secName);
-                displayRows.Add(new PropsRow
-                {
-                    kind = PropsRowKind.SectionHeader,
-                    sectionName = secName,
-                    sectionOpen = isOpen,
-                    text = $"{secName} ({currentNodeSuppressed.Count})",
-                });
-                if (isOpen)
-                {
-                    foreach (var sup in currentNodeSuppressed)
-                    {
-                        var attrPart = !string.IsNullOrEmpty(sup.attr) ? sup.attr : (sup.source ?? "");
-                        var targetPart = !string.IsNullOrEmpty(sup.target) ? " → " + NativeUi.UnityTargetLabel(sup.target) + (!string.IsNullOrEmpty(sup.tattr) ? "." + sup.tattr : "") : "";
-                        var why = sup.Explanation;
-                        var prefix = IsDrivenSuppressed(sup.kind) ? "Driven" : "Skipped";
-                        var detail = $"{attrPart}{targetPart}";
-                        displayRows.Add(new PropsRow
-                        {
-                            kind = PropsRowKind.SuppressedItem,
-                            suppressed = sup,
-                            text = string.IsNullOrEmpty(detail) ? prefix : $"{prefix} {detail}",
-                            subtext = why,
-                        });
-                    }
-                }
-            }
-
-            // 4. ComponentProps (when Show Raw & Identity is ON)
-            if (showRaw && currentComponentProps is Dictionary<string, object> cpDict && cpDict.Count > 0)
-            {
-                var secName = "Component Props";
-                var isOpen = !collapsedSections.Contains(secName);
-                displayRows.Add(new PropsRow
-                {
-                    kind = PropsRowKind.SectionHeader,
-                    sectionName = secName,
-                    sectionOpen = isOpen,
-                    text = $"{secName} ({cpDict.Count})",
-                });
-                if (isOpen)
-                {
-                    foreach (var kv in cpDict)
-                    {
-                        displayRows.Add(new PropsRow
-                        {
-                            kind = PropsRowKind.ComponentPropItem,
-                            text = kv.Key,
-                            subtext = FormatPropValue(kv.Value),
-                        });
                     }
                 }
             }
@@ -2416,22 +2211,6 @@ namespace F2U
             emptyMessage.style.display = noProps ? DisplayStyle.Flex : DisplayStyle.None;
             listView.style.display = displayRows.Count == 0 ? DisplayStyle.None : DisplayStyle.Flex;
             listView.RefreshItems();
-        }
-
-        static bool IsDrivenSuppressed(string kind) =>
-            string.Equals(kind, "claimed", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(kind, "driven", StringComparison.OrdinalIgnoreCase);
-
-        static string FormatPropValue(object v)
-        {
-            switch (v)
-            {
-                case null: return "null";
-                case bool b: return b ? "true" : "false";
-                case string s: return s;
-                case double d: return d.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture);
-                default: return Json.Write(v);
-            }
         }
 
         sealed class PropsRowRefs
@@ -2463,7 +2242,6 @@ namespace F2U
             public Button UnbindBtn;
             public VisualElement StatusZone;
             public VisualElement ErrorIcon;
-            public Label FaultCount;
             public VisualElement BindIndicator;
             public Action OnAddComponent;
             public Action OnRefClick;
@@ -2485,14 +2263,8 @@ namespace F2U
                     return "ci:" + (item.compRow != null && item.compRow.Count > 2 ? item.compRow[2] as string : "");
                 case PropsRowKind.FieldItem:
                     return "fi:" + (item.field?.path ?? "");
-                case PropsRowKind.FaultItem:
-                    return "fl:" + (item.field?.path ?? "") + ":" + (item.leaf?.Unity ?? "") + ":" + (item.leaf?.Property ?? "");
-                case PropsRowKind.SuppressedItem:
-                    return "sup:" + (item.text ?? "") + ":" + (item.subtext ?? "");
                 case PropsRowKind.RefItem:
                     return "ref:" + (item.field?.path ?? "") + ":" + (item.refKey ?? "") + ":" + (item.refRow != null && item.refRow.Count > 2 ? item.refRow[2] as string : "");
-                case PropsRowKind.ComponentPropItem:
-                    return "cp:" + (item.text ?? "");
                 default:
                     return null;
             }
@@ -2564,7 +2336,7 @@ namespace F2U
 
             var valBox = new VisualElement { pickingMode = PickingMode.Ignore };
             valBox.AddToClassList("f2u-field-val");
-            var nullVal = new Label("null") { pickingMode = PickingMode.Ignore };
+            var nullVal = new Label("Not set") { pickingMode = PickingMode.Ignore };
             nullVal.AddToClassList("f2u-null-val");
             var boolVal = new Toggle { pickingMode = PickingMode.Ignore, focusable = false };
             boolVal.AddToClassList("f2u-readonly-val");
@@ -2630,11 +2402,6 @@ namespace F2U
             statusZone.Add(errIcon);
             refs.ErrorIcon = errIcon;
 
-            var faultCount = new Label { name = "f2u-prop-fault-count", pickingMode = PickingMode.Ignore };
-            faultCount.AddToClassList("f2u-fault-count");
-            faultCount.style.display = DisplayStyle.None;
-            statusZone.Add(faultCount);
-            refs.FaultCount = faultCount;
 
             var bindIndicator = NativeUi.CreateBindIndicator("f2u-prop-bind");
             statusZone.Add(bindIndicator);
@@ -2676,10 +2443,6 @@ namespace F2U
                         listView.RefreshItems();
                         FieldSelected?.Invoke(currentNode, pr.field);
                     }
-                    else if (pr.kind == PropsRowKind.FaultItem && pr.leaf != null)
-                    {
-                        JumpToBinding(pr.field, pr.leaf);
-                    }
                 });
 
             return host;
@@ -2708,7 +2471,6 @@ namespace F2U
             refs.Primary.RemoveFromClassList("f2u-name");
             refs.Primary.RemoveFromClassList("f2u-name--excluded");
             refs.Primary.RemoveFromClassList("f2u-field-key");
-            refs.Primary.RemoveFromClassList("f2u-fault-line");
             refs.Primary.style.unityFontStyleAndWeight = FontStyle.Normal;
             refs.Primary.style.opacity = 1f;
             refs.Primary.style.color = StyleKeyword.Null;
@@ -2742,8 +2504,7 @@ namespace F2U
             refs.ErrorIcon.style.display = DisplayStyle.None;
             refs.ErrorIcon.tooltip = null;
             refs.ErrorIcon.pickingMode = PickingMode.Ignore;
-            refs.FaultCount.style.display = DisplayStyle.None;
-            NativeUi.SetBindIndicator(refs.BindIndicator, null, 0, null);
+            NativeUi.SetBindIndicator(refs.BindIndicator, null, null);
 
             refs.OnAddComponent = null;
             refs.OnRefClick = null;
@@ -2788,7 +2549,9 @@ namespace F2U
                         refs.ColorVal.style.display = DisplayStyle.Flex;
                         return;
                     }
-                    refs.TextVal.text = $"[{l.Count}]";
+                    var types = l.Select(p => p is double number ? number.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture) :
+                        NativeUi.OptionLabel(p.At("type").Str())).Where(t => !string.IsNullOrEmpty(t)).DefaultIfEmpty("Mixed");
+                    refs.TextVal.text = l.Count == 0 ? "None" : string.Join(", ", types);
                     refs.TextVal.style.display = DisplayStyle.Flex;
                     return;
                 case double d:
@@ -2796,8 +2559,7 @@ namespace F2U
                     refs.TextVal.style.display = DisplayStyle.Flex;
                     return;
                 default:
-                    var j = showRaw ? Json.Write(v) : "(object)";
-                    refs.TextVal.text = j.Length > 48 ? j.Substring(0, 48) + "…" : j;
+                    refs.TextVal.text = "Mixed";
                     refs.TextVal.style.display = DisplayStyle.Flex;
                     return;
             }
@@ -2819,9 +2581,7 @@ namespace F2U
                     string summaryTip;
                     if (item.compKind == "none")
                     {
-                        summaryTip = showRaw && !string.IsNullOrEmpty(item.compKey)
-                            ? $"Excluded from sync\n{item.compKey}"
-                            : "Excluded from sync";
+                        summaryTip = "Excluded from sync";
                         NativeUi.SetStatusPill(refs.StatusPill, "Excluded", "excl", summaryTip);
                         refs.Primary.text = "Excluded";
                         refs.Primary.AddToClassList("f2u-name");
@@ -2833,9 +2593,7 @@ namespace F2U
                     }
                     else if (item.compKind == "pass")
                     {
-                        summaryTip = showRaw && !string.IsNullOrEmpty(item.compKey)
-                            ? $"Pass-through (children keep layout)\n{item.compKey}"
-                            : "Pass-through";
+                        summaryTip = "Only the children will be generated";
                         NativeUi.SetStatusPill(refs.StatusPill, "Children only", "pass", summaryTip);
                         refs.Primary.text = "Pass-through";
                         refs.Primary.AddToClassList("f2u-name");
@@ -2857,11 +2615,6 @@ namespace F2U
                         refs.Primary.style.display = DisplayStyle.Flex;
 
                         summaryTip = !string.IsNullOrEmpty(compLabel) ? $"Mapped Prefab: {compLabel}" : "Mapped Prefab";
-                        if (showRaw)
-                        {
-                            if (!string.IsNullOrEmpty(item.compKey)) summaryTip += $"\n{item.compKey}";
-                            if (!string.IsNullOrEmpty(item.compUnity)) summaryTip += $"\n{item.compUnity}";
-                        }
 
                         if (!string.IsNullOrEmpty(item.compUnity))
                         {
@@ -2906,7 +2659,7 @@ namespace F2U
                     refs.Icon.image = t != null ? EditorGUIUtility.ObjectContent(null, t).image : null;
                     refs.Icon.style.display = DisplayStyle.Flex;
 
-                    refs.Primary.text = Apply.TypeName(r[2] as string);
+                    refs.Primary.text = ObjectNames.NicifyVariableName(Apply.TypeName(r[2] as string) ?? "Missing component");
                     refs.Primary.AddToClassList("f2u-name");
                     refs.Primary.style.display = DisplayStyle.Flex;
 
@@ -2915,8 +2668,7 @@ namespace F2U
                     var allRows = item.allCompRows;
                     refs.StatusZone.style.display = DisplayStyle.Flex;
                     var compBindTip = writable ? "Direct component rule" : "Inherited component rule";
-                    if (showRaw && r[0] is string rk && !string.IsNullOrEmpty(rk)) compBindTip += $"\n{rk}";
-                    NativeUi.SetBindIndicator(refs.BindIndicator, writable ? "direct" : "inherited", 1, compBindTip);
+                    NativeUi.SetBindIndicator(refs.BindIndicator, writable ? "direct" : "inherited", compBindTip);
                     if (writable)
                     {
                         NativeUi.UpdateHoverIconBtn(refs.UnbindBtn, EditorIconKind.Remove, "Remove Component", visible: true);
@@ -2957,18 +2709,13 @@ namespace F2U
                     {
                         host.style.paddingLeft = 8f;
                     }
-                    if (isInherited) host.style.opacity = 0.62f;
+                    if (isInherited) host.style.opacity = 0.85f;
 
-                    var fieldTitle = f.label ?? f.path;
+                    var fieldTitle = FieldName(f);
                     var stateDesc = isInherited ? "Inherited" : isOverride ? "Overridden" : null;
                     var tip = string.IsNullOrEmpty(stateDesc) ? fieldTitle : $"{fieldTitle} ({stateDesc})";
-                    if (!string.IsNullOrEmpty(f.displayValue))
-                        tip += $"\nValue: {f.displayValue}";
-                    if (showRaw || f.path.StartsWith("componentProperties.", StringComparison.Ordinal))
-                    {
-                        tip += $"\nPath: {f.path}" + (string.IsNullOrEmpty(f.overrideSource) ? "" : $" ({f.overrideSource})");
-                        if (showRaw && f.value != null) tip += $"\nRaw: {f.value}";
-                    }
+                    var value = FieldValue(f);
+                    if (value is string full && full.Length > 48) tip += "\n" + full;
                     tip += "\nDrag to a Unity property or select this field, then click Bind in the Inspector.";
                     refs.Primary.text = fieldTitle;
                     refs.Primary.tooltip = tip;
@@ -2976,57 +2723,9 @@ namespace F2U
                     if (isOverride) refs.Primary.style.unityFontStyleAndWeight = FontStyle.Bold;
                     refs.Primary.style.display = DisplayStyle.Flex;
 
-                    BindValueBox(refs, string.IsNullOrEmpty(f.displayValue) ? f.value : f.displayValue);
+                    BindValueBox(refs, value);
                     ApplyFieldBindings(currentNode, f, refs, currentIsWritableRow);
                     host.tooltip = tip;
-                    break;
-                }
-                case PropsRowKind.FaultItem:
-                {
-                    host.style.paddingLeft = 14f;
-                    refs.Primary.text = item.text;
-                    refs.Primary.tooltip = item.text;
-                    refs.Primary.AddToClassList("f2u-fault-line");
-                    refs.Primary.style.display = DisplayStyle.Flex;
-                    host.tooltip = item.text;
-
-                    if (item.leaf != null)
-                    {
-                        NativeUi.UpdateHoverIconBtn(refs.JumpBtn, EditorIconKind.Jump, "Jump to Binding", visible: true);
-                        refs.OnJump = () => JumpToBinding(item.field, item.leaf);
-                        refs.HasHoverActions = true;
-
-                        var decl = item.leaf.declared ?? item.leaf.pair;
-                        if (decl != null && currentIsWritableRow != null && currentIsWritableRow(decl))
-                        {
-                            NativeUi.UpdateHoverIconBtn(refs.UnbindBtn, EditorIconKind.Unpair, "Unbind", visible: true);
-                            refs.OnUnbind = () => UnpairRequested?.Invoke(currentNode, decl);
-                        }
-                    }
-                    break;
-                }
-                case PropsRowKind.SuppressedItem:
-                {
-                    host.style.paddingLeft = 14f;
-                    host.style.opacity = 0.72f;
-                    refs.Primary.text = item.text;
-                    refs.Primary.AddToClassList("f2u-name");
-                    refs.Primary.style.display = DisplayStyle.Flex;
-                    if (!string.IsNullOrEmpty(item.subtext))
-                    {
-                        refs.ValueBox.style.display = DisplayStyle.Flex;
-                        refs.Spacer.style.display = DisplayStyle.None;
-                        refs.NullVal.style.display = DisplayStyle.None;
-                        refs.BoolVal.style.display = DisplayStyle.None;
-                        refs.ColorVal.style.display = DisplayStyle.None;
-                        refs.TextVal.text = "— " + item.subtext;
-                        refs.TextVal.style.display = DisplayStyle.Flex;
-                    }
-                    var copyText = string.IsNullOrEmpty(item.subtext) ? item.text : item.text + " — " + item.subtext;
-                    NativeUi.UpdateHoverIconBtn(refs.ActionBtn, EditorIconKind.Copy, "Copy", visible: true);
-                    refs.OnAction = () => EditorGUIUtility.systemCopyBuffer = copyText;
-                    refs.HasHoverActions = true;
-                    host.tooltip = string.IsNullOrEmpty(item.subtext) ? item.text : item.text + "\n" + item.subtext;
                     break;
                 }
                 case PropsRowKind.RefItem:
@@ -3041,7 +2740,6 @@ namespace F2U
                     {
                         var assetKind = f.path == "fontName" ? "Font" : "Sprite";
                         var pickTip = string.IsNullOrEmpty(item.refLabel) ? $"Pick Unity {assetKind}…" : $"Pick {assetKind} for {item.refLabel}";
-                        if (showRaw && !string.IsNullOrEmpty(refKey)) pickTip += $"\n{refKey}";
                         refs.RefBtn.tooltip = pickTip;
                         refs.RefIcon.image = EditorGUIUtility.IconContent("Search Icon").image;
                         refs.RefLabel.text = string.IsNullOrEmpty(item.refLabel) ? $"Pick {assetKind}…" : $"Pick {assetKind}: {item.refLabel}";
@@ -3053,7 +2751,6 @@ namespace F2U
 
                         var rr = item.refRow;
                         var gid = rr[2] as string;
-                        var assetName = NativeUi.UnityTargetLabel(gid);
                         var assetObj = Apply.Resolve(gid);
                         var assetPath = assetObj != null ? AssetDatabase.GetAssetPath(assetObj) : null;
                         if (assetObj != null)
@@ -3064,31 +2761,19 @@ namespace F2U
                             refs.RefIcon.style.display = DisplayStyle.Flex;
                             refs.RefIcon.image = objIcon;
                             var exception = rr[0] is string binding && binding.StartsWith("ref:", StringComparison.Ordinal);
-                            var caption = font ? assetObj.name : $"{assetName} ({assetObj.GetType().Name})";
-                            refs.RefLabel.text = exception ? caption + " (layer)" : caption;
+                            refs.RefLabel.text = exception ? assetObj.name + " (layer)" : assetObj.name;
                             refs.RefLabel.AddToClassList("f2u-name");
-                            var refTip = string.IsNullOrEmpty(assetPath)
-                                ? $"{assetName} ({assetObj.GetType().Name})"
-                                : $"{assetName} ({assetObj.GetType().Name})\n{assetPath}";
-                            if (showRaw && !string.IsNullOrEmpty(refKey)) refTip += $"\n{refKey}";
+                            var refTip = assetObj.name;
                             refs.RefBtn.tooltip = font ? (currentIsWritableRow?.Invoke(rr) == true ? "Change font" : "Inherited font") + "\n" + refTip : refTip;
                         }
                         else
                         {
                             refs.RefIcon.style.display = DisplayStyle.None;
                             refs.RefErrIcon.style.display = DisplayStyle.Flex;
-                            refs.RefLabel.text = string.IsNullOrEmpty(assetName) || assetName == gid ? "Missing asset" : $"{assetName} (Missing asset)";
+                            refs.RefLabel.text = "Missing asset";
                             refs.RefLabel.AddToClassList("f2u-name");
                             refs.RefLabel.AddToClassList("f2u-error-text");
-                            var missTip = string.IsNullOrEmpty(assetName) || assetName == gid
-                                ? "Missing Unity asset"
-                                : $"Missing Unity asset: {assetName}";
-                            if (showRaw)
-                            {
-                                if (!string.IsNullOrEmpty(gid)) missTip += $"\n{gid}";
-                                if (!string.IsNullOrEmpty(refKey)) missTip += $"\n{refKey}";
-                            }
-                            refs.RefBtn.tooltip = missTip;
+                            refs.RefBtn.tooltip = "Choose a replacement asset";
                         }
 
                         var writable = currentIsWritableRow != null && currentIsWritableRow(rr);
@@ -3097,8 +2782,7 @@ namespace F2U
                         var refBindTip = string.IsNullOrEmpty(item.refLabel)
                             ? (writable ? "Direct asset binding" : "Inherited asset binding")
                             : $"{item.refLabel} ({(writable ? "direct" : "inherited")})";
-                        if (showRaw && !string.IsNullOrEmpty(refKey)) refBindTip += $"\n{refKey}";
-                        NativeUi.SetBindIndicator(refs.BindIndicator, writable ? "direct" : "inherited", 1, refBindTip);
+                        NativeUi.SetBindIndicator(refs.BindIndicator, writable ? "direct" : "inherited", refBindTip);
 
                         NativeUi.UpdateHoverIconBtn(refs.PingBtn, EditorIconKind.Ping, "Ping Asset", visible: true, enabled: assetObj != null);
                         refs.OnPing = () => PingAssetRequested?.Invoke(gid);
@@ -3114,25 +2798,6 @@ namespace F2U
                         }
                         refs.HasHoverActions = true;
                     }
-                    break;
-                }
-                case PropsRowKind.ComponentPropItem:
-                {
-                    host.style.paddingLeft = 10f;
-                    refs.Primary.text = item.text;
-                    refs.Primary.AddToClassList("f2u-field-key");
-                    refs.Primary.style.display = DisplayStyle.Flex;
-                    refs.ValueBox.style.display = DisplayStyle.Flex;
-                    refs.Spacer.style.display = DisplayStyle.None;
-                    refs.NullVal.style.display = DisplayStyle.None;
-                    refs.BoolVal.style.display = DisplayStyle.None;
-                    refs.ColorVal.style.display = DisplayStyle.None;
-                    refs.TextVal.text = item.subtext;
-                    refs.TextVal.style.display = DisplayStyle.Flex;
-                    NativeUi.UpdateHoverIconBtn(refs.ActionBtn, EditorIconKind.Copy, "Copy", visible: true);
-                    refs.OnAction = () => EditorGUIUtility.systemCopyBuffer = item.text + " = " + item.subtext;
-                    refs.HasHoverActions = true;
-                    host.tooltip = item.text + ": " + item.subtext;
                     break;
                 }
             }
@@ -3154,46 +2819,46 @@ namespace F2U
         {
             if (f.pairs == null || f.pairs.Count == 0)
             {
-                NativeUi.SetBindIndicator(refs.BindIndicator, null, 0, null);
+                NativeUi.SetBindIndicator(refs.BindIndicator, null, null);
                 return;
             }
             var faultMsgs = new List<string>();
             var entries = new List<(Leaf leaf, string label, bool writable)>();
             foreach (var l in VisiblePairs(f))
             {
-                if (Land.VisibleFault(l) && !IsTemplateDomainFault(l))
-                    faultMsgs.Add($"{NativeUi.UnityTargetLabel(l.Unity)}.{l.Property} — {l.resolution?.detail}");
                 var declared = l.declared ?? l.pair;
                 var writable = declared != null && isWritableRow != null && isWritableRow(declared);
                 var targetName = NativeUi.UnityTargetLabel(l.Unity);
-                var label = string.IsNullOrEmpty(l.Property) ? targetName : targetName + "." + l.Property;
+                var label = string.IsNullOrEmpty(l.Property) ? targetName : targetName + " / " + NativeUi.PropertyName(l.Property);
+                if (Land.VisibleFault(l) && !IsTemplateDomainFault(l))
+                {
+                    var reason = l.resolution.fault == LeafFault.DeadTarget ? "Choose another Unity target" :
+                        l.resolution.fault == LeafFault.NoPath ? "Choose another property" :
+                        l.resolution.fault == LeafFault.Domain ? "Check the target and scope" : "Check the source value and property";
+                    faultMsgs.Add(label + "\n" + reason);
+                }
                 entries.Add((l, label, writable));
             }
             if (entries.Count == 0)
             {
-                NativeUi.SetBindIndicator(refs.BindIndicator, null, 0, null);
+                NativeUi.SetBindIndicator(refs.BindIndicator, null, null);
                 return;
             }
 
-            var writableEntries = entries.Where(x => x.writable).ToList();
-            var tip = string.Join("\n", entries.Select(x => string.IsNullOrEmpty(x.leaf.contributors)
-                ? x.label
-                : $"{x.label}\nShared {(x.leaf.clear ? "clear" : "write")} from {x.leaf.contributors}"));
+            var seen = new HashSet<RowKey>();
+            var writableEntries = entries.Where(e => e.writable && RowKey.TryFrom(e.leaf.declared ?? e.leaf.pair, out var key)
+                && seen.Add(key)).ToList();
+            var tip = string.Join("\n", entries.Select(e => e.writable ? e.label : e.label + " (read-only)").Distinct());
             var bindState = writableEntries.Count > 0 ? "direct" : "inherited";
 
             refs.StatusZone.style.display = DisplayStyle.Flex;
-            NativeUi.SetBindIndicator(refs.BindIndicator, bindState, entries.Count, tip);
+            NativeUi.SetBindIndicator(refs.BindIndicator, bindState, tip);
 
             if (faultMsgs.Count > 0)
             {
                 refs.ErrorIcon.tooltip = string.Join("\n", faultMsgs);
                 refs.ErrorIcon.pickingMode = PickingMode.Position;
                 refs.ErrorIcon.style.display = DisplayStyle.Flex;
-                if (faultMsgs.Count > 1)
-                {
-                    refs.FaultCount.text = $"×{faultMsgs.Count}";
-                    refs.FaultCount.style.display = DisplayStyle.Flex;
-                }
             }
 
             refs.HasHoverActions = true;

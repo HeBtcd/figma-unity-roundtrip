@@ -100,31 +100,20 @@ namespace F2U
             var written = w.WrittenOverridesAt(file);
             var originals = new Dictionary<string, string>();
             string content;
-            try
+            foreach (var asset in changed)
             {
-                foreach (var asset in changed)
-                {
-                    var path = asset.Key;
-                    if (string.IsNullOrEmpty(path) || !path.StartsWith(RoundtripSettings.Generated.TrimEnd('/') + "/", StringComparison.Ordinal)
-                        || !path.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase))
-                        throw new InvalidOperationException("Refusing structural sync outside generated assets: " + path);
-                    var stage = UnityEditor.SceneManagement.PrefabStageUtility.GetCurrentPrefabStage();
-                    if (stage != null && stage.assetPath == path && stage.scene.isDirty)
-                        throw new InvalidOperationException("Save unsaved prefab changes first: " + path);
-                    var before = File.ReadAllText(path);
-                    ReconcileStructures(path, asset, previous, table, rows, written, () => originals.Add(path, before), answer);
-                }
-                content = Workspace.RecordsText(rows, written, table);
+                var path = asset.Key;
+                if (string.IsNullOrEmpty(path) || !path.StartsWith(RoundtripSettings.Generated.TrimEnd('/') + "/", StringComparison.Ordinal)
+                    || !path.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("Refusing structural sync outside generated assets: " + path);
+                var stage = UnityEditor.SceneManagement.PrefabStageUtility.GetCurrentPrefabStage();
+                if (stage != null && stage.assetPath == path && stage.scene.isDirty)
+                    throw new InvalidOperationException("Save unsaved prefab changes first: " + path);
+                w.Writes?.Track(path);
+                var before = File.ReadAllText(path);
+                ReconcileStructures(path, asset, previous, table, rows, written, () => originals.Add(path, before), answer);
             }
-            catch
-            {
-                foreach (var item in originals)
-                {
-                    File.WriteAllText(item.Key, item.Value);
-                    AssetDatabase.ImportAsset(item.Key, ImportAssetOptions.ForceUpdate);
-                }
-                throw;
-            }
+            content = Workspace.RecordsText(rows, written, table);
             const string label = "Figma Unity Roundtrip Sync";
             foreach (var item in originals) w.Change(label, item.Key, File.ReadAllText(item.Key), before: item.Value);
             w.WriteRecordsAtomic(file, content, true, label);

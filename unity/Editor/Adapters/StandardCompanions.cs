@@ -5,6 +5,7 @@ using System.Linq;
 using System.Reflection;
 using System.Text;
 using UnityEditor;
+using static F2U.TextRules;
 using UnityEngine;
 using Object = UnityEngine.Object;
 
@@ -26,8 +27,17 @@ namespace F2U
         }
     }
 
-    sealed class TmpCompanion : IRoundtripCompanion, IRoundtripLockReasonProvider
+    sealed class TmpCompanion : IRoundtripCompanion, IRoundtripLockReasonProvider, IRoundtripBindingProvider
     {
+        public IEnumerable<RoundtripBinding> Bindings
+        {
+            get
+            {
+                yield return new RoundtripBinding("f4688fdb7df04437aeb418b961361dc5","fontSize",ReadSize,
+                    "m_fontSize","m_fontSizeBase");
+            }
+        }
+
         // A SerializedProperty write bypasses TMP's font setter. Carry only
         // the prior font's default atlas material along to the new font.
         // Never claim a custom preset or create a new instance override.
@@ -59,21 +69,6 @@ namespace F2U
             return material;
         }
 
-        static readonly Dictionary<string, string> HAlign = new Dictionary<string, string>
-        {
-            ["LEFT"] = "Left",
-            ["CENTER"] = "Center",
-            ["RIGHT"] = "Right",
-            ["JUSTIFIED"] = "Justified",
-        };
-
-        static readonly Dictionary<string, string> VAlign = new Dictionary<string, string>
-        {
-            ["TOP"] = "Top",
-            ["CENTER"] = "Middle",
-            ["BOTTOM"] = "Bottom",
-        };
-
         public bool AppliesTo(Object target) =>
             target != null && target.GetType().Name.StartsWith("TextMeshPro", StringComparison.Ordinal);
 
@@ -81,6 +76,9 @@ namespace F2U
         {
             switch (propertyPath)
             {
+                case "m_fontSize":
+                case "m_fontSizeBase":
+                    return figmaKind=="px.font" && prop.propertyType==SerializedPropertyType.Float;
                 case "m_text":
                     return figmaKind == "string" || figmaKind == "text.figma";
                 case "m_fontColor":
@@ -101,6 +99,15 @@ namespace F2U
             reason = null;
             switch (propertyPath)
             {
+                case "m_fontSize":
+                case "m_fontSizeBase":
+                    if (figmaKind!="px.font" || !(figmaValue is double size) || !(size>0) || size>float.MaxValue)
+                    {
+                        reason="figma";
+                        return false;
+                    }
+                    prop.floatValue=(float)size;
+                    return true;
                 case "m_text":
                 {
                     if (figmaKind != "string" && figmaKind != "text.figma") return false;

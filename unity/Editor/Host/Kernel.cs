@@ -75,9 +75,6 @@ namespace F2U
         public static string ProjectRoot => Path.GetDirectoryName(UnityEngine.Application.dataPath).Replace('\\', '/');
         public static string WorkDirectory => ProjectRoot + "/Library/Roundtrip";
 
-        public static string RenderScript =>
-            Path.GetFullPath(Path.Combine(PackageRoot(), "..", "render", "figma-render.mjs")).Replace('\\', '/');
-
         public static string Cli
         {
             get
@@ -92,8 +89,8 @@ namespace F2U
 
         static string PackageRoot([System.Runtime.CompilerServices.CallerFilePath] string source = "")
         {
-            var editor = Path.GetDirectoryName(source);
-            if (!string.IsNullOrEmpty(editor) && File.Exists(Path.Combine(editor, "Kernel.cs"))) return Path.GetDirectoryName(editor);
+            var host = Path.GetDirectoryName(source);
+            if (!string.IsNullOrEmpty(host) && File.Exists(source)) return Path.GetDirectoryName(Path.GetDirectoryName(host));
             var package = UnityEditor.PackageManager.PackageInfo.FindForAssembly(typeof(Kernel).Assembly);
             return package != null ? package.resolvedPath : ProjectRoot;
         }
@@ -136,37 +133,18 @@ namespace F2U
             }
         }
 
-        public static Dictionary<string, object> Request(Workspace workspace)
-        {
-            return new Dictionary<string, object>
-            {
-                ["project"] = ProjectRoot,
-                ["work"] = WorkDirectory,
-                ["packages"] = new List<object> { PackageRootPath },
-                ["generated"] = RoundtripSettings.Generated,
-                [WorkspaceSyncMarker] = true,
-            };
-        }
+        public static Dictionary<string, object> Request(Workspace workspace) =>
+            new Dictionary<string, object> { [WorkspaceSyncMarker] = true };
 
         static Dictionary<string, object> BuildDidChangePayload(Workspace workspace, long epoch, bool refresh, List<string> invalidatedPaths)
         {
-            workspace.KernelRequests(out var pairs, out var records, out var made, out var writtenOverrides, out var generatedComponents, out var prefabSlots);
-            var msg = new Dictionary<string, object>
-            {
-                ["command"] = "workspace/didChange",
-                ["epoch"] = (double)epoch,
-                ["project"] = ProjectRoot,
-                ["work"] = WorkDirectory,
-                ["packages"] = new List<object> { PackageRootPath },
-                ["generated"] = RoundtripSettings.Generated,
-                ["docs"] = workspace.KernelDocs(),
-                ["pairs"] = pairs,
-                ["generatedComponents"] = generatedComponents,
-                ["prefabSlots"] = prefabSlots,
-                ["records"] = records,
-                ["made"] = made,
-                ["writtenOverrides"] = writtenOverrides,
-            };
+            var msg = workspace.KernelSnapshot();
+            msg["command"] = "workspace/didChange";
+            msg["epoch"] = (double)epoch;
+            msg["project"] = ProjectRoot;
+            msg["work"] = WorkDirectory;
+            msg["packages"] = new List<object> { PackageRootPath };
+            msg["generated"] = RoundtripSettings.Generated;
             if (refresh) msg["refresh"] = true;
             if (invalidatedPaths != null && invalidatedPaths.Count > 0)
                 msg["invalidatedPaths"] = invalidatedPaths.Cast<object>().ToList();

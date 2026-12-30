@@ -117,12 +117,6 @@ namespace F2U
         public TreeNode SelectedNode =>
             !string.IsNullOrEmpty(SelectedNodeId) && ById.TryGetValue(SelectedNodeId, out var n) ? n : null;
 
-        public bool CanGenerate =>
-            SelectedNode != null && string.IsNullOrEmpty(SelectedNode.unity) && SelectedNode.state != "paired" && SelectedNode.skip == null && SelectedNode.pass == null;
-
-        public PagerEntry CurrentPagerItem =>
-            PagerIndex >= 0 && PagerIndex < PagerItems.Count ? PagerItems[PagerIndex] : null;
-
         public TreeNode FindNode(string id) =>
             !string.IsNullOrEmpty(id) && ById.TryGetValue(id, out var n) ? n : null;
 

@@ -73,9 +73,9 @@ namespace F2U
             public string[] EnumNames;
             public string SearchText;
             public string LockReason;
+            public VisualElement LockIcon;
             public string RowKey;
             public bool IsBound;
-            public bool IsOverride;
             public bool HasHoverAction;
             public List<InspectorMark> Marks;
             public List<InspectorMark> WritableMarks;
@@ -84,10 +84,7 @@ namespace F2U
         sealed class ComponentBoxInfo
         {
             public Foldout Box;
-            public string BaseTitle;
             public readonly List<CachedPropRow> Rows = new List<CachedPropRow>();
-            public int BoundCount;
-            public int OverrideCount;
         }
 
         readonly List<PagerBinding> pagerItems = new List<PagerBinding>();
@@ -112,6 +109,7 @@ namespace F2U
         string pendingFocusGid;
         string pendingFocusProp;
         string hoveredPropKey;
+
 
         TreeNode activeFigmaNode;
         IReadOnlyList<Field> activeFields;
@@ -409,15 +407,6 @@ namespace F2U
                 var identity = ResolveIdentity(o, gidResolver);
                 if (!string.IsNullOrEmpty(identity)) objByIdentity[identity] = o;
 
-                var compLocks = new Dictionary<string, string>(StringComparer.Ordinal);
-                foreach (var (lockedProp, reason) in RoundtripCompanions.CollectLocksWithReason(o))
-                {
-                    if (!string.IsNullOrEmpty(lockedProp) && !compLocks.ContainsKey(lockedProp))
-                        compLocks[lockedProp] = string.IsNullOrEmpty(reason) ? "Driven by Unity component" : reason;
-                }
-                if (!string.IsNullOrEmpty(identity) && compLocks.Count > 0)
-                    locksByIdentity[identity] = compLocks;
-
                 string title;
                 string viewKey;
                 if (o is GameObject objGo)
@@ -446,8 +435,7 @@ namespace F2U
                 var box = new Foldout { text = title, viewDataKey = viewKey };
                 box.AddToClassList("f2u-component");
                 box.userData = identity;
-                var compInfo = new ComponentBoxInfo { Box = box, BaseTitle = title };
-                box.RegisterValueChangedCallback(_ => UpdateFoldoutHeader(compInfo));
+                var compInfo = new ComponentBoxInfo { Box = box };
 
                 var so = new SerializedObject(o);
                 activeSerializedObjects.Add(so);
@@ -456,7 +444,7 @@ namespace F2U
                 {
                     var found = so.FindProperty(name);
                     if (found == null || Plumbing.Contains(name)) continue;
-                    box.Add(BuildPropertyRow(found, identity, compLocks, compInfo));
+                    box.Add(BuildPropertyRow(found, identity, compInfo));
                     hoisted.Add(name);
                 }
                 var it = so.GetIterator();
@@ -465,13 +453,12 @@ namespace F2U
                     do
                     {
                         if (Plumbing.Contains(it.name) || hoisted.Contains(it.name)) continue;
-                        box.Add(BuildPropertyRow(it.Copy(), identity, compLocks, compInfo));
+                        box.Add(BuildPropertyRow(it.Copy(), identity, compInfo));
                     }
                     while (it.NextVisible(false));
                 }
                 box.Bind(so);
                 componentBoxes.Add(compInfo);
-                UpdateFoldoutHeader(compInfo);
                 scroll.Add(box);
             }
 
@@ -490,6 +477,7 @@ namespace F2U
         {
             var ws = Workspace.instance;
 
+            RefreshLocks();
             Dictionary<string, List<InspectorMark>> byTarget = null;
             if (marks != null && marks.Count > 0)
             {
@@ -514,7 +502,6 @@ namespace F2U
                 var id = cr.Identity;
                 var path = cr.BindingPath;
 
-                cr.IsOverride = false;
                 if (cr.OvBadge != null && !string.IsNullOrEmpty(id))
                 {
                     var isWritten = ws != null && ws.HasWrittenOverride(id, path);
@@ -541,7 +528,6 @@ namespace F2U
                         }
                     }
 
-                    cr.IsOverride = isWritten || isPrefabOv;
                     if (isWritten)
                     {
                         cr.OvBadge.style.visibility = Visibility.Visible;
@@ -579,6 +565,7 @@ namespace F2U
                     }
                 }
 
+                UpdateLock(cr);
                 cr.Marks = mine;
                 cr.WritableMarks = mine != null && mine.Count > 0
                     ? mine.Where(m => isWritableRow != null && isWritableRow(m.declared)).ToList()
@@ -587,31 +574,16 @@ namespace F2U
 
                 if (cr.IsBound)
                 {
-                    var tip = string.Join("\n", mine.Select(m => m.tooltip));
                     var state = cr.WritableMarks.Count > 0 ? "direct" : "inherited";
-                    NativeUi.SetBindIndicator(cr.BindSlot, state, mine.Count, tip);
+                    var tip = string.Join("\n", mine.Select(m => m.tooltip));
+                    NativeUi.SetBindIndicator(cr.BindSlot, state, tip);
                 }
                 else
                 {
-                    NativeUi.SetBindIndicator(cr.BindSlot, null, 0, null);
+                    NativeUi.SetBindIndicator(cr.BindSlot, null, null);
                 }
 
                 UpdateRowHoverActions(cr, isWritableRow);
-            }
-
-            for (var i = 0; i < componentBoxes.Count; i++)
-            {
-                var comp = componentBoxes[i];
-                var boundCount = 0;
-                var ovCount = 0;
-                for (var j = 0; j < comp.Rows.Count; j++)
-                {
-                    if (comp.Rows[j].IsBound) boundCount++;
-                    if (comp.Rows[j].IsOverride) ovCount++;
-                }
-                comp.BoundCount = boundCount;
-                comp.OverrideCount = ovCount;
-                UpdateFoldoutHeader(comp);
             }
 
             ApplyPropertyFilter();
@@ -660,12 +632,14 @@ namespace F2U
             if (!CanBindRow(row) || activeFields == null) return;
             var node = activeFigmaNode;
             using var property = row.Owner.FindProperty(row.BindingPath);
-            var sources = activeFields.Where(f => !FigmaPropsPane.IsRawField(f, activeFields)
+            var sources = activeFields.Where(f => FigmaPropsPane.IsVisibleField(f, activeFields)
                 && Land.AcceptsProperty(f.kind, row.Owner.targetObject, row.BindingPath, property) == true)
                 .OrderBy(f => f.sectionOrder).ToList();
             foreach (var source in sources)
             {
-                var label = sources.Count(f => f.label == source.label) > 1 ? source.path : source.label;
+                var label = FigmaPropsPane.FieldName(source);
+                var peers = sources.Where(f => FigmaPropsPane.FieldName(f) == label).ToList();
+                if (peers.Count > 1) label += " (" + (peers.IndexOf(source) + 1) + ")";
                 var item = $"Bind from {NativeUi.SafeMenuText(node.name)}/{NativeUi.SafeMenuText(label)}";
                 menu.AppendAction(item, _ =>
                 {
@@ -673,6 +647,12 @@ namespace F2U
                         SourceFieldRequested?.Invoke(node, source, row.Identity, row.BindingPath);
                 });
             }
+        }
+
+        string BindCaption(CachedPropRow row)
+        {
+            var source = activeFields?.FirstOrDefault(f => f.path == activeFigmaFieldPath);
+            return $"Bind '{FigmaPropsPane.FieldName(source)}' → {NativeUi.PropertyName(row.BindingPath)}";
         }
 
         bool CanBindRow(CachedPropRow cr) =>
@@ -693,7 +673,7 @@ namespace F2U
                 var capturedId = cr.Identity;
                 var capturedPath = cr.BindingPath;
                 ReplaceClick(cr.BindBtn, () => QuickBindRequested?.Invoke(capturedId, capturedPath));
-                NativeUi.UpdateHoverIconBtn(cr.BindBtn, EditorIconKind.Pair, $"Bind '{activeFigmaFieldPath}' → {cr.BindingPath}", visible: true);
+                NativeUi.UpdateHoverIconBtn(cr.BindBtn, EditorIconKind.Pair, BindCaption(cr), visible: true);
             }
             else
             {
@@ -714,7 +694,7 @@ namespace F2U
                 });
                 cr.ConstBtn.style.display = DisplayStyle.Flex;
                 cr.ConstBtn.SetEnabled(true);
-                cr.ConstBtn.tooltip = cr.PropertyType == SerializedPropertyType.Color ? "Bind constant opacity" : $"Bind constant value → {cr.BindingPath}";
+                cr.ConstBtn.tooltip = cr.PropertyType == SerializedPropertyType.Color ? "Bind constant opacity" : $"Bind constant value → {NativeUi.PropertyName(cr.BindingPath)}";
             }
             else
             {
@@ -813,26 +793,6 @@ namespace F2U
             UpdateRowBindAction(cr);
         }
 
-        static void UpdateFoldoutHeader(ComponentBoxInfo comp)
-        {
-            if (comp?.Box == null) return;
-            var hasStats = comp.BoundCount > 0 || comp.OverrideCount > 0;
-            if (!comp.Box.value && hasStats)
-            {
-                var parts = new List<string>(2);
-                if (comp.BoundCount > 0) parts.Add($"{comp.BoundCount} bound");
-                if (comp.OverrideCount > 0) parts.Add($"{comp.OverrideCount} ov");
-                comp.Box.text = $"{comp.BaseTitle} ({string.Join(", ", parts)})";
-            }
-            else
-            {
-                comp.Box.text = comp.BaseTitle;
-            }
-            comp.Box.tooltip = hasStats
-                ? $"{comp.BaseTitle} — {comp.BoundCount} bound, {comp.OverrideCount} override(s)"
-                : comp.BaseTitle;
-        }
-
         void ApplyPropertyFilter()
         {
             if (currentTarget == null)
@@ -920,7 +880,10 @@ namespace F2U
             if (foldout != null && !foldout.value) foldout.value = true;
             row.AddToClassList("f2u-row--selected");
             focusedRow = row;
-            scroll.schedule.Execute(() => scroll.ScrollTo(row));
+            scroll.schedule.Execute(() =>
+            {
+                if (focusedRow == row && scroll.contentContainer.Contains(row)) scroll.ScrollTo(row);
+            });
         }
 
         void ClearFocusHighlight()
@@ -929,17 +892,48 @@ namespace F2U
             focusedRow = null;
         }
 
-        static string FindLockReason(Dictionary<string, string> locks, string propPath)
+        void RefreshLocks()
         {
-            if (locks == null || locks.Count == 0 || string.IsNullOrEmpty(propPath)) return null;
-            if (locks.TryGetValue(propPath, out var direct)) return direct;
-            foreach (var kv in locks)
-                if (propPath.StartsWith(kv.Key + ".", StringComparison.Ordinal))
-                    return kv.Value;
-            return null;
+            locksByIdentity.Clear();
+            foreach (var entry in objByIdentity)
+            {
+                if (!entry.Value) continue;
+                var compLocks = new Dictionary<string, string>(StringComparer.Ordinal);
+                foreach (var (lockedProp, reason) in RoundtripCompanions.CollectLocksWithReason(entry.Value, fallback: "Unity component"))
+                {
+                    if (!string.IsNullOrEmpty(lockedProp) && !compLocks.ContainsKey(lockedProp))
+                        compLocks[lockedProp] = string.IsNullOrEmpty(reason) ? "a Unity component" : reason;
+                }
+                if (compLocks.Count > 0)
+                    locksByIdentity[entry.Key] = compLocks;
+            }
         }
 
-        VisualElement BuildPropertyRow(SerializedProperty prop, string identity, Dictionary<string, string> compLocks, ComponentBoxInfo compInfo)
+        void UpdateLock(CachedPropRow row)
+        {
+            var reason = GetLockReason(row.Identity, row.BindingPath);
+            if (row.LockReason == reason) return;
+            row.LockReason = reason;
+            if (string.IsNullOrEmpty(reason))
+            {
+                row.Row.tooltip = null;
+                row.LockIcon?.RemoveFromHierarchy();
+                row.LockIcon = null;
+                return;
+            }
+            if (row.LockIcon == null)
+            {
+                var icon = EditorIcons.Create(EditorIconKind.Lock, Mathf.Max(11f, Mathf.Round(NativeUi.IconSize * 0.85f)));
+                icon.pickingMode = PickingMode.Position;
+                icon.style.opacity = 0.8f;
+                icon.style.marginRight = 2f;
+                row.Row.Insert(row.Row.IndexOf(row.HoverStrip), icon);
+                row.LockIcon = icon;
+            }
+            row.Row.tooltip = row.LockIcon.tooltip = "Driven by: " + reason;
+        }
+
+        VisualElement BuildPropertyRow(SerializedProperty prop, string identity, ComponentBoxInfo compInfo)
         {
             var propPath = prop.propertyPath;
             var row = new VisualElement { name = "f2u-prop-" + propPath };
@@ -956,22 +950,10 @@ namespace F2U
             row.Add(pf);
             cachedPropertyFields.Add(pf);
 
-            var lockReason = FindLockReason(compLocks, propPath);
-            if (!string.IsNullOrEmpty(lockReason))
-            {
-                var lockIcon = EditorIcons.Create(EditorIconKind.Lock, Mathf.Max(11f, Mathf.Round(NativeUi.IconSize * 0.85f)));
-                lockIcon.pickingMode = PickingMode.Position;
-                lockIcon.tooltip = "Driven by: " + lockReason;
-                lockIcon.style.opacity = 0.8f;
-                lockIcon.style.marginRight = 2f;
-                row.Add(lockIcon);
-                row.tooltip = "Driven by: " + lockReason;
-            }
-
             var hoverStrip = NativeUi.CreateHoverStrip();
             var jumpBtn = NativeUi.CreateHoverIconBtn(EditorIconKind.Jump, "f2u-prop-jump", "Jump to Figma", null);
             var bindBtn = NativeUi.CreateHoverIconBtn(EditorIconKind.Pair, "f2u-prop-bind", "Bind", null);
-            var constBtn = new Button { name = "f2u-prop-const", text = "=", tooltip = "Bind Constant (=true / =false / ...)" };
+            var constBtn = new Button { name = "f2u-prop-const", text = "=", tooltip = "Bind a constant value" };
             constBtn.AddToClassList("f2u-icon-btn");
             constBtn.style.unityFontStyleAndWeight = FontStyle.Bold;
             constBtn.style.fontSize = 11f;
@@ -1006,7 +988,6 @@ namespace F2U
                 PropertyType = prop.propertyType,
                 EnumNames = prop.propertyType == SerializedPropertyType.Enum ? prop.enumNames : null,
                 SearchText = $"{prop.displayName} {propPath}",
-                LockReason = lockReason,
                 RowKey = rowKey,
             };
             cachedPropRows.Add(cachedRow);
@@ -1016,7 +997,7 @@ namespace F2U
             {
                 if (CanQuickBindRow(cachedRow))
                 {
-                    evt.menu.AppendAction($"Bind '{NativeUi.SafeMenuText(activeFigmaFieldPath)}' → {cachedRow.BindingPath}",
+                    evt.menu.AppendAction(NativeUi.SafeMenuText(BindCaption(cachedRow)),
                         _ => QuickBindRequested?.Invoke(cachedRow.Identity, cachedRow.BindingPath));
                 }
                 AppendSources(evt.menu, cachedRow);
@@ -1128,16 +1109,13 @@ namespace F2U
             }
             propIcon.image = tex;
             propIcon.style.display = tex != null ? DisplayStyle.Flex : DisplayStyle.None;
-            propLabel.text = cur.displayTitle ?? cur.propertyPath ?? "";
-            var row = cur.leaf.declared ?? cur.leaf.pair;
-            var source = string.IsNullOrEmpty(cur.ruleTable) ? null
-                : RoundtripSettings.IsBuiltinDefault(cur.ruleTable) ? RoundtripSettings.BuiltinDefaultPath : cur.ruleTable;
-            propLabel.tooltip = cur.propertyPath + "\n" + Json.Write(row)
-                + (string.IsNullOrEmpty(source) ? "" : "\n" + source);
+            propLabel.text = cur.displayTitle ?? NativeUi.PropertyName(cur.propertyPath);
+            var hasSource = !string.IsNullOrEmpty(cur.ruleTable);
+            propLabel.tooltip = propLabel.text;
             var shared = !string.IsNullOrEmpty(cur.leaf.contributors);
-            var tag = source != null ? (shared ? "Shared" : cur.ruleTitle) + " ▾" : (cur.writable ? null : "Read-only");
-            var hint = source != null ? (cur.writable ? "Show editable rule" : "Show inherited rule") + "\n" + source : "Read-only rule";
-            if (shared) hint += "\n" + cur.leaf.contributors;
+            var tag = hasSource ? cur.ruleTitle : (cur.writable ? null : "Read-only");
+            var hint = hasSource ? (cur.writable ? "Show editable rule" : "Show inherited rule") : "Read-only rule";
+            if (shared) hint += "\nMultiple layers share this value.";
             NativeUi.SetStatusPill(pagerRoPill, tag, "ro", hint);
             if (cur.writable)
             {

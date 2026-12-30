@@ -20,10 +20,18 @@ namespace F2U
         readonly Action<List<Leaf>> onSyncLeaves;
         readonly Action<List<List<object>>, List<List<object>>> onRulesMutated;
 
-        public List<SuppressedEntry> LastSuppressed { get; private set; } = new List<SuppressedEntry>();
-        public List<SwapPlan> LastReplaces { get; private set; } = new List<SwapPlan>();
-        public event Action<List<SuppressedEntry>, List<SwapPlan>> SyncDiagnosticsUpdated;
-        public event Action<string, string, Object> Completed;
+        public event Action<OperationResult> Completed;
+        public string LastResultDetail { get; private set; }
+        public string LastFailure { get; private set; }
+        public Exception Failure { get; private set; }
+        public readonly List<(string kind, string source, string field, bool outside)> ReviewItems = new List<(string, string, string, bool)>();
+
+        public void ReportFailure(string prefix, Exception exception)
+        {
+            Failure = exception;
+            LastFailure = prefix + exception.Message;
+            onError?.Invoke(LastFailure);
+        }
         int lastWrites;
         string lastSyncIssue;
         readonly List<(int pass, int planned, int issues, string note)> outsidePlans = new List<(int, int, int, string)>();
@@ -34,7 +42,7 @@ namespace F2U
         public Object LastOutput { get; private set; }
         public List<object> LastFontIssues { get; private set; } = new List<object>();
 
-        void ReportResult(string label, Object output = null)
+        void ReportResult(string action, string label, Object output = null)
         {
             var path = output != null ? AssetDatabase.GetAssetPath(output) : null;
             var limits = LastRenderNotices = renderLimits.Where(kv => kv.Key != null).SelectMany(kv => kv.Value).ToList();
@@ -67,7 +75,8 @@ namespace F2U
                 onError?.Invoke(LastResultIssue);
                 return;
             }
-            Completed?.Invoke(label, detail + notes, output);
+            LastResultDetail = detail + notes;
+            Completed?.Invoke(OperationResult.Sync(action, this, output));
         }
 
         public RoundtripActions(
@@ -78,8 +87,10 @@ namespace F2U
             Action<string> onError,
             Func<bool, Task> reloadCallback,
             Action<List<Leaf>> onSyncLeaves,
+            Func<EditorFoldState> current,
             Action<List<List<object>>, List<List<object>>> onRulesMutated = null)
         {
+            this.current = current;
             this.w = w;
             this.state = state;
             this.reqFactory = reqFactory;
@@ -88,6 +99,172 @@ namespace F2U
             this.reloadCallback = reloadCallback;
             this.onSyncLeaves = onSyncLeaves;
             this.onRulesMutated = onRulesMutated;
+        }
+
+        readonly Func<EditorFoldState> current;
+        internal bool ValidationPending => current().Nodes?.Any(n => n.validationPending) == true;
+        internal bool CanEditRules => !state.IsBusy(BusyDomain.Unity) && !state.IsBusy(BusyDomain.Doc) &&
+            !string.IsNullOrEmpty(w.CurrentDoc) && w.CurrentDoc == current().CurrentDoc;
+        internal bool CanWriteAssets => CanEditRules && !state.BlockingBusy && !ValidationPending;
+        internal bool CanSaveRules => !state.BlockingBusy && EditorState.PendingRuleFileCount() > 0;
+
+        bool IsCurrent(TreeNode node) => node != null && current().FindNode(node.id) == node;
+
+        internal bool TablePinned(string path) => w.IsWriteTarget(path) ||
+            RoundtripSettings.SamePath(path, RoundtripSettings.DocumentRule(w.CurrentDoc));
+
+        internal int AdjacentTable(string path, int direction)
+        {
+            if (state.BlockingBusy || TablePinned(path) || (direction != 1 && direction != -1)) return -1;
+            var tables = RoundtripSettings.Tables;
+            var index = tables.FindIndex(t => RoundtripSettings.SamePath(t, path));
+            if (index < 0) return -1;
+            for (var i = index + direction; i >= 0 && i < tables.Count; i += direction)
+                if (!TablePinned(tables[i])) return i;
+            return -1;
+        }
+
+        internal bool MoveTable(string path, int direction)
+        {
+            var next = AdjacentTable(path, direction);
+            if (next < 0) return false;
+            var index = RoundtripSettings.Tables.FindIndex(t => RoundtripSettings.SamePath(t, path));
+            RoundtripSettings.MoveTable(index, next - index);
+            return true;
+        }
+
+        internal bool RemoveTable(string path)
+        {
+            if (state.BlockingBusy || EditorState.PendingRulePaths().Any(p => RoundtripSettings.SamePath(p, path))
+                || !RoundtripSettings.Tables.Any(p => RoundtripSettings.SamePath(p, path))) return false;
+            RoundtripSettings.RemoveTable(path);
+            return true;
+        }
+
+        internal bool AddTable(string path)
+        {
+            if (state.BlockingBusy || string.IsNullOrEmpty(path)) return false;
+            var table = RoundtripSettings.ToProjectPath(path);
+            if (string.IsNullOrEmpty(table) || RoundtripSettings.Tables.Any(p => RoundtripSettings.SamePath(p, table))) return false;
+            RoundtripSettings.AddTable(table);
+            return true;
+        }
+
+        internal bool ChooseWriteTarget(string path)
+        {
+            if (state.BlockingBusy) return false;
+            if (!string.IsNullOrEmpty(path) && (!CanEditRules || !w.TablePresent(path)
+                || !RoundtripSettings.Tables.Any(t => RoundtripSettings.SamePath(t, path))
+                || EditorState.Unwritable(path) != null || RoundtripSettings.IsBuiltinDefault(path))) return false;
+            RoundtripSettings.SetWriteTarget(path);
+            return true;
+        }
+
+        internal bool ChooseOutputFolder(string path)
+        {
+            if (state.BlockingBusy || !AssetDatabase.IsValidFolder(path) ||
+                !(path == "Assets" || path.StartsWith("Assets/", StringComparison.Ordinal))) return false;
+            RoundtripSettings.SetPaths(RoundtripSettings.Bindings, path, RoundtripSettings.Records);
+            return true;
+        }
+
+        internal bool DocumentEditable(string doc) => CanEditRules && !string.IsNullOrEmpty(doc)
+            && RoundtripSettings.SamePath(doc, RoundtripSettings.DocumentRule(w.CurrentDoc))
+            && w.IsWriteTarget(doc) && EditorState.CurrentWriteTarget(w, out _) != null;
+
+        internal bool SetExpanded(string doc, int version, string key, bool expand, string label)
+        {
+            if (!DocumentEditable(doc) || version != w.WorkspaceVersion) return false;
+            var before = w.TextOf(doc);
+            var table = Workspace.TableOf(before);
+            if (before != null && table == null) return false;
+            if (table != null && table.TryGetValue("expandComponents", out var raw) && !(raw is List<object>)) return false;
+            var keys = table.At("expandComponents").Arr();
+            if (keys.Contains(key) == expand) return false;
+            if (expand) keys.Add(key);
+            else keys.RemoveAll(k => k.Str() == key);
+            var text = Json.WithMember(before ?? "{\"pairs\":[]}", "expandComponents", keys.Count > 0 ? keys : null);
+            Undo.IncrementCurrentGroup();
+            w.Change(label, doc, text, before: before);
+            return true;
+        }
+
+        internal bool ExcludePrefab(string doc, int version, string guid, bool exclude) =>
+            DocumentEditable(doc) && version == w.WorkspaceVersion && w.SetPrefabExcluded(guid, exclude);
+
+        internal bool ExcludeRule(string doc, int version, string table, List<object> row, bool exclude) =>
+            DocumentEditable(doc) && version == w.WorkspaceVersion && w.SetRuleExcluded(table, row, exclude);
+
+        internal Task<bool> PairAsset(string write, HashSet<string> keys, string asset)
+        {
+            if (!CanEditRules || !w.IsWriteTarget(write) || string.IsNullOrEmpty(asset)) return Task.FromResult(false);
+            var replace = w.RowsAt(write).Where(row => IsRow(row) && keys.Contains(row[0] as string) && Whole(row)).ToList();
+            var add = keys.OrderBy(k => k, StringComparer.Ordinal)
+                .Select(k => new List<object> { k, "", asset, "" }).ToList();
+            return SetRows("Pair Asset", add, replace);
+        }
+
+        internal Task<bool> SetLayerScope(TreeNode node, string key, string scope)
+        {
+            if (!CanEditRules || !IsCurrent(node) || !node.names.Contains(key)) return Task.FromResult(false);
+            var index = node.names.IndexOf(key);
+            if (index < node.scopes.Count && node.scopes[index] == "type") return Task.FromResult(false);
+            if (scope == "pass" && (node.children == null || node.children.Count == 0) && node.type != "FRAME") scope = "none";
+            var pass = scope == "pass";
+            if (!pass && scope != "none") return Task.FromResult(false);
+            var previous = pass ? FigmaTreePane.ResolveExcludeKey(node) : FigmaTreePane.ResolvePassKey(node);
+            var remove = new List<List<object>>();
+            if (!string.IsNullOrEmpty(previous) && (pass ? FigmaTreePane.IsExcluded(node) : FigmaTreePane.IsPassThrough(node)))
+            {
+                var row = new List<object> { previous, "", pass ? "none" : "pass", "" };
+                if (w.IsWritableRow(row)) remove.Add(row);
+            }
+            RoundtripWindow.LogGesture("scope-" + scope, key);
+            return SetRows(pass ? "Pass-through" : "Exclude",
+                new List<List<object>> { new List<object> { key, "", scope, "" } }, remove);
+        }
+
+        internal Func<bool> CaptureEdit()
+        {
+            var doc = w.CurrentDoc;
+            var version = w.WorkspaceVersion;
+            var target = RoundtripSettings.WriteTargetOf(doc);
+            return () => CanEditRules && doc == w.CurrentDoc && version == w.WorkspaceVersion
+                && RoundtripSettings.SamePath(target, RoundtripSettings.WriteTargetOf(doc));
+        }
+
+        internal Action PrepareUnpair(IReadOnlyList<TreeNode> nodes)
+        {
+            var valid = CaptureEdit();
+            var selected = nodes.ToArray();
+            var rows = selected.Select(n => n?.pair?.ToList()).ToArray();
+            return () =>
+            {
+                if (!valid()) return;
+                for (var i = 0; i < selected.Length; i++)
+                    if (!IsCurrent(selected[i]) || !IsRow(rows[i]) || !IsRow(selected[i].pair)
+                        || !Workspace.Same(rows[i], selected[i].pair) || !w.IsWritableRow(rows[i])) return;
+                _ = UnpairBulk(selected);
+            };
+        }
+
+        internal Task<bool> Unbind(List<List<object>> rows)
+        {
+            if (!CanEditRules || rows == null || rows.Count == 0 ||
+                rows.Any(row => !IsRow(row) || !w.IsWritableRow(row))) return Task.FromResult(false);
+            return SetRows(rows.Count == 1 ? "Unpair" : "Unbind All", null, rows);
+        }
+
+        internal Task AutoSync(string path, TreeNode root)
+        {
+            if (!CanWriteAssets || path != w.CurrentDoc || !path.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)
+                || !IsCurrent(root) || !string.IsNullOrEmpty(current().LastError)
+                || !w.PrefabRule("prefabExports", root.key).At("auto").Flag()
+                || string.IsNullOrEmpty(root.unity) || Apply.Resolve(root.unity) == null
+                || !w.RowsReadOnlyAt(RoundtripSettings.RecordsFile(path))
+                    .Any(row => row[0].Str() == root.key && row[2].Str() == root.unity))
+                return Task.CompletedTask;
+            return RunSync(true);
         }
 
         static bool Whole(List<object> r) => r[1] as string == "" && r[3] as string == "";
@@ -129,8 +306,23 @@ namespace F2U
                 == (ObjectTarget(pair[2] as string) || WholeSentinel(pair[2] as string));
         }
 
+        internal Task<bool> BindProperty(string key, string field, string address, string target, string property)
+        {
+            try
+            {
+                var primary = RoundtripCompanions.PrimaryProperty(target, field, property);
+                return SetPair(new List<object> { key, field, address, primary }, true, "Bind property");
+            }
+            catch (Exception error)
+            {
+                onError?.Invoke(error.Message);
+                return Task.FromResult(false);
+            }
+        }
+
         public Task<bool> SetPair(List<object> pair, bool on, string label)
         {
+            if (!CanEditRules) return Task.FromResult(false);
             RoundtripWindow.LogGesture(on ? "pair" : "unpair", pair);
             if (!IsRow(pair)) return Task.FromResult(false);
             return on ? SetRows(label, new List<List<object>> { pair }, null)
@@ -165,7 +357,7 @@ namespace F2U
 
         public Task<bool> SetBulkWholeRule(IReadOnlyList<TreeNode> nodes, string sentinel, bool on, string label, Func<string, TreeNode> findNode)
         {
-            if (nodes == null || nodes.Count == 0) return Task.FromResult(false);
+            if (!CanEditRules || nodes == null || nodes.Count == 0 || nodes.Any(n => !IsCurrent(n))) return Task.FromResult(false);
             var effective = on ? TopMostNodes(nodes, findNode) : nodes;
             var rows = new List<List<object>>();
             var seenKeys = new HashSet<string>(StringComparer.Ordinal);
@@ -199,7 +391,7 @@ namespace F2U
 
         public Task<bool> SetBulkScope(IReadOnlyList<TreeNode> nodes, string targetScope, Func<string, TreeNode> findNode)
         {
-            if (nodes == null || nodes.Count == 0 || string.IsNullOrEmpty(targetScope))
+            if (!CanEditRules || nodes == null || nodes.Count == 0 || nodes.Any(n => !IsCurrent(n)) || string.IsNullOrEmpty(targetScope))
                 return Task.FromResult(false);
 
             var add = new List<List<object>>();
@@ -272,14 +464,46 @@ namespace F2U
             return SetRows(label, add, remove);
         }
 
-        public Task<bool> UnpairBulk(IReadOnlyList<TreeNode> nodes, Func<List<object>, bool> isWritable)
+        internal bool CanDetachRecord(TreeNode node)
         {
-            if (nodes == null || nodes.Count == 0) return Task.FromResult(false);
+            if (node == null || node.validationPending || node.corrKind != "record" || string.IsNullOrEmpty(w.CurrentDoc)
+                || !IsRow(node.pair) || !Whole(node.pair) || node.pair[2].Str() != node.unity) return false;
+            var file = RoundtripSettings.RecordsFile(w.CurrentDoc);
+            return !string.IsNullOrEmpty(file) && w.HasRow(file, node.pair) && File.Exists(file)
+                && (File.GetAttributes(file) & FileAttributes.ReadOnly) == 0;
+        }
+
+        internal Task<bool> UnpairNode(TreeNode node)
+        {
+            if (!CanWriteAssets || !IsCurrent(node)) return Task.FromResult(false);
+            if (node.corrKind != "record") return Unbind(new List<List<object>> { node.pair });
+            if (!CanDetachRecord(node)) return Task.FromResult(false);
+            var file = RoundtripSettings.RecordsFile(w.CurrentDoc);
+            var table = Workspace.TableOf(w.TextOf(file));
+            var rows = table.At("pairs").Arr();
+            var removed = rows.RemoveAll(r => r is List<object> pair && IsRow(pair) && Workspace.Same(pair, node.pair));
+            if (removed != 1) return Task.FromResult(false);
+            var pairToRemove = node.pair;
+            Undo.IncrementCurrentGroup();
+            Undo.SetCurrentGroupName("Unpair");
+            var detached = table.At("detachedNodes").Arr() ?? new List<object>();
+            if (!detached.Contains(pairToRemove[0])) detached.Add(pairToRemove[0]);
+            table["detachedNodes"] = detached;
+            w.WriteRecordsAtomic(file, Json.Write(table), true, "Unpair");
+            w.Commit();
+            RoundtripWindow.LogGesture("unpair-record", pairToRemove);
+            onRulesMutated?.Invoke(null, new List<List<object>> { pairToRemove });
+            return Task.FromResult(true);
+        }
+
+        public Task<bool> UnpairBulk(IReadOnlyList<TreeNode> nodes)
+        {
+            if (!CanEditRules || nodes == null || nodes.Any(n => !IsCurrent(n))) return Task.FromResult(false);
             var remove = new List<List<object>>();
             foreach (var n in nodes)
             {
                 if (n?.pair == null || !IsRow(n.pair)) continue;
-                if (isWritable != null && !isWritable(n.pair)) continue;
+                if (!w.IsWritableRow(n.pair)) continue;
                 if (!remove.Any(x => Workspace.Same(x, n.pair)))
                     remove.Add(n.pair);
             }
@@ -290,88 +514,61 @@ namespace F2U
 
         public async Task<int> GenerateBulk(IReadOnlyList<TreeNode> nodes, Func<string, TreeNode> findNode)
         {
+            if (!CanWriteAssets || nodes == null || nodes.Count == 0 || nodes.Any(n => !IsCurrent(n))) return 0;
             using var hold = RoundtripWindow.Hold();
-            if (nodes == null || nodes.Count == 0 || string.IsNullOrEmpty(w.CurrentDoc)) return 0;
-
-            var eligible = GeneratableRoots(nodes, findNode);
-            var skipped = TopMostNodes(nodes, findNode).Where(n => !FigmaTreePane.CanGenerateNode(n))
-                .Select(n => n.name ?? n.id).ToList();
+            var eligible = new List<TreeNode>();
+            var skipped = new List<TreeNode>();
+            foreach (var node in TopMostNodes(nodes, findNode))
+                (FigmaTreePane.CanGenerateNode(node) ? eligible : skipped).Add(node);
+            string SkippedNames() => string.Join(", ", skipped.Select(n => n.name ?? n.id ?? "?"));
             if (eligible.Count == 0)
             {
-                if (skipped.Count > 0) onError?.Invoke("Skipped (ineligible): " + string.Join(", ", skipped));
+                if (skipped.Count > 0) onError?.Invoke("Skipped (ineligible): " + SkippedNames());
                 return 0;
             }
 
-            using var busy = state.EnterBusy("Generating", BusyDomain.Rule, BusyDomain.Unity, BusyDomain.Preview);
-            await YieldFrame();
-            await EnsureTmp();
-            Undo.IncrementCurrentGroup();
-            var group = Undo.GetCurrentGroup();
-            w.SweepDead();
+            using var busy = AssetBusy("Generating");
             var made = new List<Object>(eligible.Count);
-            var generatedRoots = new List<object>(eligible.Count);
-            var seen = new HashSet<string>();
-            var failed = new List<string>();
-            generationWarnings.Clear();
-            lastSyncIssue = null;
-
-            for (var i = 0; i < eligible.Count; i++)
+            await WriteAndSync(true, busy.SetLabel, generate: async group =>
             {
-                var n = eligible[i];
-                busy.SetLabel($"Generating ({i + 1}/{eligible.Count})");
-                var beforeCount = made.Count;
-                var into = n.parent != null ? findNode?.Invoke(n.parent)?.unity : null;
-                try
+                var roots = new List<object>(eligible.Count);
+                var seen = new HashSet<string>();
+                for (var i = 0; i < eligible.Count; i++)
                 {
-                    await GenerateOne(n, made, seen, RoundtripSettings.Generated, group, into, label => busy.SetLabel(label));
-                    if (made.Count == beforeCount) skipped.Add(n.name ?? n.id ?? "?");
-                    else generatedRoots.Add(n.id);
+                    var n = eligible[i];
+                    busy.SetLabel($"Generating ({i + 1}/{eligible.Count})");
+                    var beforeCount = made.Count;
+                    var into = n.parent != null ? findNode?.Invoke(n.parent)?.unity : null;
+                    await GenerateOne(n, made, seen, RoundtripSettings.Generated, group, into, busy.SetLabel);
+                    if (made.Count == beforeCount) skipped.Add(n);
+                    else roots.Add(n.id);
                 }
-                catch (Exception ex)
-                {
-                    Debug.LogException(ex);
-                    failed.Add($"{n.name ?? n.id ?? "?"}: {ex.Message}");
-                }
-            }
+                if (made.Count > 0) RoundtripWindow.LogGesture("bulk-generate", made.Count);
+                return roots;
+            });
 
-            if (made.Count > 0)
+            if (skipped.Count > 0)
             {
-                RoundtripWindow.LogGesture("bulk-generate", made.Count);
-                busy.SetLabel("Syncing document");
-                await YieldFrame();
-                await Sync(group, true, label => busy.SetLabel(label), generationRoots: generatedRoots);
-                w.WritePending(RoundtripSettings.Records);
-                Undo.CollapseUndoOperations(group);
-                Journal.Collapse(group);
-                busy.SetLabel("Reloading");
-                if (reloadCallback != null) await reloadCallback(true);
-            }
-
-            var summary = $"Generated {made.Count} ({lastWrites} writes)";
-            if (failed.Count > 0 || skipped.Count > 0)
-            {
-                var parts = new List<string>(2);
-                if (failed.Count > 0) parts.Add("Failed: " + string.Join("; ", failed));
-                if (skipped.Count > 0) parts.Add("Skipped: " + string.Join(", ", skipped));
+                var note = "Skipped: " + SkippedNames();
                 if (made.Count == 0)
                 {
-                    if (!string.IsNullOrEmpty(lastSyncIssue)) parts.Add(lastSyncIssue);
-                    onError?.Invoke(string.Join(" | ", parts));
+                    onError?.Invoke(string.IsNullOrEmpty(lastSyncIssue) ? note : note + " | " + lastSyncIssue);
                     return 0;
                 }
-                // Keep font rows directly under the issue heading for the result popover.
-                if (!string.IsNullOrEmpty(lastSyncIssue)) parts.Insert(0, lastSyncIssue);
-                lastSyncIssue = string.Join("\n", parts);
+                lastSyncIssue = string.IsNullOrEmpty(lastSyncIssue) ? note : lastSyncIssue + "\n" + note;
+                foreach (var node in skipped) ReviewItems.Add(("skipped", node.key, null, false));
             }
-            ReportResult(summary, made.LastOrDefault());
+            ReportResult($"Generated {made.Count}", $"Generated {made.Count} ({lastWrites} writes)", made.LastOrDefault());
             return made.Count;
         }
 
         public async Task<bool> SetRows(string label, List<List<object>> add, List<List<object>> remove, bool exact = false)
         {
+            if (!CanEditRules) return false;
             using var hold = RoundtripWindow.Hold();
-            add = (add ?? new List<List<object>>()).Where(IsRow).ToList();
-            remove = (remove ?? new List<List<object>>()).Where(IsRow).ToList();
+            add ??= new List<List<object>>();
+            remove ??= new List<List<object>>();
+            if (!add.All(IsRow) || !remove.All(IsRow)) return false;
             if (add.Count == 0 && remove.Count == 0) return false;
 
             var file = EditorState.CurrentWriteTarget(w, out var reason);
@@ -381,11 +578,8 @@ namespace F2U
                 return false;
             }
 
-            Undo.IncrementCurrentGroup();
-            var group = Undo.GetCurrentGroup();
-            Undo.SetCurrentGroupName(label);
-
             var rows = w.RowsAt(file);
+            if (remove.Any(r => !w.HasRow(file, r))) return false;
             var touched = rows.RemoveAll(r => remove.Any(x => Workspace.Same(r, x))) > 0;
             foreach (var pair in add)
                 touched |= rows.RemoveAll(r => exact ? Workspace.Same(r, pair) : SameSlot(r, pair)) > 0;
@@ -401,7 +595,11 @@ namespace F2U
                 return false;
             }
 
-            w.Change(label, file, w.EditedRulesText(file, rows, add));
+            var next = w.EditedRulesText(file,rows,add);
+            Undo.IncrementCurrentGroup();
+            var group = Undo.GetCurrentGroup();
+            Undo.SetCurrentGroupName(label);
+            w.Change(label,file,next);
             Undo.CollapseUndoOperations(group);
             Journal.Collapse(group);
             if (onRulesMutated != null)
@@ -420,11 +618,11 @@ namespace F2U
 
         public async Task AddComponentTypes(IEnumerable<(TreeNode node, string key)> choices, string addr)
         {
+            if (!CanEditRules) return;
             var selected = choices.Where(c => c.node != null && !string.IsNullOrEmpty(c.key))
                 .GroupBy(c => c.key).Select(g => g.First()).ToList();
-            if (selected.Count == 0) return;
-            var current = w.CurrentDoc;
-            var version = w.WorkspaceVersion;
+            if (selected.Count == 0 || selected.Any(c => !IsCurrent(c.node))) return;
+            var valid = CaptureEdit();
             using var busy = state.EnterBusy("Adding component", BusyDomain.Rule);
             try
             {
@@ -434,7 +632,7 @@ namespace F2U
                 };
                 var reply = Checked(await Kernel.Run("fields", reqFactory(query)));
                 if (!reply.At("ok").Flag()) return;
-                if (current != w.CurrentDoc || version != w.WorkspaceVersion)
+                if (!valid())
                 {
                     onError?.Invoke("The document changed while adding the component. Select the layers again.");
                     return;
@@ -455,14 +653,16 @@ namespace F2U
 
         public Task RemoveComponentType(List<object> row)
         {
+            if (!CanEditRules || !IsRow(row) || !w.IsWritableRow(row)) return Task.CompletedTask;
             RoundtripWindow.LogGesture("remove-component", row);
             return SetRows("Remove Component", null, new List<List<object>> { row });
         }
 
         public bool SaveRules()
         {
+            if (!CanSaveRules) return false;
             var paths = EditorState.PendingRulePaths();
-            if (paths.Count == 0) return true;
+            if (paths.Count == 0) return false;
             var wrote = false;
             try
             {
@@ -486,19 +686,23 @@ namespace F2U
                 if (wrote) AssetDatabase.Refresh();
             }
             RoundtripWindow.RulesSaved();
-            Completed?.Invoke($"Saved {paths.Count} rule " + (paths.Count == 1 ? "table" : "tables"), string.Join("\n", paths), null);
+            LastResultDetail = string.Join("\n", paths);
+            Completed?.Invoke(new OperationResult("Rules saved"));
             return true;
         }
 
-        public void DiscardPending()
+        public bool DiscardPending()
         {
+            if (!CanSaveRules) return false;
             var discarded = EditorState.PendingRulePaths();
-            if (discarded.Count == 0) return;
+            if (discarded.Count == 0) return false;
             foreach (var path in discarded) w.SetPending(path, null);
             Journal.instance.edits.RemoveAll(e => e != null && discarded.Any(p => RoundtripSettings.SamePath(p, e.path)));
             w.Commit();
             _ = reloadCallback?.Invoke(false);
-            Completed?.Invoke($"Discarded edits to {discarded.Count} rule " + (discarded.Count == 1 ? "table" : "tables"), string.Join("\n", discarded), null);
+            LastResultDetail = string.Join("\n", discarded);
+            Completed?.Invoke(new OperationResult("Edits discarded"));
+            return true;
         }
 
         static Task YieldFrame()
@@ -514,84 +718,99 @@ namespace F2U
             return tcs.Task;
         }
 
+        EditorState.BusyScope AssetBusy(string label) =>
+            state.EnterBusy(label, BusyDomain.Rule, BusyDomain.Unity, BusyDomain.Preview);
+
+        async Task WriteAndSync(bool fresh, Action<string> status, SwapConfirmation confirm = null,
+            Func<int, Task<List<object>>> generate = null)
+        {
+            await YieldFrame();
+            if (generate != null) await EnsureTmp();
+            var version = w.WorkspaceVersion;
+            using var writes = new Journal.Transaction(w);
+            w.SweepDead();
+            List<object> roots = null;
+            if (generate != null)
+            {
+                generationWarnings.Clear();
+                lastSyncIssue = null;
+                roots = await generate(writes.Group);
+                if (roots.Count == 0) return;
+                status("Syncing document");
+                await YieldFrame();
+            }
+            await Sync(writes.Group, fresh, status, confirm, roots);
+            if (confirm != null && !confirm.Applied)
+                throw new InvalidOperationException("The replacement was not applied. Review it again.");
+            if (roots != null) w.WritePending(RoundtripSettings.Records);
+            writes.Complete();
+            if (reloadCallback != null && (fresh || version != w.WorkspaceVersion || lastWrites != 0))
+            {
+                status("Reloading");
+                await reloadCallback(roots != null || confirm != null);
+            }
+        }
+
         public async Task<Object> GeneratePrefab(TreeNode n, string folder = null, string into = null)
         {
+            if (!CanWriteAssets || !IsCurrent(n)) return null;
             using var hold = RoundtripWindow.Hold();
-            if (n == null || string.IsNullOrEmpty(w.CurrentDoc)) return null;
-            using var busy = state.EnterBusy("Generating", BusyDomain.Rule, BusyDomain.Unity, BusyDomain.Preview);
-            await YieldFrame();
-            await EnsureTmp();
-            Undo.IncrementCurrentGroup();
-            var group = Undo.GetCurrentGroup();
-            w.SweepDead();
+            using var busy = AssetBusy("Generating");
             var made = new List<Object>();
-            generationWarnings.Clear();
-            lastSyncIssue = null;
-            // Programmatic generation can bypass the UI's "already linked"
-            // guard. Only reuse the current document's own generation record.
-            var record = w.RowsReadOnlyAt(RoundtripSettings.RecordsFile(w.CurrentDoc))
-                .FirstOrDefault(row => IsRow(row) && Whole(row) && row[0].Str() == n.key
-                    && (string.IsNullOrEmpty(n.unity) || row[2].Str() == n.unity));
-            var existing = record != null ? ResolveGeneratedObject(record[2].Str()) : null;
-            if (existing != null) made.Add(existing);
-            else await GenerateOne(n, made, new HashSet<string>(), folder ?? RoundtripSettings.Generated, group, into, label => busy.SetLabel(label));
+            GameObject existing = null;
+            await WriteAndSync(true, busy.SetLabel, generate: async group =>
+            {
+                var record = w.RowsReadOnlyAt(RoundtripSettings.RecordsFile(w.CurrentDoc))
+                    .FirstOrDefault(row => IsRow(row) && Whole(row) && row[0].Str() == n.key
+                        && (string.IsNullOrEmpty(n.unity) || row[2].Str() == n.unity));
+                if (record != null) existing = ResolveGeneratedObject(record[2].Str());
+                if (existing != null) made.Add(existing);
+                else await GenerateOne(n, made, new HashSet<string>(), folder ?? RoundtripSettings.Generated, group, into, busy.SetLabel);
+                return made.Count == 0 ? new List<object>() : new List<object> { n.id };
+            });
             if (made.Count == 0)
             {
                 if (string.IsNullOrEmpty(lastSyncIssue)) onError?.Invoke("No object generated for " + n.name + ". Check the layer and its rules.");
                 return null;
             }
-            busy.SetLabel("Syncing document");
-            await YieldFrame();
-            var usedUndo = await Sync(group, true, label => busy.SetLabel(label), generationRoots: new List<object> { n.id });
-            w.WritePending(RoundtripSettings.Records);
-            if (usedUndo) Undo.CollapseUndoOperations(group);
-            Journal.Collapse(group);
-            busy.SetLabel("Reloading");
-            if (reloadCallback != null) await reloadCallback(true);
             var output = made[made.Count - 1];
-            ReportResult((record != null && existing != null ? "Synced " : string.IsNullOrEmpty(into) ? "Generated " : "Added ") + n.name + $" ({lastWrites} writes)", output);
+            var action = existing != null ? "Synced" : string.IsNullOrEmpty(into) ? "Generated" : "Added";
+            ReportResult(action + " " + n.name, action + " " + n.name + $" ({lastWrites} writes)", output);
             return output;
         }
 
-        public async Task RunSync(int group = -1, bool fresh = false)
+        public async Task RunSync(bool fresh = false)
         {
+            if (!CanWriteAssets) return;
             generationWarnings.Clear();
-            using var busy = state.EnterBusy("Syncing", BusyDomain.Rule, BusyDomain.Unity, BusyDomain.Preview);
-            try
-            {
-                await YieldFrame();
-                w.SweepDead();
-                await Sync(group, fresh, label => busy.SetLabel(label));
-                busy.SetLabel("Reloading");
-                if (reloadCallback != null) await reloadCallback(false);
-                ReportResult(lastWrites == 0 && string.IsNullOrEmpty(lastSyncIssue) ? "No changes" : $"Synced {lastWrites} properties");
-            }
-            catch (Exception e)
-            {
-                Debug.LogException(e);
-                onError?.Invoke("Sync failed: " + e.Message);
-            }
+            await SyncDocument(fresh);
         }
 
-        public async Task<bool> ConfirmSwap(string nodeId)
+        public async Task<bool> ConfirmSwap(TreeNode node, SwapInfo shown)
         {
-            if (string.IsNullOrEmpty(nodeId)) return false;
-            using var busy = state.EnterBusy("Swapping Prefab", BusyDomain.Rule, BusyDomain.Unity, BusyDomain.Preview);
+            if (!CanWriteAssets || !IsCurrent(node) || shown?.owned != true || node.swap?.owned != true ||
+                string.IsNullOrEmpty(node.unity) || string.IsNullOrEmpty(node.key) ||
+                string.IsNullOrEmpty(shown.toAssetGuid) || shown.from != node.swap.from ||
+                shown.to != node.swap.to || shown.toAssetGuid != node.swap.toAssetGuid ||
+                shown.keepCount != node.swap.keepCount || shown.dropCount != node.swap.dropCount) return false;
+            return await SyncDocument(true, new SwapConfirmation(w, node, shown));
+        }
+
+        async Task<bool> SyncDocument(bool fresh, SwapConfirmation confirm = null)
+        {
+            using var busy = AssetBusy(confirm == null ? "Syncing" : "Swapping Prefab");
             try
             {
-                await YieldFrame();
-                w.SweepDead();
-                var confirm = new HashSet<string>(StringComparer.Ordinal) { nodeId };
-                await Sync(-1, true, label => busy.SetLabel(label), confirm);
-                busy.SetLabel("Reloading");
-                if (reloadCallback != null) await reloadCallback(true);
-                ReportResult("Prefab swap, " + lastWrites + " writes");
+                await WriteAndSync(fresh, busy.SetLabel, confirm);
+                if (confirm != null) ReportResult("Prefab swapped", "Prefab swap, " + lastWrites + " writes");
+                else ReportResult(lastWrites == 0 ? "No changes" : "Synced",
+                    lastWrites == 0 && string.IsNullOrEmpty(lastSyncIssue) ? "No changes" : $"Synced {lastWrites} properties");
                 return string.IsNullOrEmpty(lastSyncIssue);
             }
             catch (Exception e)
             {
                 Debug.LogException(e);
-                onError?.Invoke("Prefab swap failed: " + e.Message);
+                ReportFailure(confirm == null ? "Sync failed: " : "Prefab swap failed: ", e);
                 return false;
             }
         }
@@ -654,7 +873,7 @@ namespace F2U
             }
         }
 
-        static int WriteImageAssets(List<object> imageAssets)
+        int WriteImageAssets(List<object> imageAssets)
         {
             if (imageAssets == null) return 0;
             var written = 0;
@@ -678,6 +897,7 @@ namespace F2U
                     }
                     if (File.Exists(assetPath)) continue;
 
+                    w.Writes?.Track(assetPath);
                     var dir = Path.GetDirectoryName(assetPath)?.Replace('\\', '/');
                     var newFolders = new List<string>();
                     for (var d = dir; !string.IsNullOrEmpty(d) && !AssetDatabase.IsValidFolder(d); d = Path.GetDirectoryName(d)?.Replace('\\', '/'))
@@ -720,28 +940,39 @@ namespace F2U
             return written;
         }
 
-        static bool MatchesSwap(HashSet<string> confirmSwaps, TargetOp op)
+        sealed class SwapConfirmation
         {
-            if (confirmSwaps == null || confirmSwaps.Count == 0 || op == null) return false;
-            foreach (var id in confirmSwaps)
-            {
-                if (string.IsNullOrEmpty(id)) continue;
-                if (op.seed == id || op.key == id || op.target == id) return true;
-                if (!string.IsNullOrEmpty(op.seed) && op.seed.EndsWith(";" + id, StringComparison.Ordinal)) return true;
-                if (!string.IsNullOrEmpty(op.key) && op.key.EndsWith(";" + id, StringComparison.Ordinal)) return true;
-            }
-            return false;
-        }
+            readonly string doc, key, target, from, to, guid;
+            readonly int version, keep, drop;
+            public bool Applied { get; private set; }
 
-        static IEnumerable<string> OpTargetGids(IEnumerable<TargetOp> ops)
-        {
-            foreach (var op in ops)
+            public SwapConfirmation(Workspace workspace, TreeNode node, SwapInfo shown)
             {
-                if (op == null) continue;
-                if (!string.IsNullOrEmpty(op.target)) yield return op.target;
-                if (!string.IsNullOrEmpty(op.parent)) yield return op.parent;
-                if (!string.IsNullOrEmpty(op.unity)) yield return op.unity;
+                doc = workspace.CurrentDoc;
+                version = workspace.WorkspaceVersion;
+                key = node.key;
+                target = node.unity;
+                from = shown.from;
+                to = shown.to;
+                guid = shown.toAssetGuid;
+                keep = shown.keepCount;
+                drop = shown.dropCount;
             }
+
+            public bool Matches(TargetOp op) => !Applied && op.kind == "swap-prefab" && op.seed == key &&
+                op.target == target && op.from == from && op.to == to && op.toAssetGuid == guid &&
+                (op.keepOverrides?.Count ?? 0) == keep && (op.dropOverrides?.Count ?? 0) == drop;
+
+            public void Validate(Workspace workspace, IEnumerable<TargetOp> ops)
+            {
+                if (Applied) return;
+                var candidates = ops.Where(op => op?.kind == "swap-prefab" && (op.seed == key || op.target == target)).ToArray();
+                if (workspace.CurrentDoc != doc || workspace.WorkspaceVersion != version ||
+                    candidates.Length != 1 || !Matches(candidates[0]))
+                    throw new InvalidOperationException("The replacement changed. Review it again.");
+            }
+
+            public void Complete() => Applied = true;
         }
 
         int ExtendGeneratedPrefabs(IEnumerable<TargetOp> ops, Dictionary<string, Object> resolved)
@@ -792,7 +1023,7 @@ namespace F2U
             }
             if (targets.Count == 0) return 0;
             // Preserve pending property edits before opening the prefab asset.
-            AssetDatabase.SaveAssets();
+            w.Writes.SavePrefabs();
             const string label = "Figma Unity Roundtrip Add Components";
             var added = 0;
             foreach (var group in targets.GroupBy(t => t.path))
@@ -839,7 +1070,75 @@ namespace F2U
             return added;
         }
 
-        async Task<bool> Sync(int group = -1, bool fresh = false, Action<string> setStatus = null, HashSet<string> confirmSwaps = null,
+        async Task<Dictionary<string, object>> RequestPlan(string command, Dictionary<string, object> request)
+        {
+            var version = w.WorkspaceVersion;
+            var doc = w.CurrentDoc;
+            var answer = await Kernel.Run(command, request);
+            if (doc != w.CurrentDoc || version != w.WorkspaceVersion)
+                throw new InvalidOperationException("文档或配对已变化，请重新操作。");
+            ValueBaseline.CheckMigration(w);
+            return answer;
+        }
+
+        async Task<(Dictionary<string, object> answer, Dictionary<string, Object> resolved)> ReadSyncPlan(
+            Func<Dictionary<string, object>, Dictionary<string, object>> SyncRequest,
+            Dictionary<string, object> resolveRequest, List<object> generationRoots)
+        {
+            var answer = await RequestPlan("sync", SyncRequest(resolveRequest));
+            var resolved = new Dictionary<string, Object>();
+            for (var pass = 0; pass < 4 && answer.At("ok").Flag(); pass++)
+            {
+                var more = Apply.ResolveAll(answer.At("needs").Arr().Select(x => x.Str())
+                    .Where(id => id != null && !resolved.ContainsKey(id)));
+                if (pass != 0 && more.Count == 0) break;
+                foreach (var kv in more) resolved[kv.Key] = kv.Value;
+                answer = await RequestPlan("sync", SyncRequest(new Dictionary<string, object>
+                {
+                    ["objects"] = Apply.Objects(resolved),
+                    ["generationRoots"] = generationRoots,
+                    ["projection"] = "commit",
+                }));
+            }
+            return (answer, resolved);
+        }
+
+        sealed class PropertyWrite : Leaf
+        {
+            public readonly TargetOp Operation;
+
+            public PropertyWrite(TargetOp op)
+            {
+                Operation = op;
+                pair = new List<object> { op.source ?? "", op.field ?? "", op.target ?? "", op.property ?? "" };
+                declared = op.declared;
+                at = op.source;
+                value = op.value;
+                box = op.box;
+                frame = op.frame;
+                clear = op.kind == "revert-mod";
+            }
+        }
+
+        static List<TargetOp> SyncOperations(Dictionary<string, object> answer)
+        {
+            if (!answer.At("ok").Flag()) throw new InvalidOperationException(answer.At("error").Str() ?? "Sync interrupted");
+            if (answer.At("ops") is object raw && !(raw is List<object>))
+                throw new InvalidDataException("Expected an array of sync operations.");
+            return answer.At("ops").Arr().ConvertAll(entry =>
+            {
+                var op = TargetOp.Read(entry);
+                return op?.kind switch
+                {
+                    "set-prop" or "set-mod" or "revert-mod" or "add-components" or "swap-prefab" or "remove-go" => op,
+                    "create-go" or "instantiate-prefab" or "reorder" =>
+                        throw new InvalidDataException($"Structural operation '{op.kind}' cannot run in sync."),
+                    _ => throw new InvalidDataException($"Unknown sync operation '{op?.kind ?? "(missing)"}'."),
+                };
+            });
+        }
+
+        async Task Sync(int group, bool fresh = false, Action<string> setStatus = null, SwapConfirmation confirmSwaps = null,
             List<object> generationRoots = null, string componentRoot = null, string componentPath = null,
             List<object> componentSlots = null, List<object> additiveTypes = null, string refreshMaster = null)
         {
@@ -864,6 +1163,7 @@ namespace F2U
             renderLimits.Clear();
             LastFontIssues = new List<object>();
             generationRoots ??= new List<object>();
+            ValueBaseline.CheckMigration(w);
             trace.Mark("sync-start");
             string masterIssues = null;
             if (componentRoot == null && generationRoots.Count == 0 && confirmSwaps == null)
@@ -871,14 +1171,13 @@ namespace F2U
                 fresh |= await SyncStructures(group, setStatus);
                 masterIssues = lastSyncIssue;
             }
-            List<Leaf> leaves = null;
-            var lastSuppressed = new List<SuppressedEntry>();
-            var lastReplaces = new List<SwapPlan>();
+            using var valuePlan = new PairValueExecution(w);
+            List<Leaf> materializedLeaves = null;
+            List<object> reportLeaves = null;
             string faultReport = null;
-            var allPassesUsedUndo = true;
             for (var pass = 0; pass < 3; pass++)
             {
-                setStatus?.Invoke(pass == 0 ? "Syncing document" : $"Syncing document {pass + 1}/3");
+                setStatus?.Invoke("Syncing document");
                 trace.Mark("pass-start", pass);
                 var resolveRequest = new Dictionary<string, object> { ["projection"] = "targets" };
                 // A newly generated dependency only invalidates its own file.
@@ -886,37 +1185,12 @@ namespace F2U
                 // each component. Image writes still request a full refresh.
                 if (componentPath != null) Kernel.NotifyPathsInvalidated(new[] { componentPath });
                 else if (fresh || pass > 0) resolveRequest["refresh"] = true;
-                var first = Checked(await Kernel.Run("sync", SyncRequest(resolveRequest)));
-                if (!first.At("ok").Flag()) return allPassesUsedUndo;
-                var needs = first.At("needs").Arr().Select(x => x.Str()).ToList();
-                var resolved = Apply.ResolveAll(needs);
-                Dictionary<string, object> ApplyRequest(bool refresh = false)
-                {
-                    var request = new Dictionary<string, object>
-                    {
-                        ["objects"] = Apply.Objects(resolved),
-                        ["generationRoots"] = generationRoots,
-                        ["projection"] = "apply",
-                    };
-                    if (refresh) request["refresh"] = true;
-                    return SyncRequest(request);
-                }
-                var answer = Checked(await Kernel.Run("sync", ApplyRequest()));
-                if (!answer.At("ok").Flag()) return allPassesUsedUndo;
-                for (var ask = 0; ask < 3; ask++)
-                {
-                    var moreOps = answer.At("ops").Arr().Select(TargetOp.Read).Where(x => x != null).ToList();
-                    var more = Apply.ResolveAll(answer.At("needs").Arr().Select(x => x.Str())
-                        .Concat(answer.At("leaves").Arr().Select(x => Leaf.Read(x).Unity))
-                        .Concat(OpTargetGids(moreOps))
-                        .Where(g => g != null && !resolved.ContainsKey(g)).Distinct());
-                    if (more.Count == 0) break;
-                    foreach (var kv in more) resolved[kv.Key] = kv.Value;
-                    answer = Checked(await Kernel.Run("sync", ApplyRequest()));
-                    if (!answer.At("ok").Flag()) return allPassesUsedUndo;
-                }
-
-                var additions = ExtendGeneratedPrefabs(answer.At("ops").Arr().Select(TargetOp.Read), resolved);
+                var (answer, resolved) = await ReadSyncPlan(SyncRequest, resolveRequest, generationRoots);
+                var ops = SyncOperations(answer);
+                confirmSwaps?.Validate(w, ops);
+                foreach (var asset in resolved.Values.Where(o => o && EditorUtility.IsPersistent(o)).Select(AssetDatabase.GetAssetPath).Distinct())
+                    if (asset.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase)) w.Writes?.Track(asset);
+                var additions = ExtendGeneratedPrefabs(ops, resolved);
                 if (additions != 0)
                 {
                     lastWrites += additions;
@@ -929,14 +1203,15 @@ namespace F2U
                 var imageWrites = WriteImageAssets(answer.At("imageAssets").Arr());
                 if (imageWrites > 0)
                 {
-                    answer = Checked(await Kernel.Run("sync", ApplyRequest(true)));
-                    if (!answer.At("ok").Flag()) return allPassesUsedUndo;
+                    answer = Checked(await RequestPlan("sync", SyncRequest(new Dictionary<string, object>
+                    {
+                        ["objects"] = Apply.Objects(resolved), ["generationRoots"] = generationRoots,
+                        ["projection"] = "commit", ["refresh"] = true
+                    })));
+                    ops = SyncOperations(answer);
+                    confirmSwaps?.Validate(w, ops);
                 }
 
-                leaves = answer.At("leaves").Arr().ConvertAll(Leaf.Read);
-                var ops = answer.At("ops").Arr().Select(TargetOp.Read).Where(x => x != null).ToList();
-                var suppressed = answer.At("suppressed").Arr().Select(SuppressedEntry.Read).Where(x => x != null).ToList();
-                var replaces = answer.At("replaces").Arr().Select(SwapPlan.Read).Where(x => x != null).ToList();
                 faultReport = FaultReport.Generation(answer, out var outside, out var fonts);
                 if (!string.IsNullOrEmpty(outside))
                 {
@@ -945,186 +1220,58 @@ namespace F2U
                 }
                 LastFontIssues = fonts;
                 var factsByNode = answer.At("facts") as Dictionary<string, object>;
-                var passUndo = true;
-                var passGroup = group;
-                if (passGroup < 0) { Undo.IncrementCurrentGroup(); passGroup = Undo.GetCurrentGroup(); }
                 Undo.SetCurrentGroupName("Figma Unity Roundtrip Sync");
 
                 var overrideWrites = new List<(Object target, List<(string key, string val, Object obj)> entries, List<string> arrayPrefixes)>();
-                var preWrite = new Dictionary<Leaf, object>();
-                var writtenLeaves = new HashSet<Leaf>();
+                var checks = new List<(Object target, string path, object before, Leaf leaf, WrittenOverride record)>();
                 var dropped = new List<(string why, Leaf leaf)>();
-                var dynamicChecks = new List<(Object target, string path, object pre)>();
                 var clears = new List<(Object target, string path, Leaf leaf, WrittenOverride consume)>();
                 var writtenAdd = new List<WrittenOverride>();
                 var writtenRemove = new List<WrittenOverride>();
                 var invalidatedTargetGids = new HashSet<string>(StringComparer.Ordinal);
                 var structuralChanges = 0;
                 var cleared = 0;
-                var materializedLeaves = leaves;
-                var dynamicChanged = 0;
-
-                var writtenDelta = answer.At("writtenDelta");
-                if (writtenDelta is Dictionary<string, object>)
-                {
-                    foreach (var wAdd in writtenDelta.At("add").Arr().Select(WrittenOverride.Read).Where(x => x != null))
-                        writtenAdd.Add(wAdd);
-                    foreach (var wRem in writtenDelta.At("remove").Arr().Select(WrittenOverride.Read).Where(x => x != null))
-                        writtenRemove.Add(wRem);
-                }
+                reportLeaves = ops.Count > 0 ? answer.At("leaves").Arr() : null;
+                materializedLeaves = ops.Count == 0 ? answer.At("leaves").Arr().ConvertAll(Leaf.Read)
+                    : ops.Where(op => op.kind is "set-prop" or "set-mod" or "revert-mod")
+                        .Select(op => (Leaf)new PropertyWrite(op)).ToList();
+                valuePlan.Plan(materializedLeaves, resolved, figmaKindOf, factsByNode, answer);
+                var changed = 0;
 
                 AssetDatabase.StartAssetEditing();
                 try
                 {
-                    using (var batch = new Apply.Batch(resolved, passUndo))
+                    using (var batch = new Apply.Batch(resolved, true))
                     using (var scratch = new Land.Scratch())
                     {
-                        if (ops.Count > 0)
+                        string swappedSeed = null;
+                        GameObject swappedGo = null;
+                        foreach (var op in ops)
                         {
-                            var bySeed = new Dictionary<string, GameObject>(StringComparer.Ordinal);
-                            var propOps = new List<TargetOp>();
-                            foreach (var op in ops)
+                            if (confirmSwaps?.Matches(op) == true)
                             {
-                                switch (op.kind)
-                                {
-                                    case "create-go":
-                                    {
-                                        var parentGo = ResolveGo(op.parent, bySeed, resolved);
-                                        if (parentGo == null) { suppressed.Add(new SuppressedEntry { kind = "unplaced", source = op.seed, reason = "parent not found: " + op.parent }); break; }
-                                        var go = new GameObject(op.name ?? "node", typeof(RectTransform));
-                                        go.transform.SetParent(parentGo.transform, false);
-                                        if (op.siblingIndex >= 0) go.transform.SetSiblingIndex(op.siblingIndex);
-                                        Apply.AddParts(go, op.components, false, Debug.LogWarning);
-                                        if (passUndo) Undo.RegisterCreatedObjectUndo(go, "Figma Unity Roundtrip Sync");
-                                        if (!string.IsNullOrEmpty(op.unity)) { bySeed[op.unity] = go; resolved[op.unity] = go; }
-                                        if (!string.IsNullOrEmpty(op.seed)) bySeed[op.seed] = go;
-                                        structuralChanges++;
-                                        break;
-                                    }
-                                    case "instantiate-prefab":
-                                    {
-                                        var parentGo = ResolveGo(op.parent, bySeed, resolved);
-                                        var assetPath = !string.IsNullOrEmpty(op.template) ? AssetDatabase.GUIDToAssetPath(op.template) : null;
-                                        var asset = !string.IsNullOrEmpty(assetPath) ? AssetDatabase.LoadAssetAtPath<GameObject>(assetPath) : null;
-                                        if (parentGo == null || asset == null)
-                                        {
-                                            suppressed.Add(new SuppressedEntry { kind = "unplaced", source = op.seed, reason = parentGo == null ? "parent not found" : "prefab asset not found" });
-                                            break;
-                                        }
-                                        var go = (GameObject)PrefabUtility.InstantiatePrefab(asset, parentGo.transform);
-                                        if (op.siblingIndex >= 0) go.transform.SetSiblingIndex(op.siblingIndex);
-                                        Apply.AddParts(go, op.components, true, Debug.LogWarning);
-                                        if (!string.IsNullOrEmpty(op.unity)) { bySeed[op.unity] = go; resolved[op.unity] = go; }
-                                        if (!string.IsNullOrEmpty(op.seed)) bySeed[op.seed] = go;
-                                        if (op.places != null)
-                                        {
-                                            var sources = Apply.ResolveAll(op.places.Select(place => place.At("source").Str()));
-                                            foreach (var place in op.places)
-                                            {
-                                                sources.TryGetValue(place.At("source").Str() ?? "", out var srcPart);
-                                                var mine = srcPart is GameObject source ? Apply.Counterpart(asset.transform, source.transform, go.transform) : null;
-                                                var placeUnity = place.At("unity").Str();
-                                                if (mine != null && !string.IsNullOrEmpty(placeUnity))
-                                                {
-                                                    Apply.AddParts(mine.gameObject, place.At("components") as List<object>, true, Debug.LogWarning);
-                                                    bySeed[placeUnity] = mine.gameObject;
-                                                    resolved[placeUnity] = mine.gameObject;
-                                                }
-                                            }
-                                        }
-                                        if (passUndo) Undo.RegisterCreatedObjectUndo(go, "Figma Unity Roundtrip Sync");
-                                        structuralChanges++;
-                                        break;
-                                    }
-                                    case "swap-prefab":
-                                    {
-                                        if (!MatchesSwap(confirmSwaps, op))
-                                            break;
-                                        if (ExecuteSwapPrefab(op, resolved, passUndo, invalidatedTargetGids, out var swappedGo, out var swapErr))
-                                        {
-                                            if (swappedGo != null)
-                                            {
-                                                if (!string.IsNullOrEmpty(op.seed)) bySeed[op.seed] = swappedGo;
-                                                var newGid = Apply.Gid(swappedGo);
-                                                if (!string.IsNullOrEmpty(newGid)) resolved[newGid] = swappedGo;
-                                            }
-                                            structuralChanges++;
-                                        }
-                                        else if (!string.IsNullOrEmpty(swapErr))
-                                        {
-                                            Debug.LogWarning("Figma Unity Roundtrip swap-prefab: " + swapErr);
-                                        }
-                                        break;
-                                    }
-                                    case "remove-go":
-                                    {
-                                        var targetGo = ResolveGo(op.target, bySeed, resolved);
-                                        if (targetGo == null || EditorUtility.IsPersistent(targetGo)) break;
-                                        CollectSubtreeGids(targetGo, invalidatedTargetGids);
-                                        if (passUndo) Undo.DestroyObjectImmediate(targetGo);
-                                        else Object.DestroyImmediate(targetGo);
-                                        structuralChanges++;
-                                        break;
-                                    }
-                                    case "reorder":
-                                    {
-                                        var targetGo = ResolveGo(op.target, bySeed, resolved);
-                                        if (targetGo == null) break;
-                                        if (!string.IsNullOrEmpty(op.parent))
-                                        {
-                                            var newParent = ResolveGo(op.parent, bySeed, resolved);
-                                            if (newParent != null && targetGo.transform.parent != newParent.transform)
-                                            {
-                                                if (passUndo) Undo.SetTransformParent(targetGo.transform, newParent.transform, "Figma Unity Roundtrip Reorder");
-                                                else targetGo.transform.SetParent(newParent.transform, false);
-                                            }
-                                        }
-                                        if (op.siblingIndex >= 0 && targetGo.transform.GetSiblingIndex() != op.siblingIndex)
-                                        {
-                                            targetGo.transform.SetSiblingIndex(op.siblingIndex);
-                                            structuralChanges++;
-                                        }
-                                        break;
-                                    }
-                                    case "set-prop":
-                                    case "set-mod":
-                                    case "revert-mod":
-                                        propOps.Add(op);
-                                        break;
-                                }
+                                if (!ExecuteSwapPrefab(op, resolved, invalidatedTargetGids, out swappedGo, out var swapErr))
+                                    throw new InvalidOperationException(swapErr ?? "Replacement failed.");
+                                confirmSwaps.Complete();
+                                swappedSeed = op.seed;
+                                var newGid = Apply.Gid(swappedGo);
+                                if (!string.IsNullOrEmpty(newGid)) resolved[newGid] = swappedGo;
+                                structuralChanges++;
                             }
-
-                            var opLeaves = new List<Leaf>(propOps.Count);
-                            var opByLeaf = new Dictionary<Leaf, TargetOp>(propOps.Count);
-                            foreach (var op in propOps)
+                            else if (op.kind == "remove-go")
                             {
-                                var l = new Leaf
-                                {
-                                    pair = new List<object> { op.source ?? "", op.field ?? "", op.target ?? "", op.property ?? "" },
-                                    declared = op.declared,
-                                    at = op.source,
-                                    value = op.value,
-                                    box = op.box,
-                                    frame = op.frame,
-                                    clear = op.kind == "revert-mod",
-                                };
-                                opLeaves.Add(l);
-                                opByLeaf[l] = op;
+                                if (string.IsNullOrEmpty(op.target)) continue;
+                                Object target = op.target == swappedSeed ? swappedGo :
+                                    resolved.TryGetValue(op.target, out var known) ? known : Apply.Resolve(op.target);
+                                var go = target as GameObject ?? (target as Component)?.gameObject;
+                                if (go == null || EditorUtility.IsPersistent(go)) continue;
+                                CollectSubtreeGids(go, invalidatedTargetGids);
+                                Undo.DestroyObjectImmediate(go);
+                                structuralChanges++;
                             }
-                            if (leaves.Count == 0 && opLeaves.Count > 0) leaves = opLeaves;
-
-                            materializedLeaves = opLeaves;
-                            ExecutePropertyLeaves(opLeaves, opByLeaf, factsByNode, resolved, batch, scratch,
-                                preWrite, writtenLeaves, dropped, dynamicChecks, clears, overrideWrites,
-                                suppressed, writtenAdd, writtenRemove);
                         }
-                        else
-                        {
-                            ExecutePropertyLeaves(leaves, null, factsByNode, resolved, batch, scratch,
-                                preWrite, writtenLeaves, dropped, dynamicChecks, clears, overrideWrites,
-                                suppressed, writtenAdd, writtenRemove);
-                        }
-
+                        ExecutePropertyLeaves(valuePlan, materializedLeaves, factsByNode, resolved, batch, scratch,
+                            checks, dropped, clears, overrideWrites, writtenRemove);
                         batch.Done();
                     }
 
@@ -1162,110 +1309,103 @@ namespace F2U
                             renderLimits[g.Key] = new List<RenderNotice> { Note("Linear text gradient reduced to its average color") };
                     }
 
-                    var verifyPool = new Dictionary<Object, SerializedObject>();
-                    try
+                    using (var snapshot = new Land.Scratch())
                     {
-                        SerializedObject VerifySo(Object target)
+                        foreach (var (target, path, before, leaf, record) in checks)
                         {
-                            if (target == null) return null;
-                            if (!verifyPool.TryGetValue(target, out var so))
-                                verifyPool[target] = so = new SerializedObject(target);
-                            return so;
-                        }
-
-                        foreach (var l in writtenLeaves.ToList())
-                        {
-                            var o = (l.resolution as Land.LandedResolution)?.target;
-                            var rp = VerifySo(o)?.FindProperty(l.Property);
-                            var now = rp != null ? Apply.Read(rp) : null;
-                            if (Json.Write(now) == Json.Write(preWrite[l])) { writtenLeaves.Remove(l); dropped.Add(("write did not take", l)); }
-                        }
-
-                        foreach (var (t, path, pre) in dynamicChecks)
-                        {
-                            var rp = VerifySo(t)?.FindProperty(path);
-                            var now = rp != null ? Apply.Read(rp) : null;
-                            if (Json.Write(now) != Json.Write(pre)) dynamicChanged++;
+                            if (PairValueExecution.Matches(snapshot, target, path, before) == false)
+                            {
+                                changed++;
+                                if (record != null && record.target == leaf.Unity && record.property == leaf.Property)
+                                    writtenAdd.Add(record);
+                            }
+                            else if (leaf != null) dropped.Add(("write did not take", leaf));
                         }
                     }
-                    finally
-                    {
-                        foreach (var so in verifyPool.Values) so.Dispose();
-                    }
 
-                    dynamicChanged += ApplyDesignLinks(answer, resolved, passUndo, msg =>
+                    changed += ApplyDesignLinks(answer, resolved, true, msg =>
                     {
                         if (!generationWarnings.Contains(msg)) generationWarnings.Add(msg);
                     });
-                    UpdateWrittenOverridesLedger(writtenAdd, writtenRemove, invalidatedTargetGids, passUndo);
+                    UpdateWrittenOverridesLedger(writtenAdd, writtenRemove, invalidatedTargetGids);
                 }
                 finally
                 {
                     AssetDatabase.StopAssetEditing();
                 }
 
-                lastSuppressed = suppressed;
-                lastReplaces = replaces;
 
+                ReviewItems.Clear();
+                var outsideFaults = answer.At("generationReport").At("outside").Arr();
+                var localFaults = answer.At("generationReport").At("local").Arr();
+                var split = outsideFaults.Count + localFaults.Count == answer.At("faults").Arr().Count;
+                void Collect(List<object> items, bool elsewhere)
+                {
+                    foreach (var item in items)
+                        ReviewItems.Add((item.At("kind").Str(), item.At("source").Str() ?? item.At("row").Arr().FirstOrDefault().Str(),
+                            item.At("field").Str(), elsewhere));
+                }
+                Collect(split ? localFaults : answer.At("faults").Arr(), false);
+                if (split) Collect(outsideFaults, true);
+                foreach (var drop in dropped)
+                    ReviewItems.Add(("dropped", drop.leaf.at ?? drop.leaf.Key, drop.leaf.FieldPath, false));
+                if (masterIssues != null) ReviewItems.Add(("component", null, null, false));
                 faultReport = string.Join("\n", new[] { faultReport, DroppedReport(dropped, resolved) }.Where(x => x != null));
                 if (faultReport.Length == 0) faultReport = null;
 
-                var passWritten = imageWrites + structuralChanges + writtenLeaves.Count + dynamicChanged + cleared;
+                var passWritten = imageWrites + structuralChanges + changed + cleared;
                 trace.Mark("write-summary", pass, passWritten);
 
-                if (passUndo)
-                {
-                    if (group < 0) Undo.CollapseUndoOperations(passGroup);
-                    Journal.Collapse(passGroup);
-                }
                 w.Commit();
+                valuePlan.Verify();
 
                 if (passWritten == 0) break;
                 lastWrites += passWritten;
             }
 
             if (lastWrites > 0)
-                AssetDatabase.SaveAssets();
+                w.Writes.SavePrefabs();
 
-            LastSuppressed = lastSuppressed;
-            LastReplaces = lastReplaces;
-            SyncDiagnosticsUpdated?.Invoke(LastSuppressed, LastReplaces);
+            valuePlan.Commit();
 
+            if (generationWarnings.Count > 0) ReviewItems.Add(("component", null, null, false));
             lastSyncIssue = masterIssues == null ? faultReport : faultReport == null ? masterIssues : masterIssues + "\n" + faultReport;
             trace.Mark("sync-end", count: lastWrites);
             if (faultReport != null) Debug.LogWarning(faultReport);
-            onSyncLeaves?.Invoke(leaves);
-            return allPassesUsedUndo;
+            onSyncLeaves?.Invoke(reportLeaves?.Count > 0 ? reportLeaves.ConvertAll(Leaf.Read) : materializedLeaves);
         }
 
         void ExecutePropertyLeaves(
+            PairValueExecution valuePlan,
             List<Leaf> targetLeaves,
-            Dictionary<Leaf, TargetOp> opByLeaf,
             Dictionary<string, object> factsByNode,
             Dictionary<string, Object> resolved,
             Apply.Batch batch,
             Land.Scratch scratch,
-            Dictionary<Leaf, object> preWrite,
-            HashSet<Leaf> writtenLeaves,
+            List<(Object target, string path, object before, Leaf leaf, WrittenOverride record)> checks,
             List<(string why, Leaf leaf)> dropped,
-            List<(Object target, string path, object pre)> dynamicChecks,
             List<(Object target, string path, Leaf leaf, WrittenOverride consume)> clears,
             List<(Object target, List<(string key, string val, Object obj)> entries, List<string> arrayPrefixes)> overrideWrites,
-            List<SuppressedEntry> suppressed,
-            List<WrittenOverride> writtenAdd,
             List<WrittenOverride> writtenRemove)
         {
+            void CollectOverrides(SerializedProperty property)
+            {
+                var target = property.serializedObject.targetObject;
+                if (target != null && PrefabUtility.IsPartOfPrefabInstance(target) && EditorUtility.IsPersistent(target)
+                    && TryOverrideEntries(property, out var entries, out var prefixes))
+                    overrideWrites.Add((target, entries, prefixes));
+            }
+
             var placed = Land.Materialize(targetLeaves, figmaKindOf, resolved, scratch, factsByNode);
-            var order = targetLeaves.Where(l => !placed.Contains(l))
-                .Concat(scratch.Objects.SelectMany(t => targetLeaves.Where(l => placed.Contains(l) && (l.resolution as Land.LandedResolution)?.target == (Object)t)));
+            var byTarget = targetLeaves.Where(placed.Contains).ToLookup(l => (l.resolution as Land.LandedResolution)?.target);
+            var order = targetLeaves.Where(l => !placed.Contains(l)).Concat(scratch.Objects.SelectMany(t => byTarget[t]));
             Transform last = null;
             var seenTargets = new HashSet<(Object target, string at)>();
             var claimedMaterials = new HashSet<string>(targetLeaves.Where(l => l.Property == "m_sharedMaterial").Select(l => l.Unity));
             foreach (var l in order.ToList())
             {
                 var r = l.resolution as Land.LandedResolution;
-                TargetOp op = null;
-                opByLeaf?.TryGetValue(l, out op);
+                var op = (l as PropertyWrite)?.Operation;
 
                 if (r != null && !r.typeRule && !r.Broken && r.target != null && !string.IsNullOrEmpty(l.at))
                     seenTargets.Add((r.target, l.at));
@@ -1282,19 +1422,7 @@ namespace F2U
                     }
                     continue;
                 }
-                if (r.driven)
-                {
-                    suppressed.Add(new SuppressedEntry
-                    {
-                        kind = "claimed",
-                        source = op?.source ?? l.at ?? l.Key,
-                        attr = op?.field ?? l.FieldPath,
-                        target = op?.target ?? l.Unity,
-                        tattr = op?.property ?? l.Property,
-                        reason = r.drivenReason ?? "Locked by Unity companion",
-                    });
-                    continue;
-                }
+                if (r.driven) continue;
                 if (!r.Landed || r.matches)
                 {
                     if (op != null && op.kind == "revert-mod" && op.consumeWritten != null)
@@ -1316,78 +1444,42 @@ namespace F2U
 
                 var p = batch.Find(l.Unity, l.Property);
                 if (p == null) { dropped.Add(("no writable property", l)); continue; }
-                preWrite[l] = Apply.Read(p);
+                var beforeWrite = Apply.Read(p);
                 if (l.Property == "m_fontAsset" && !claimedMaterials.Contains(l.Unity))
                 {
                     var material = TmpCompanion.DefaultMaterialChange(p, r.value, out var replacement);
                     if (material != null)
                     {
-                        dynamicChecks.Add((p.serializedObject.targetObject, material.propertyPath, Apply.Read(material)));
+                        checks.Add((p.serializedObject.targetObject, material.propertyPath, Apply.Read(material), null, null));
                         material.objectReferenceValue = replacement;
                     }
                 }
                 p.serializedObject.CopyFromSerializedProperty(r.value);
                 var targetObject = p.serializedObject.targetObject;
                 var isPrefabMod = op != null ? op.kind == "set-mod" : (targetObject != null && PrefabUtility.IsPartOfPrefabInstance(targetObject));
-                if (targetObject != null
-                    && PrefabUtility.IsPartOfPrefabInstance(targetObject)
-                    && EditorUtility.IsPersistent(targetObject)
-                    && TryOverrideEntries(p, out var ovEntries, out var arrPrefixes))
-                {
-                    overrideWrites.Add((targetObject, ovEntries, arrPrefixes));
-                }
-                if (isPrefabMod)
-                {
-                    if (op?.recordWritten != null) writtenAdd.Add(op.recordWritten);
-                    else if (!string.IsNullOrEmpty(l.at ?? l.Key) && !string.IsNullOrEmpty(l.Unity) && !string.IsNullOrEmpty(l.Property))
-                        writtenAdd.Add(new WrittenOverride { source = l.at ?? l.Key, target = l.Unity, property = l.Property });
-                }
-                writtenLeaves.Add(l);
+                CollectOverrides(p);
+                var record = isPrefabMod ? op?.recordWritten : null;
+                if (isPrefabMod && record == null && !string.IsNullOrEmpty(l.at ?? l.Key) &&
+                    !string.IsNullOrEmpty(l.Unity) && !string.IsNullOrEmpty(l.Property))
+                    record = new WrittenOverride { source = l.at ?? l.Key, target = l.Unity, property = l.Property };
+                checks.Add((targetObject, l.Property, beforeWrite, l, record));
             }
 
             foreach (var (targetObj, atKey) in seenTargets)
             {
-                IReadOnlyDictionary<string, object> nodeFacts = null;
-                if (factsByNode != null && factsByNode.TryGetValue(atKey, out var rawFacts))
-                    nodeFacts = rawFacts as IReadOnlyDictionary<string, object>;
-                foreach (var wWrite in RoundtripCompanions.CollectDynamicWrites(targetObj, nodeFacts))
+                foreach (var (wWrite,before,after) in valuePlan.Related(targetObj,atKey))
                 {
-                    if (wWrite?.Target == null || string.IsNullOrEmpty(wWrite.PropertyPath) || wWrite.ApplyValue == null) continue;
-                    if (RoundtripCompanions.IsLocked(wWrite.Target, wWrite.PropertyPath, nodeFacts, out var dynLockReason))
-                    {
-                        suppressed.Add(new SuppressedEntry
-                        {
-                            kind = "claimed",
-                            source = atKey,
-                            target = Apply.Gid(wWrite.Target),
-                            tattr = wWrite.PropertyPath,
-                            reason = dynLockReason ?? "Locked by Unity companion",
-                        });
-                        continue;
-                    }
+                    if (Json.Write(before)==Json.Write(after)) continue;
                     var gid = Apply.Gid(wWrite.Target);
-                    if (string.IsNullOrEmpty(gid)) continue;
                     resolved[gid] = wWrite.Target;
                     var wp = batch.Find(gid, wWrite.PropertyPath);
-                    if (wp == null) continue;
-                    dynamicChecks.Add((wWrite.Target, wWrite.PropertyPath, Apply.Read(wp)));
+                    if (wp == null || Json.Write(Apply.Read(wp))!=Json.Write(before))
+                        throw new InvalidOperationException("关联字段已变化 " + wWrite.PropertyPath);
+                    checks.Add((wWrite.Target, wWrite.PropertyPath, before, null, null));
                     wWrite.ApplyValue(wp);
-                    var wt = wp.serializedObject.targetObject;
-                    if (wt != null && PrefabUtility.IsPartOfPrefabInstance(wt) && EditorUtility.IsPersistent(wt)
-                        && TryOverrideEntries(wp, out var ovEntries, out var arrPrefixes))
-                    {
-                        overrideWrites.Add((wt, ovEntries, arrPrefixes));
-                    }
+                    CollectOverrides(wp);
                 }
             }
-        }
-
-        static GameObject ResolveGo(string gid, Dictionary<string, GameObject> bySeed, Dictionary<string, Object> resolved)
-        {
-            if (string.IsNullOrEmpty(gid)) return null;
-            if (bySeed.TryGetValue(gid, out var seeded) && seeded != null) return seeded;
-            var obj = resolved != null && resolved.TryGetValue(gid, out var rObj) ? rObj : Apply.Resolve(gid);
-            return obj as GameObject ?? (obj as Component)?.gameObject;
         }
 
         static void CollectSubtreeGids(GameObject root, HashSet<string> outGids)
@@ -1406,7 +1498,7 @@ namespace F2U
             }
         }
 
-        bool ExecuteSwapPrefab(TargetOp op, Dictionary<string, Object> resolved, bool passUndo, HashSet<string> invalidatedGids, out GameObject newGo, out string error)
+        bool ExecuteSwapPrefab(TargetOp op, Dictionary<string, Object> resolved, HashSet<string> invalidatedGids, out GameObject newGo, out string error)
         {
             newGo = null;
             error = null;
@@ -1437,15 +1529,8 @@ namespace F2U
             if (!string.IsNullOrEmpty(remapWarn)) Debug.LogWarning("Figma Unity Roundtrip swap-prefab: " + remapWarn);
 
             var newGid = Apply.Gid(newGo);
-            if (passUndo)
-            {
-                Undo.RegisterCreatedObjectUndo(newGo, "Figma Unity Roundtrip Swap Prefab");
-                Undo.DestroyObjectImmediate(oldGo);
-            }
-            else
-            {
-                Object.DestroyImmediate(oldGo);
-            }
+            Undo.RegisterCreatedObjectUndo(newGo, "Figma Unity Roundtrip Swap Prefab");
+            Undo.DestroyObjectImmediate(oldGo);
             if (scene.IsValid())
                 UnityEditor.SceneManagement.EditorSceneManager.MarkSceneDirty(scene);
 
@@ -1457,7 +1542,7 @@ namespace F2U
                 {
                     var movedText = Apply.Move(oldText, op.target, newGid, newGo);
                     if (movedText != oldText)
-                        w.WriteRecordsAtomic(recordsFile, movedText, useUndo: passUndo, label: "Figma Unity Roundtrip Swap Prefab");
+                        w.WriteRecordsAtomic(recordsFile, movedText, useUndo: true, label: "Figma Unity Roundtrip Swap Prefab");
                 }
             }
             return true;
@@ -1466,8 +1551,7 @@ namespace F2U
         void UpdateWrittenOverridesLedger(
             List<WrittenOverride> add,
             List<WrittenOverride> remove,
-            HashSet<string> invalidatedGids,
-            bool passUndo)
+            HashSet<string> invalidatedGids)
         {
             if (add.Count == 0 && remove.Count == 0 && invalidatedGids.Count == 0) return;
             var doc = w.CurrentDoc;
@@ -1522,7 +1606,7 @@ namespace F2U
             var rows = w.RowsAt(recordsFile);
             var table = Workspace.TableOf(w.TextOf(recordsFile));
             var nextText = Workspace.RecordsText(rows, nextWritten, table);
-            w.WriteRecordsAtomic(recordsFile, nextText, useUndo: passUndo, label: "Figma Unity Roundtrip Sync");
+            w.WriteRecordsAtomic(recordsFile, nextText, useUndo: true, label: "Figma Unity Roundtrip Sync");
         }
 
         // Children added to an instance are addressed in the containing
@@ -1553,6 +1637,7 @@ namespace F2U
             }
 
             var path = AssetDatabase.GetAssetPath(target);
+            w.Writes?.Track(path);
             var before = File.ReadAllText(path);
             var assetRoot = AssetDatabase.LoadAssetAtPath<GameObject>(path);
             var contents = PrefabUtility.LoadPrefabContents(path);
@@ -1624,6 +1709,7 @@ namespace F2U
         async Task<(Dictionary<string, object> answer, string recordsFile, string recordsText)> AskAdd(int doc, string id, string name,
             string into, bool refresh, string componentRoot = null, List<object> componentSlots = null, List<object> additiveTypes = null)
         {
+            ValueBaseline.CheckMigration(w);
             var docs = w.KernelDocs();
             var docPath = doc >= 0 && doc < docs.Count ? docs[doc] as string : w.CurrentDoc;
             var recordsFile = RoundtripSettings.RecordsFile(docPath);
@@ -1635,7 +1721,7 @@ namespace F2U
                 if (additiveTypes != null) ask["additiveTypes"] = additiveTypes;
             }
             RoundtripWindow.LogGesture("add", ask);
-            var answer = Checked(await Kernel.Run("add", reqFactory(ask)));
+            var answer = Checked(await RequestPlan("add", reqFactory(ask)));
             if (!answer.At("ok").Flag()) return (null, recordsFile, null);
             var addFaults = FaultReport.Of(answer, "add " + name);
             if (addFaults != null)
@@ -1724,15 +1810,15 @@ namespace F2U
             Dictionary<string, GameObject> created, string path, bool automatic)
         {
             var members = new Dictionary<string, GameObject>();
-            var required = new List<string>();
+            var requiredKeys = new List<string>();
             foreach (var entry in answer.At("added").Arr())
             {
-                required.Add(entry.At("bindingKey").Str());
+                requiredKeys.Add(entry.At("bindingKey").Str());
                 foreach (var part in new[] { entry }.Concat(entry.At("places").Arr()).Concat(entry.At("members").Arr()))
                 {
                     var key = part.At("bindingKey").Str();
                     if (string.IsNullOrEmpty(key)) continue;
-                    if (automatic && part != entry) required.Add(key);
+                    if (automatic && part != entry) requiredKeys.Add(key);
                     if (!created.TryGetValue(part.At("unity").Str(), out var go)) continue;
                     var member = PrefabUtility.GetCorrespondingObjectFromSourceAtPath(go, path);
                     if (member != null)
@@ -1743,7 +1829,7 @@ namespace F2U
             }
             string ResolvePart(string key, string addr) =>
                 members.TryGetValue(key, out var go) ? Apply.Gid(Apply.GetPartByAddr(go, addr)) : null;
-            return GeneratedPrefab.Bindings(componentRoot, required, fields, ResolvePart, automatic ? generationWarnings.Add : null);
+            return GeneratedPrefab.Bindings(componentRoot, requiredKeys, fields, ResolvePart, automatic ? generationWarnings.Add : null);
         }
 
         async Task GenerateAsset(string id, string name, List<Object> made, string folder, int group,
@@ -1801,6 +1887,7 @@ namespace F2U
             var file = automatic ? GeneratedPrefab.ComponentFile(name, componentRoot)
                 : new string(name.Select(c => c == '/' || Path.GetInvalidFileNameChars().Contains(c) ? '_' : c).ToArray()).Trim();
             var path = AssetDatabase.GenerateUniqueAssetPath(dir + "/" + (file.Length > 0 ? file : "Roundtrip") + ".prefab");
+            w.Writes?.Track(path);
             var places = Apply.Placeholders(objects, kernels);
             GameObject asset;
             try

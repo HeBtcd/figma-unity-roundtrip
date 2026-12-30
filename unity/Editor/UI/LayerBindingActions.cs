@@ -22,10 +22,6 @@ namespace F2U
             }
         }
 
-        bool DocumentEditable(string doc) => CanEditRules && !string.IsNullOrEmpty(doc)
-            && RoundtripSettings.SamePath(doc, RoundtripSettings.DocumentRule(W.CurrentDoc))
-            && W.IsWriteTarget(doc) && EditorState.CurrentWriteTarget(W, out _) != null;
-
         void InspectPrefab(string gid)
         {
             var obj = targetPane.JumpToObject(gid);
@@ -35,7 +31,7 @@ namespace F2U
         void ChooseLayerPrefab(TreeNode node, string key, string[] targets, Vector2 anchor)
         {
             var doc = RoundtripSettings.DocumentRule(W.CurrentDoc);
-            if (!DocumentEditable(doc))
+            if (!actions.DocumentEditable(doc))
             {
                 Dispatch(EditorCmd.ReportError("Choose Document as the write target in Rules first."));
                 return;
@@ -51,7 +47,7 @@ namespace F2U
             var count = foldState.Nodes.Count(x => x.names.Contains(key));
             pickerPopup.Show(anchor, entries, item =>
             {
-                if (!DocumentEditable(doc) || version != W.WorkspaceVersion ||
+                if (!actions.DocumentEditable(doc) || version != W.WorkspaceVersion ||
                     treePane.ConflictKey(foldState.FindNode(node.id)) != key) return;
                 PairFromLayer(new List<object> { key, "", item.value as string, "" });
             }, caption: $"Choose prefab for {count} {(count == 1 ? "layer" : "layers")}");
@@ -73,7 +69,7 @@ namespace F2U
             var doc = RoundtripSettings.DocumentRule(W.CurrentDoc);
             if (string.IsNullOrEmpty(doc)) return;
             var version = W.WorkspaceVersion;
-            bool Current() => DocumentEditable(doc) && version == W.WorkspaceVersion && foldState.FindNode(node.id) != null;
+            bool Current() => actions.DocumentEditable(doc) && version == W.WorkspaceVersion && foldState.FindNode(node.id) != null;
             var writable = Current() ? DropdownMenuAction.Status.Normal : DropdownMenuAction.Status.Disabled;
             var declarations = ObjectDeclarations().Where(d => node.names.Contains(d.row[0].Str()));
             var opened = new HashSet<string>();
@@ -103,7 +99,7 @@ namespace F2U
                         if (opened.Add("restore:" + guid))
                             menu.AppendAction($"Restore {title} in this document", _ =>
                             {
-                                if (Current() && W.SetPrefabExcluded(guid, false)) RefreshRuleState();
+                                if (Current() && actions.ExcludePrefab(doc, version, guid, false)) RefreshRuleState();
                             }, writable);
                         continue;
                     }
@@ -112,7 +108,7 @@ namespace F2U
                     var verb = excluded ? "Restore" : "Stop using";
                     menu.AppendAction($"{verb} {title} for {suffix} [{NativeUi.SafeMenuText(source)}]", _ =>
                     {
-                        if (Current() && W.SetRuleExcluded(table, row, !excluded)) RefreshRuleState();
+                        if (Current() && actions.ExcludeRule(doc, version, table, row, !excluded)) RefreshRuleState();
                     }, writable);
                 }
             }
@@ -145,18 +141,7 @@ namespace F2U
             var title = expanded ? "Restore default for " : "Use layers for ";
             menu.AppendAction(title + label + " (next generation in this document)", _ =>
             {
-                if (!DocumentEditable(doc) || version != W.WorkspaceVersion) return;
-                var before = W.TextOf(doc);
-                var table = Workspace.TableOf(before);
-                if (before != null && table == null) return;
-                if (table != null && table.TryGetValue("expandComponents", out var raw) && !(raw is List<object>)) return;
-                var keys = table.At("expandComponents").Arr();
-                if (expanded) keys.RemoveAll(k => k.Str() == key);
-                else if (!keys.Contains(key)) keys.Add(key);
-                var text = Json.WithMember(before ?? "{\"pairs\":[]}", "expandComponents", keys.Count > 0 ? keys : null);
-                Undo.IncrementCurrentGroup();
-                W.Change(title + label, doc, text, before: before);
-                RefreshRuleState();
+                if (actions.SetExpanded(doc, version, key, !expanded, title + label)) RefreshRuleState();
             }, writable);
             return true;
         }
@@ -180,9 +165,9 @@ namespace F2U
             var title = NativeUi.SafeMenuText(asset.name);
             menu.AppendAction(off ? $"Restore {title} in this document" : $"Stop using {title} throughout this document", _ =>
             {
-                if (DocumentEditable(doc) && version == W.WorkspaceVersion && W.SetPrefabExcluded(guid, !off))
+                if (actions.ExcludePrefab(doc, version, guid, !off))
                     RefreshRuleState();
-            }, DocumentEditable(doc) ? DropdownMenuAction.Status.Normal : DropdownMenuAction.Status.Disabled);
+            }, actions.DocumentEditable(doc) ? DropdownMenuAction.Status.Normal : DropdownMenuAction.Status.Disabled);
         }
     }
 }

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Threading.Tasks;
 using HeBtcd.EditorSimulator;
 using HeBtcd.EditorSimulator.Core;
 using UnityEditor;
@@ -38,6 +39,12 @@ namespace F2U.SimulatorBridge
                     return new JsonObjectBuilder()
                         .Set("busy", w.state.AnyBusy)
                         .Set("blockingBusy", w.state.BlockingBusy)
+                        .Set("validationPending", w.ValidationPending)
+                        .Set("validationQueued", w.ValidationQueued)
+                        .Set("undone", _undone)
+                        .Set("validationGate", _waiting == null ? 0 : _step)
+                        .Set("excludedCount", w.ExcludedCount)
+                        .Set("writeTarget", w.WriteTarget ?? string.Empty)
                         .Set("previewBusy", w.state.IsBusy(BusyDomain.Preview))
                         .Set("busyLabel", w.state.BusyLabel ?? string.Empty)
                         .Set("doc", w.CurrentDocPath ?? string.Empty)
@@ -45,6 +52,8 @@ namespace F2U.SimulatorBridge
                         .Set("shownCount", tp != null ? tp.ShownCount : 0)
                         .Set("selectedCount", tp != null ? tp.SelectedCount : 0)
                         .Set("error", w.CurrentError ?? string.Empty)
+                        .Set("previewError", w.PreviewError ?? string.Empty)
+                        .Set("lastCompletedDetail", w.LastCompletedDetail ?? string.Empty)
                         .Set("pendingRuleFiles", EditorState.PendingRuleFileCount())
                         .Build();
                 }
@@ -57,6 +66,9 @@ namespace F2U.SimulatorBridge
                         .Set("name", node.name ?? string.Empty)
                         .Set("type", node.type ?? string.Empty)
                         .Set("state", node.state ?? string.Empty)
+                        .Set("parent", node.parent ?? string.Empty)
+                        .Set("correspondence", node.corrKind ?? string.Empty)
+                        .Set("validationPending", node.validationPending)
                         .Set("unity", node.unity != null ? JsonValue.FromString(node.unity) : JsonValue.Null)
                         .Set("skip", node.skip != null ? JsonValue.FromString(node.skip) : JsonValue.Null)
                         .Set("pass", node.pass != null ? JsonValue.FromString(node.pass) : JsonValue.Null)
@@ -83,6 +95,18 @@ namespace F2U.SimulatorBridge
         static FileChannel _channel;
         static string _channelDir;
         static bool _lifecycleHooked;
+        static TaskCompletionSource<bool> _waiting;
+        static int _step;
+        static bool _undone;
+        static void ObserveHistory(in UndoRedoInfo info) => _undone = !info.isRedo;
+
+        static Task PauseValidation()
+        {
+            if (_waiting != null) throw new InvalidOperationException("Validation step already pending");
+            _step++;
+            _waiting = new TaskCompletionSource<bool>();
+            return _waiting.Task;
+        }
 
         static RoundtripSimulatorHost()
         {
@@ -157,6 +181,12 @@ namespace F2U.SimulatorBridge
 
             DisposeChannel();
             _attachedWindow = window;
+            if (Application.isBatchMode && ReadCliArg("-f2uVerify") == "step")
+            {
+                _undone = false;
+                Undo.undoRedoEvent += ObserveHistory;
+                window.BeforeValidationCommit = PauseValidation;
+            }
             _channelDir = fullDir;
             _session = new EditorSimulatorSession(window, new RoundtripDataReader(window));
             EnsureRootToken();
@@ -178,6 +208,18 @@ namespace F2U.SimulatorBridge
         static void EnsureRootToken()
         {
             if (_attachedWindow == null) return;
+            if (_attachedWindow.BeforeValidationCommit != null && File.Exists(Path.Combine(_channelDir, "stop-verification")))
+            {
+                DisposeChannel();
+                EditorApplication.Exit(0);
+                return;
+            }
+            if (_waiting != null && File.Exists(Path.Combine(_channelDir, "release-" + _step)))
+            {
+                var ready = _waiting;
+                _waiting = null;
+                ready.TrySetResult(true);
+            }
             var root = _attachedWindow.rootVisualElement;
             if (root != null && !(root.userData is RootFactToken))
                 root.userData = new RootFactToken(_attachedWindow);
@@ -185,6 +227,10 @@ namespace F2U.SimulatorBridge
 
         static void DisposeChannel()
         {
+            Undo.undoRedoEvent -= ObserveHistory;
+            if (_attachedWindow != null) _attachedWindow.BeforeValidationCommit = null;
+            _waiting?.TrySetCanceled();
+            _waiting = null;
             if (_channel != null)
             {
                 _channel.Dispose();

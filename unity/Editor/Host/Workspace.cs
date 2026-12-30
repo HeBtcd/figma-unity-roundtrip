@@ -10,53 +10,6 @@ using UnityEngine.UIElements;
 
 namespace F2U
 {
-    readonly struct RowKey : IEquatable<RowKey>
-    {
-        public readonly string A;
-        public readonly string B;
-        public readonly string C;
-        public readonly string D;
-
-        public RowKey(string a, string b, string c, string d)
-        {
-            A = a ?? "";
-            B = b ?? "";
-            C = c ?? "";
-            D = d ?? "";
-        }
-
-        public static bool TryFrom(List<object> row, out RowKey key)
-        {
-            if (row == null || row.Count != 4)
-            {
-                key = default;
-                return false;
-            }
-            key = new RowKey(row[0] as string, row[1] as string, row[2] as string, row[3] as string);
-            return true;
-        }
-
-        public bool Equals(RowKey other) =>
-            string.Equals(A, other.A, StringComparison.Ordinal)
-            && string.Equals(B, other.B, StringComparison.Ordinal)
-            && string.Equals(C, other.C, StringComparison.Ordinal)
-            && string.Equals(D, other.D, StringComparison.Ordinal);
-
-        public override bool Equals(object obj) => obj is RowKey other && Equals(other);
-
-        public override int GetHashCode()
-        {
-            unchecked
-            {
-                var h = StringComparer.Ordinal.GetHashCode(A);
-                h = (h * 397) ^ StringComparer.Ordinal.GetHashCode(B);
-                h = (h * 397) ^ StringComparer.Ordinal.GetHashCode(C);
-                h = (h * 397) ^ StringComparer.Ordinal.GetHashCode(D);
-                return h;
-            }
-        }
-    }
-
     // The journal owns the file snapshots. Registering Workspace itself would also
     // restore unrelated drafts, discarded edits, and the document open at the time.
     sealed class WorkspaceUndo : ScriptableSingleton<WorkspaceUndo>
@@ -272,9 +225,11 @@ namespace F2U
             public string key;
             public bool remove;
             public string ruleBaseHash;
+            internal Pending Copy() => (Pending)MemberwiseClone();
             [NonSerialized] public string text;
             [NonSerialized] public int rev;
         }
+        [NonSerialized] internal Journal.Transaction Writes;
         public List<Pending> pending = new List<Pending>();
 
         static void AssignPendingText(Pending p, string content)
@@ -353,6 +308,7 @@ namespace F2U
             // Each edit tracks either scene objects or generated prefabs. Keep the
             // original GUID alongside each prefab path in case that path is reused.
             var prefabs = assets?.Select(NormPath).Where(IsPrefabPath).ToList();
+            Writes?.Track(path);
             var edit = new Edit
             {
                 group = Undo.GetCurrentGroup(), path = path,
@@ -483,7 +439,7 @@ namespace F2U
                     AssetDatabase.ImportAsset(path);
             }
             if (movedAssets) AssetDatabase.Refresh();
-            if (wroteRecords) EditorApplication.delayCall += () => RoundtripWindow.Changed();
+            if (wroteRecords && (movedAssets || mine.Any(e => e.made?.Count > 0 || e.path != null && IsPrefabPath(e.path)))) EditorApplication.delayCall += () => RoundtripWindow.Changed();
             w.InvalidateCache();
         }
 
@@ -657,23 +613,6 @@ namespace F2U
         public List<List<string>> WrittenOverridesAt(string path) =>
             Materialize(path).writtenOverrides.Select(w => new List<string>(w)).ToList();
 
-        public List<object> WrittenOverridesRequest()
-        {
-            var seen = new HashSet<string>(StringComparer.Ordinal);
-            var outList = new List<object>();
-            foreach (var recPath in RecordTables())
-            {
-                foreach (var w in Materialize(recPath).writtenOverrides)
-                {
-                    if (w == null || w.Count != 3 || Apply.DeadGid(w[1])) continue;
-                    var key = w[0] + "\v" + w[1] + "\v" + w[2];
-                    if (!seen.Add(key)) continue;
-                    outList.Add(new List<object> { w[0], w[1], w[2] });
-                }
-            }
-            return outList;
-        }
-
         public bool HasWrittenOverride(string targetGid, string propPath)
         {
             if (string.IsNullOrEmpty(targetGid) || string.IsNullOrEmpty(propPath)) return false;
@@ -739,6 +678,7 @@ namespace F2U
         {
             if (string.IsNullOrEmpty(path)) return;
             var norm = NormPath(path);
+            Writes?.Track(norm);
             if (useUndo)
             {
                 Change(label, norm, content);
@@ -800,16 +740,18 @@ namespace F2U
 
         public static string PairsText(IEnumerable<List<object>> rows, Dictionary<string, object> table)
         {
+            var rowList = (rows ?? Enumerable.Empty<List<object>>()).ToList();
             var sb = new System.Text.StringBuilder("{");
             if (table != null)
                 foreach (var kv in table)
-                    if (kv.Key != "format" && kv.Key != "pairs")
+                    if (kv.Key != "pairs")
                     {
+                        object value = kv.Value;
                         if (sb.Length > 1) sb.Append(",");
-                        sb.Append("\n  ").Append(Json.Write(kv.Key)).Append(": ").Append(Json.Write(kv.Value));
+                        sb.Append("\n  ").Append(Json.Write(kv.Key)).Append(": ").Append(Json.Write(value));
                     }
             if (sb.Length > 1) sb.Append(",");
-            sb.Append("\n  \"pairs\": ").Append(EncodedRows(rows)).Append("\n}\n");
+            sb.Append("\n  \"pairs\": ").Append(EncodedRows(rowList)).Append("\n}\n");
             return sb.ToString();
         }
 
@@ -908,7 +850,8 @@ namespace F2U
             var excluded = table.At(Exclusions).Arr();
             if (excluded.RemoveAll(e => added.Any(r => MatchesExclusion(e, file, r))) > 0)
                 before = Json.WithMember(before, Exclusions, excluded.Count == 0 ? null : excluded);
-            return Json.WithEncodedMember(before, "pairs", EncodedRows(rows));
+            before = Json.WithEncodedMember(before, "pairs", EncodedRows(rows));
+            return before;
         }
 
         static bool LegacyDisabled(List<object> guids, List<object> row) =>
@@ -986,45 +929,19 @@ namespace F2U
             return true;
         }
 
-        // Ignore stale exclusions when a source changes. Only submit present, valid rows
-        // to the shell's per-table {rows, remove} patch, after applying the legacy filter.
-        (List<object> rows, HashSet<RowKey> excluded) RuleRows(string source)
+        RuleTable RulesAt(string source)
         {
             var table = DocumentTable;
             var guids = table.At("useFigmaLayers").Arr();
-            var rows = RowsReadOnlyAt(source).Where(r => !LegacyDisabled(guids, r)).Cast<object>().ToList();
-            var excluded = new HashSet<RowKey>();
-            foreach (var entry in table.At(Exclusions).Arr())
-            {
-                if (!RoundtripSettings.SamePath(entry.At("table").Str(), source)) continue;
-                var row = entry.At("row").Arr();
-                if (row.All(v => v is string) && RowKey.TryFrom(row, out var key)) excluded.Add(key);
-            }
-            if (table.At(Exclusions).Arr().Count > 0)
-                foreach (var row in rows.Cast<List<object>>())
-                    if (MemberWithoutPrefab(row) && RowKey.TryFrom(row, out var key)) excluded.Add(key);
-            return (rows, excluded);
+            var rows = RowsReadOnlyAt(source).Where(r => !LegacyDisabled(guids, r)).ToList();
+            var entries = table.At(Exclusions).Arr();
+            var removed = entries.Where(e => RoundtripSettings.SamePath(e.At("table").Str(), source))
+                .Select(e => e.At("row").Arr());
+            if (entries.Count != 0) removed = removed.Concat(rows.Where(MemberWithoutPrefab));
+            return new RuleTable(rows, removed);
         }
 
-        public IEnumerable<List<object>> EffectiveRowsAt(string source)
-        {
-            var (rows, excluded) = RuleRows(source);
-            return rows.Cast<List<object>>().Where(row => !RowKey.TryFrom(row, out var key) || !excluded.Contains(key));
-        }
-
-        public List<object> PairsRequest()
-        {
-            var pairs = new List<object>();
-            foreach (var source in Tables())
-            {
-                var (rows, excluded) = RuleRows(source);
-                var remove = excluded.Count == 0 ? null : rows.Where(r =>
-                    RowKey.TryFrom(r.Arr(), out var key) && excluded.Contains(key)).ToList();
-                if (remove == null || remove.Count == 0) pairs.Add(rows);
-                else pairs.Add(new Dictionary<string, object> { ["rows"] = rows, ["remove"] = remove });
-            }
-            return pairs;
-        }
+        public IEnumerable<List<object>> EffectiveRowsAt(string source) => RulesAt(source).Effective;
 
         public object PrefabRule(string section, string key)
         {
@@ -1089,25 +1006,13 @@ namespace F2U
             }
         }
 
-        static List<object> RecordRows(IEnumerable<string> tables, Func<string, List<List<object>>> rowsAt) => tables
-            .SelectMany(rowsAt)
-            .Where(r => r != null && !(r.Count >= 3 && r[2] is string g && Apply.DeadGid(g)))
-            .Cast<object>().ToList();
-
-        internal void KernelRequests(out List<object> pairs, out List<object> records, out List<object> made) =>
-            KernelRequests(out pairs, out records, out made, out _);
-
-        internal void KernelRequests(out List<object> pairs, out List<object> records, out List<object> made, out List<object> writtenOverrides) =>
-            KernelRequests(out pairs, out records, out made, out writtenOverrides, out _, out _);
-
-        internal void KernelRequests(out List<object> pairs, out List<object> records, out List<object> made,
-            out List<object> writtenOverrides, out List<object> generatedComponents, out Dictionary<string, object> prefabSlots)
+        internal Dictionary<string, object> KernelSnapshot()
         {
-            var recordTables = RecordTables();
-            pairs = PairsRequest();
-            generatedComponents = new List<object>();
-            prefabSlots = new Dictionary<string, object>();
-            var savedSlots = string.IsNullOrEmpty(CurrentDoc) ? null : TableAt(RoundtripSettings.RecordsFile(CurrentDoc)).At("prefabSlots");
+            var pairs = Tables().Select(t => RulesAt(t).Patch()).ToList();
+            var generatedComponents = new List<object>();
+            var prefabSlots = new Dictionary<string, object>();
+            var document = string.IsNullOrEmpty(CurrentDoc) ? null : TableAt(RoundtripSettings.RecordsFile(CurrentDoc));
+            var savedSlots = document.At("prefabSlots");
             foreach (var (key, rows) in ValidGeneratedBindings())
             {
                 generatedComponents.Add(key);
@@ -1117,9 +1022,23 @@ namespace F2U
                 if (savedSlots.At(key) is List<object> slots && slots.Count > 0 && slots.All(s => s is string))
                     prefabSlots[key] = slots;
             }
-            records = RecordRows(recordTables, p => Materialize(p).rows);
-            made = MadeRows(recordTables, p => Materialize(p).rows);
-            writtenOverrides = WrittenOverridesRequest();
+            var tables = RecordTables().Select(Materialize).ToList();
+            var rowsByAsset = tables.SelectMany(t => t.rows).ToList();
+            var seen = new HashSet<(string, string, string)>();
+            return new Dictionary<string, object>
+            {
+                ["docs"] = KernelDocs(),
+                ["pairs"] = pairs,
+                ["generatedComponents"] = generatedComponents,
+                ["prefabSlots"] = prefabSlots,
+                ["records"] = rowsByAsset.Where(r => !Apply.DeadGid(r[2].Str())).Cast<object>().ToList(),
+                ["made"] = rowsByAsset.Where(r => r[1].Str() == "" && r[3].Str() == "").Select(r => r[2]).Distinct().ToList(),
+                ["writtenOverrides"] = tables.SelectMany(t => t.writtenOverrides)
+                    .Where(w => !Apply.DeadGid(w[1]) && seen.Add((w[0], w[1], w[2])))
+                    .Select(w => (object)w.Cast<object>().ToList()).ToList(),
+                ["detachedNodes"] = document.At("detachedNodes").Arr(),
+                ["companionWrites"] = RoundtripCompanions.BindingRows()
+            };
         }
 
         public int SweepDead(string label = "Sweep Dead Pairings")
@@ -1145,13 +1064,6 @@ namespace F2U
             }
             return cut;
         }
-
-        public List<object> MadeRequest() => MadeRows(RecordTables(), RowsAt);
-
-        static List<object> MadeRows(IEnumerable<string> tables, Func<string, List<List<object>>> rowsAt) =>
-            tables.Where(RoundtripSettings.IsRecords).SelectMany(rowsAt)
-            .Where(r => r != null && r.Count == 4 && r[1] as string == "" && r[3] as string == "" && r[2] is string)
-            .Select(r => r[2]).Distinct().ToList();
 
         public bool WritePending(string under = null)
         {
@@ -1179,6 +1091,7 @@ namespace F2U
             {
                 var p = pending[i];
                 if (!Selected(p)) continue;
+                Writes?.Track(p.path);
                 string content;
                 bool storageError;
                 var hasContent = PendingContent(p, out content, out storageError);

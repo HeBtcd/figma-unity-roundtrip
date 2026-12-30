@@ -1,3 +1,4 @@
+using System.Linq;
 using System;
 using System.Collections.Generic;
 using UnityEditor;
@@ -39,12 +40,6 @@ namespace F2U
             img.style.height = size;
             img.style.flexShrink = 0;
             return img;
-        }
-
-        sealed class BindIndicatorRefs
-        {
-            public VisualElement Icon;
-            public Label Count;
         }
 
         static readonly string[] StatusPillKindClasses =
@@ -94,34 +89,29 @@ namespace F2U
             var icon = EditorIcons.Create(EditorIconKind.Linked, Mathf.Max(11f, Mathf.Round(IconSize * 0.85f)));
             slot.Add(icon);
 
-            var countLabel = new Label { pickingMode = PickingMode.Ignore };
-            countLabel.AddToClassList("f2u-bind-count");
-            countLabel.style.display = DisplayStyle.None;
-            slot.Add(countLabel);
-
-            slot.userData = new BindIndicatorRefs { Icon = icon, Count = countLabel };
             return slot;
         }
 
-        public static void SetBindIndicator(VisualElement slot, string state, int count, string tooltip)
+        public static string OptionLabel(string value)
+        {
+            if (string.IsNullOrEmpty(value)) return "";
+            return char.ToUpperInvariant(value[0]) + value.Substring(1).Replace('_', ' ').ToLowerInvariant();
+        }
+
+        public static string PropertyName(string path) =>
+            string.Join(" ", (path ?? "").Split('.').Select(UnityEditor.ObjectNames.NicifyVariableName));
+
+        public static void SetBindIndicator(VisualElement slot, string state, string tooltip)
         {
             if (slot == null) return;
             slot.RemoveFromClassList("f2u-bind-indicator--inherited");
             slot.RemoveFromClassList("f2u-row-bind--inherited");
-
-            var refs = slot.userData as BindIndicatorRefs;
-            var countLabel = refs != null ? refs.Count : slot.Q<Label>(className: "f2u-bind-count");
 
             if (state != "direct" && state != "inherited")
             {
                 slot.tooltip = null;
                 slot.pickingMode = PickingMode.Ignore;
                 slot.style.display = DisplayStyle.None;
-                if (countLabel != null)
-                {
-                    countLabel.text = string.Empty;
-                    countLabel.style.display = DisplayStyle.None;
-                }
                 return;
             }
 
@@ -130,22 +120,6 @@ namespace F2U
                 slot.AddToClassList("f2u-bind-indicator--inherited");
                 slot.AddToClassList("f2u-row-bind--inherited");
             }
-            if (refs?.Icon != null) EditorIcons.SetKind(refs.Icon, EditorIconKind.Linked);
-
-            if (countLabel != null)
-            {
-                if (count > 1)
-                {
-                    countLabel.text = $"×{count}";
-                    countLabel.style.display = DisplayStyle.Flex;
-                }
-                else
-                {
-                    countLabel.text = string.Empty;
-                    countLabel.style.display = DisplayStyle.None;
-                }
-            }
-
             slot.tooltip = string.IsNullOrEmpty(tooltip) ? null : tooltip;
             slot.pickingMode = PickingMode.Position;
             slot.style.display = DisplayStyle.Flex;
@@ -236,7 +210,7 @@ namespace F2U
             var resolved = Apply.ResolveAll(missing);
             foreach (var k in missing)
             {
-                TargetLabelCache[k] = resolved.TryGetValue(k, out var obj) && obj != null ? obj.name : k;
+                TargetLabelCache[k] = resolved.TryGetValue(k, out var obj) && obj != null ? obj.name : "Missing target";
             }
         }
 
@@ -246,7 +220,7 @@ namespace F2U
             if (TargetLabelCache.TryGetValue(targetKey, out var cached)) return cached;
             if (targetKey.StartsWith("type:", StringComparison.Ordinal))
                 return TargetLabelCache[targetKey] = Apply.TypeName(targetKey) ?? targetKey;
-            var label = Apply.Resolve(targetKey)?.name ?? targetKey;
+            var label = Apply.Resolve(targetKey)?.name ?? "Missing target";
             TargetLabelCache[targetKey] = label;
             return label;
         }

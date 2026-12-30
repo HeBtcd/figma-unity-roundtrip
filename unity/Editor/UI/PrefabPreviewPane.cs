@@ -188,15 +188,18 @@ namespace F2U
             image.style.height = previewRt.height * zoom;
         }
 
+        internal string PreviewError { get; private set; }
+
         void SetResult(bool ok, string rawError)
         {
             hasRendered = ok && previewRt != null;
             image.image = hasRendered ? (Texture)previewRt : null;
             image.style.display = hasRendered ? DisplayStyle.Flex : DisplayStyle.None;
 
-            var hasErr = !hasRendered && !string.IsNullOrEmpty(rawError);
+            PreviewError = hasRendered ? null : rawError;
+            var hasErr = !string.IsNullOrEmpty(PreviewError);
             warnIcon.style.display = hasErr ? DisplayStyle.Flex : DisplayStyle.None;
-            warnIcon.tooltip = hasErr ? rawError : null;
+            warnIcon.tooltip = hasErr ? "Preview unavailable. Select the prefab again to retry." : null;
 
             if (hasRendered)
             {

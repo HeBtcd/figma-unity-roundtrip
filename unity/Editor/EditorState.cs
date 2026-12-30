@@ -48,8 +48,6 @@ namespace F2U
     {
         public readonly Ticket reloadQ = new Ticket();
         public readonly Ticket fieldsQ = new Ticket();
-        public readonly Ticket unityQ = new Ticket();
-        public readonly Ticket previewQ = new Ticket();
 
         readonly Dictionary<BusyDomain, int> busyCounts = new Dictionary<BusyDomain, int>();
         readonly List<BusyScope> activeScopes = new List<BusyScope>();
