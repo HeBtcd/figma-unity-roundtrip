@@ -4,8 +4,13 @@ export { arr, byCanon, declarations, forestOf, isObj, isStr, keyOf, lexLess, sam
 const isStr = x => typeof x === 'string';
 const isObj = x => x != null && typeof x === 'object' && !Array.isArray(x);
 const arr = x => (Array.isArray(x) ? x : []);
-const sortKeys = v => Array.isArray(v) ? v.map(sortKeys)
-  : isObj(v) ? Object.fromEntries(Object.keys(v).sort().map(k => [k, sortKeys(v[k])])) : v;
+function sortKeys(v) {
+  if (Array.isArray(v)) return v.map(sortKeys);
+  if (!isObj(v)) return v;
+  const obj = Object.create(null);
+  for (const key of Object.keys(v).sort()) obj[key] = sortKeys(v[key]);
+  return obj;
+}
 export const canon = v => JSON.stringify(sortKeys(v));
 // Large documents can produce many equivalent diagnostics. Canonicalize each
 // entry once, retaining the input order for equal keys and the original values.
@@ -209,11 +214,11 @@ export function* rankSlots(candidates) {
   }
 }
 
-export function resolveSlots(candidates) {
+export function resolveSlots(candidates, evaluate) {
   const originsOf = c => c.origins ?? [c.by];
   const puts = [], clears = [], suppressed = [], faults = [];
   for (const { target, attr, cands, active, best, top } of rankSlots(candidates)) {
-    const topBy = byCanon(top.flatMap(originsOf));
+    const topBy = top.length === 1 && !top[0].origins ? [top[0].by] : byCanon(top.flatMap(originsOf));
     for (const l of cands) {
       const inherited = l.fromInherited && active.length;
       if (!inherited && sameRank(l.rank, best)) continue;
@@ -224,10 +229,17 @@ export function resolveSlots(candidates) {
           : { kind: 'shadowed', ...info, winnerRank: best, by: topBy });
       }
     }
-    const intents = new Set(top.map(c => canon(c.intent)));
-    if (intents.size > 1) { faults.push({ kind: 'conflict', slot: { target, attr } }); continue; }
-    if (top[0].intent === 'unset') clears.push({ target, attr, by: topBy });
-    else puts.push({ target, attr, v: top[0].intent.set, by: topBy });
+    let intent = top[0].intent;
+    if (top.length > 1) {
+      const intents = top.map(c => evaluate ? evaluate(c) : c.intent);
+      if (new Set(intents.map(canon)).size > 1) {
+        faults.push({ kind: 'conflict', slot: { target, attr } });
+        continue;
+      }
+      intent = intents[0];
+    }
+    if (intent === 'unset') clears.push({ target, attr, by: topBy });
+    else puts.push({ target, attr, v: intent.set, by: topBy });
   }
 
   return { puts: byCanon(puts), clears: byCanon(clears), suppressed: byCanon(suppressed), faults: byCanon(faults) };

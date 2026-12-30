@@ -157,6 +157,11 @@ export function cellsOf(node) {
   put('primaryAxisAlignItems', node.primaryAxisAlignItems);
   put('counterAxisAlignItems', node.counterAxisAlignItems);
   put('itemSpacing', node.itemSpacing);
+  put('layoutWrap', node.layoutWrap);
+  put('counterAxisSpacing', node.counterAxisSpacing);
+  put('layoutGrow', node.layoutGrow);
+  put('layoutAlign', node.layoutAlign);
+  put('layoutPositioning', node.layoutPositioning);
   put('paddingLeft', node.paddingLeft);
   put('paddingRight', node.paddingRight);
   put('paddingTop', node.paddingTop);

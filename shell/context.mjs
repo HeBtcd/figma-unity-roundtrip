@@ -4,7 +4,7 @@ import path from 'node:path';
 import { workspace, componentWorkspace, projectView, framesOf, relOf, isInternalPage } from './model.mjs';
 export { relOf };
 import { FAMILIES, DEFAULT_FAMILY, targetText, parseGid, GID_FILE, fileModel } from '../backend/unity/unityfile.mjs';
-import { parseRows, tablesOf } from '../core/rows.mjs';
+import { parseRows, patchRows, tablesOf } from '../core/rows.mjs';
 
 const extractRecords = (rawRecords, rawWritten) => {
   const recRows = Array.isArray(rawRecords) ? rawRecords
@@ -16,26 +16,7 @@ const extractRecords = (rawRecords, rawWritten) => {
   return { recRows, writtenOverrides };
 };
 
-// A document may narrow one shared table without changing its priority, other
-// tables, or the user's records. Match the entire row, never an asset prefix.
-export function patchRules({ rows, remove = [], add = [] }) {
-  if (![rows, remove, add].every(Array.isArray)) throw new TypeError('patch-rules expects arrays of rows');
-  const key = row => JSON.stringify(row);
-  const omitted = new Set(remove.map(key));
-  const kept = [], removed = [], added = [];
-  for (const row of rows) (omitted.has(key(row)) ? removed : kept).push(row);
-  const seen = new Set(kept.map(key));
-  for (const row of add) {
-    const id = key(row);
-    if (seen.has(id)) continue;
-    seen.add(id);
-    kept.push(row);
-    added.push(row);
-  }
-  const { faults } = parseRows([kept, remove], FAMILIES, DEFAULT_FAMILY);
-  if (faults.length) return { ok: false, rows, removed: [], added: [], faults };
-  return { ok: true, rows: kept, removed, added, faults };
-}
+export const patchRules = input => patchRows(input, FAMILIES, DEFAULT_FAMILY);
 
 const rowsOf = (pairs, records) => {
   const tables = Array.isArray(pairs) && pairs.some(t => t && typeof t === 'object' && !Array.isArray(t))

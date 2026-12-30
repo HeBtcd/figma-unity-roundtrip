@@ -103,15 +103,16 @@ const CAPABILITIES = {
   halfDuplex: true,
   commands: {
     capabilities: { required: [], optional: [] },
-    status: { required: ['project', 'docs'], optional: ['pairs', 'records', 'made'] },
-    tree: { required: ['project', 'docs'], optional: ['doc', 'pairs', 'records', 'made'] },
-    fields: { required: ['project', 'docs', 'node'], optional: ['doc', 'pairs', 'records', 'made'] },
-    sync: { required: ['project', 'docs'], optional: ['pairs', 'records', 'made', 'objects', 'writtenOverrides', 'refresh', 'projection', 'planStructures', 'mastersOnly', 'masterFingerprints', 'structureKeys', 'generatedComponents', 'expandedKeys', 'additiveTypes'] },
-    add: { required: ['project', 'docs', 'node'], optional: ['doc', 'into', 'pairs', 'records', 'made', 'objects', 'componentRoot', 'refreshMaster', 'planMaster', 'planComponents', 'components', 'expandedKeys'] },
-    preview: { required: ['project', 'docs', 'node'], optional: ['doc', 'pairs', 'records', 'made', 'objects'] },
+    status: { required: ['project', 'docs'], optional: ['companionWrites', 'pairs', 'records', 'made'] },
+    tree: { required: ['project', 'docs'], optional: ['companionWrites', 'doc', 'pairs', 'records', 'made'] },
+    fields: { required: ['project', 'docs', 'node'], optional: ['companionWrites', 'doc', 'pairs', 'records', 'made'] },
+    sync: { required: ['project', 'docs'], optional: ['companionWrites', 'pairs', 'records', 'made', 'objects', 'detachedNodes', 'writtenOverrides', 'refresh', 'projection', 'planStructures', 'mastersOnly', 'masterFingerprints', 'structureKeys', 'generatedComponents', 'expandedKeys', 'additiveTypes'] },
+    add: { required: ['project', 'docs', 'node'], optional: ['companionWrites', 'doc', 'into', 'pairs', 'records', 'made', 'objects', 'componentRoot', 'refreshMaster', 'planMaster', 'planComponents', 'components', 'expandedKeys'] },
+    preview: { required: ['project', 'docs', 'node'], optional: ['companionWrites', 'doc', 'pairs', 'records', 'made', 'objects'] },
     'render-ir': { required: ['docPath'], optional: ['project', 'frameId', 'refresh'] },
     translate: { required: ['direction', 'source'], optional: ['environment'] },
-    'export-design': { required: ['source'], optional: ['guid', 'assetName', 'dependencies', 'config', 'reportUnused', 'bundle', 'designFile', 'sprites'] },
+    'read-companions': { required: ['source','scripts'], optional: ['guid','assetName','dependencies','config','reportUnused'] },
+    'export-design': { required: ['source'], optional: ['guid', 'assetName', 'dependencies', 'config', 'reportUnused', 'bundle', 'designFile', 'sprites', 'companionValues'] },
     'plan-export': { required: ['source'], optional: ['guid', 'assetName', 'dependencies', 'config', 'reportUnused', 'bundle', 'includeContent', 'sprites'] },
     'patch-rules': { required: ['rows'], optional: ['add', 'remove'] },
   },
@@ -120,6 +121,10 @@ const CAPABILITIES = {
 const COMMANDS = {
   capabilities: () => CAPABILITIES,
   'patch-rules': patchRules,
+  'read-companions': (req, opts) => {
+    if (!opts.readCompanions) throw new Error('Missing prefab reader. ' + (opts.exportError ?? ''));
+    return opts.readCompanions(req);
+  },
   'export-design': (req, opts) => {
     if (!opts.exportDesign) throw new Error('Design export requires the FUR file adapter. ' + (opts.exportError ?? ''));
     return opts.exportDesign(req);
@@ -170,6 +175,7 @@ const COMMANDS = {
       fields: fieldsOf(ctx, e, leaves, extra),
       components: extra.components ?? componentsOf(ctx, e),
     };
+    if (extra.facts !== undefined) out.facts = extra.facts;
     if (extra.suppressed !== undefined) out.suppressed = extra.suppressed;
     if (extra.faults !== undefined) out.faults = extra.faults;
     if (extra.swap !== undefined) out.swap = extra.swap;
@@ -192,11 +198,12 @@ const COMMANDS = {
     const answer = syncReconcile(contextOf(req, opts));
     // The editor resolves Unity objects before applying anything. No property
     // payload or diagnostic is needed for that first, strictly read-only pass.
-    if (req.projection === 'targets') {
+    if (req.projection === 'targets' || req.projection === 'commit') {
       const ids = new Set(answer.needs);
       for (const op of answer.ops)
         for (const id of [op.target, op.parent, op.unity]) if (typeof id === 'string' && id) ids.add(id);
-      return { needs: [...ids] };
+      const needs = [...ids];
+      return req.projection === 'targets' ? { needs } : { ...answer, needs };
     }
     if (req.projection === 'apply') {
       // One row per unused field in every unrelated screen can dwarf the
@@ -240,7 +247,7 @@ const answer = (req, opts = {}) => {
   }
 };
 
-const WORKSPACE_KEYS = ['project', 'work', 'packages', 'docs', 'pairs', 'records', 'made', 'writtenOverrides', 'generated', 'generatedComponents', 'prefabSlots'];
+const WORKSPACE_KEYS = ['companionWrites', 'project', 'work', 'packages', 'docs', 'pairs', 'records', 'made', 'detachedNodes', 'writtenOverrides', 'generated', 'generatedComponents', 'prefabSlots'];
 
 export function createServer(opts = {}) {
   const rowCache = { pairs: null, records: null, writtenOverrides: null, view: null, value: null };
@@ -421,6 +428,7 @@ const main = async () => {
   // editor. Missing restore dependencies must not disable their forward path.
   try {
     const tr = await import('./translate.mjs');
+    opts.readCompanions = tr.readCompanions;
     opts.exportDesign = tr.exportDesign;
     opts.planExportDesign = tr.planExportDesign;
   }

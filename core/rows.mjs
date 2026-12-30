@@ -52,3 +52,24 @@ export const parseRows = (input, families, fallback) => {
   }));
   return { rows, faults };
 };
+
+// A document may narrow one shared table without changing its priority, other
+// tables, or the user's records. Match the entire row, never an asset prefix.
+export function patchRows({ rows, remove = [], add = [] }, families, fallback) {
+  if (![rows, remove, add].every(Array.isArray)) throw new TypeError('patch-rules expects arrays of rows');
+  const key = row => JSON.stringify(row);
+  const omitted = new Set(remove.map(key));
+  const kept = [], removed = [], added = [];
+  for (const row of rows) (omitted.has(key(row)) ? removed : kept).push(row);
+  const seen = new Set(kept.map(key));
+  for (const row of add) {
+    const id = key(row);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    kept.push(row);
+    added.push(row);
+  }
+  const { faults } = parseRows([kept, remove], families, fallback);
+  if (faults.length) return { ok: false, rows, removed: [], added: [], faults };
+  return { ok: true, rows: kept, removed, added, faults };
+}

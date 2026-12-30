@@ -11,7 +11,6 @@ const annotate = node => {
     hidden(node, 'slotChain', typeof node.id === 'string' ? [stripI(node.id)] : []);
   }
   node.origin = node.master ?? node.id;
-  for (const c of node.children ?? []) annotate(c);
 };
 
 const isMaster = node => node.type === 'SYMBOL' || node.type === 'COMPONENT';
@@ -62,7 +61,9 @@ export const docOf = exported => {
   const restOvs = exported._restOverrides ?? {};
   const provenance = new Map();
 
-  const stamp = (node, parent, within) => {
+  const stamp = (node, within) => {
+    annotate(node);
+    node.address = ident.address(node.id);
     if (isMaster(node) || node.type === 'INSTANCE') {
       node.component = node.type === 'INSTANCE' ? resolveToken(node.componentId) : tokenOf.get(node.id);
       if (node.component !== undefined && node.component !== null) {
@@ -118,15 +119,10 @@ export const docOf = exported => {
     hidden(node, 'componentPropertyDefinitions', propDefs);
     hidden(node, 'provenance', entry);
 
-    for (const c of node.children ?? []) stamp(c, node, node.component ?? within);
+    for (const c of node.children ?? []) stamp(c, node.component ?? within);
   };
 
-  const addressed = n => { n.address = ident.address(n.id); for (const c of n.children ?? []) addressed(c); };
-  for (const p of pages) {
-    annotate(p);
-    addressed(p);
-    stamp(p, null, undefined);
-  }
+  for (const page of pages) stamp(page);
   return {
     id: exported.documentId,
     pages,

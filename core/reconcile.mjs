@@ -177,17 +177,11 @@ const sourceOf = (raw, faults) => {
       x.reach === 'spec' || x.reach === 'gen' ||
       (x.reach === 'comp' && (x.role === undefined || x.role === 'member' || x.role === 'root'))));
     if (n.names.length !== arr(n.raw.names).length) faults.push({ kind: 'malformed', side: 'source', node: n.id });
-    n.facts = new Map();
-    for (const [a, f] of Object.entries(isObj(n.raw.facts) ? n.raw.facts : {})) {
-      if (isObj(f) && 'set' in f) {
-        const o = { set: f.set };
-        if (f.inherited === true) o.inherited = true;
-        if (f.derived === true) o.derived = true;
-        if (f.frameRelative === true) o.frameRelative = true;
-        n.facts.set(a, o);
-      }
-      else if (isObj(f) && f.unset === true) n.facts.set(a, 'unset');
-      else faults.push({ kind: 'malformed', side: 'source', node: n.id, attr: a });
+    const facts = n.facts = isObj(n.raw.facts) ? n.raw.facts : {};
+    for (const a in facts) {
+      const f = facts[a];
+      if (Object.hasOwn(facts, a) && !(isObj(f) && ('set' in f || f.unset === true)))
+        faults.push({ kind: 'malformed', side: 'source', node: n.id, attr: a });
     }
   }
   const order = derivationOf(nodes, 'source', faults, true);
@@ -220,7 +214,7 @@ const rulesOf = (raw, faults) => {
     else if (ok && attr !== '' && tattr !== '' && (target === '.' || (target.startsWith('./') && target.length > 2) || (target.length > 1 && target[0] === '='))) {
       const cst = parseConstField(attr);
       if (cst && !cst.ok) faults.push({ kind: 'bad-row', row: arr(row) });
-      else add(writes, key, { table: t, attr, tattr, target, ...(cst ? { isConst: true, constVal: cst.value } : {}) });
+      else add(writes, key, { rule: row, table: t, attr, tattr, target, ...(cst ? { isConst: true, constVal: cst.value } : {}) });
     }
     else faults.push({ kind: 'bad-row', row: arr(row) });
   }));
@@ -372,6 +366,9 @@ export function collect(sourceIR, targetIR, rules, ownership, policy = {}) {
     const e = evidence(id);
     if (e) state.set(id, e);
   }
+  for (const id of ownership?.detached ?? []) {
+    if (S.nodes.has(id) && !state.has(id)) state.set(id, { held: true });
+  }
   const placeOf = new Map();
   for (const id of S.nodes.keys()) {
     if (excluded.has(id) || passed.has(id) || state.get(id)?.paired) continue;
@@ -419,7 +416,23 @@ export function collect(sourceIR, targetIR, rules, ownership, policy = {}) {
   };
   const protoMasterIn = s => {
     const ms = mastersOf(s);
-    return (s.proto != null ? ms.find(m => m.role === 'proto') : ms.find(m => m.role === 'slot'))?.target ?? null;
+    if (s.proto == null) {
+      const local = s.raw.anchor && s.from != null && state.get(s.id)?.via === 'rule'
+        ? state.get(s.id).paired
+        : ms.find(m => m.role === 'comp')?.target;
+      if (local && T.nodes.get(local)?.raw.instantiable === true) return local;
+    }
+    const target = ms.find(m => m.role === (s.proto != null ? 'proto' : 'slot'))?.target;
+    return target ?? null;
+  };
+  const templateIn = s => {
+    const target = protoMasterIn(s);
+    const seen = new Set();
+    for (let id = target; id != null && !seen.has(id); id = T.nodes.get(id)?.from) {
+      seen.add(id);
+      if (T.nodes.get(id)?.raw.instantiable !== false) return target;
+    }
+    return null;
   };
   const eligible = new Set([...S.nodes.keys()].filter(id => !state.has(id)));
   const taken = new Set([...state.values()].filter(st => st.paired).map(st => st.paired));
@@ -539,6 +552,7 @@ export function collect(sourceIR, targetIR, rules, ownership, policy = {}) {
       if (parent != null) insertionPath.add(parent);
     }
   }
+  const managedChildren = new Set();
   const inSealedPrefab = new Set();
   for (const id of preorder) {
     if (excluded.has(id) || passed.has(id)) continue;
@@ -546,13 +560,20 @@ export function collect(sourceIR, targetIR, rules, ownership, policy = {}) {
     const held = state.get(id)?.held;
     const ep = effectiveParentOf(id);
     const parentSealed = ep != null && inSealedPrefab.has(ep) && !placeOf.has(id) && !(insertions && s.raw.inserted);
-    if (parentSealed || (!held && protoMasterIn(s) != null))
+    const paired = state.get(id)?.paired;
+    if (!placeOf.has(id) && (managedChildren.has(ep) ||
+        (paired != null && claims.has(canon([paired, 'children'])))))
+      managedChildren.add(id);
+    const boundDefinition = paired != null && paired === protoMasterIn(s);
+    if (parentSealed || boundDefinition || (!held && templateIn(s) != null))
       inSealedPrefab.add(id);
   }
   const created = new Map();
   const creates = [];
   const refOf = id => { const st = state.get(id); return st?.paired ? { node: st.paired } : created.has(id) ? { seed: id } : null; };
-  const partsOf = s => [...new Set([...matches(s, R.writes), ...matches(s, R.parts)].map(m => m.row.target).filter(t => t.startsWith('./')).map(t => t.slice(2)))].sort();
+  const inheritedParts = new Set(Array.isArray(targetIR?.inheritedParts) ? targetIR.inheritedParts : []);
+  const available = (part, image) => !inheritedParts.has(part) || T.nodes.get(image)?.parts.has(part);
+  const partsOf = (s, image) => [...new Set([...matches(s, R.writes), ...matches(s, R.parts)].map(m => m.row.target).filter(t => t.startsWith('./')).map(t => t.slice(2)).filter(part => available(part, image)))].sort();
   const isExposedSlot = id => { const st = id != null ? state.get(id) : null; return st?.paired != null && st.via !== 'record'; };
   for (const id of preorder) {
     const s = S.nodes.get(id);
@@ -563,6 +584,12 @@ export function collect(sourceIR, targetIR, rules, ownership, policy = {}) {
     // A swap retains the root identity. Its old descendants are unsafe anchors.
     const swap = place && replaces.find(r => r.target.node && r.target.node !== place && within(place, r.target.node));
     if (swap) { faults.push({ kind: 'conflict', source: id, targets: [swap.target.node, place].sort() }); continue; }
+    if (managedChildren.has(id)) {
+      absorbed.add(id);
+      state.set(id, { absorbed: true });
+      continue;
+    }
+    if (s.raw.anchor && ep === null && !place) continue;
     if (ep === null && !place) { faults.push({ kind: 'unplaced', source: id }); continue; }
     const parent = place ? { node: place } : own;
     if (!parent) {
@@ -574,7 +601,7 @@ export function collect(sourceIR, targetIR, rules, ownership, policy = {}) {
       continue;
     }
     const slotMaster = slotMasterIn(s, true);
-    const protoMaster = protoMasterIn(s);
+    const protoMaster = place || inSealedPrefab.has(ep) ? protoMasterIn(s) : templateIn(s);
     const image = place ? undefined : (created.get(ep)?.image ?? replaced.get(ep)?.image);
     const inCopy = slotMaster && image ? nearest(strictDescendants(image), slotMaster, 0) : [];
     if (inCopy.length === 1 && twinsOf(s, k => state.get(k)?.free, true).length === 1) {
@@ -584,7 +611,7 @@ export function collect(sourceIR, targetIR, rules, ownership, policy = {}) {
         effImage = protoMaster;
       }
       created.set(id, { image: effImage, implied: true, parent });
-      creates.push({ seed: id, parent, after: null, from: inCopy[0], parts: partsOf(s), implied: true });
+      creates.push({ seed: id, parent, after: null, from: inCopy[0], parts: partsOf(s, effImage), implied: true });
       continue;
     }
     const sealed = ep !== null && inSealedPrefab.has(ep) && !insertionPath.has(id);
@@ -604,7 +631,7 @@ export function collect(sourceIR, targetIR, rules, ownership, policy = {}) {
     });
     const after = refOf(previous);
     created.set(id, { image: protoMaster || null, parent });
-    creates.push({ seed: id, parent, after, from: protoMaster || null, parts: partsOf(s), implied: false });
+    creates.push({ seed: id, parent, after, from: protoMaster || null, parts: partsOf(s, protoMaster), implied: false });
   }
 
   const isDerivedTarget = (s, target) => {
@@ -659,6 +686,7 @@ export function collect(sourceIR, targetIR, rules, ownership, policy = {}) {
   };
 
   const candidates = [];
+  const declarations = policy?.declarations && new WeakMap();
   const translate = (v, bad) => Array.isArray(v) ? v.map(x => translate(x, bad))
     : isObj(v) ? (Object.keys(v).length === 1 && isStr(v.$ref)
       ? (refOf(v.$ref) ? { $ref: refOf(v.$ref) } : (bad.push(v.$ref), v))
@@ -670,8 +698,10 @@ export function collect(sourceIR, targetIR, rules, ownership, policy = {}) {
     const isAbsorbed = absorbed.has(id);
     const self = refOf(id);
     for (const { row, rank, reach } of matches(s, R.writes)) {
-      const fact = row.isConst ? (s.raw.anchor ? null : { set: row.constVal }) : s.facts.get(row.attr);
-      if (!fact) continue;
+      if (row.target[0] !== '=' && (policy?.targetsOnly ? !self?.node : policy?.execution && !self)) continue;
+      const fact = row.isConst ? (s.raw.anchor ? null : { set: row.constVal })
+        : Object.hasOwn(s.facts, row.attr) ? s.facts[row.attr] : null;
+      if (!isObj(fact) || !('set' in fact || fact.unset === true)) continue;
       if (isAbsorbed && row.target[0] !== '=') {
         suppressed.push({ kind: 'sealed', source: id, attr: row.attr, tattr: row.tattr, rank });
         continue;
@@ -684,6 +714,10 @@ export function collect(sourceIR, targetIR, rules, ownership, policy = {}) {
       if (row.target === '.') target = self;
       else if (row.target.startsWith('./')) {
         const part = row.target.slice(2);
+        if (self.seed && !available(part, created.get(self.seed)?.image)) {
+          suppressed.push({ kind: 'unowned', source: id, attr: row.attr, tattr: row.tattr, rank });
+          continue;
+        }
         if (self.seed) target = { seed: self.seed, part };
         else if (T.nodes.get(self.node).parts.has(part)) target = { node: T.nodes.get(self.node).parts.get(part) };
         else {
@@ -692,7 +726,7 @@ export function collect(sourceIR, targetIR, rules, ownership, policy = {}) {
             suppressed.push({ kind: 'unowned', source: id, attr: row.attr, target: nodeTarget, tattr: row.tattr, rank });
             continue;
           }
-          if (fact !== 'unset' && isTemplateProtected(s, nodeTarget, fact, reach)) {
+          if ('set' in fact && isTemplateProtected(s, nodeTarget, fact, reach)) {
             suppressed.push({ kind: 'inherited', source: id, attr: row.attr, target: nodeTarget, tattr: row.tattr, rank });
             continue;
           }
@@ -715,7 +749,7 @@ export function collect(sourceIR, targetIR, rules, ownership, policy = {}) {
       }
       let intent;
       let fromInherited = false;
-      if (fact === 'unset') {
+      if (!('set' in fact)) {
         intent = 'unset';
       } else if (isTemplateProtected(s, target, fact, reach)) {
         const wasWritten = target.node !== undefined && written.has(canon([id, target.node, row.tattr]));
@@ -730,19 +764,21 @@ export function collect(sourceIR, targetIR, rules, ownership, policy = {}) {
         intent = { set: translate(fact.set, bad) };
         if (bad.length) { faults.push({ kind: 'unpaired-ref', source: id, attr: row.attr, refs: [...new Set(bad)].sort() }); continue; }
       }
-      candidates.push({ target, attr: row.tattr, rank, intent, by: [id, row.attr], fromInherited });
+      const by = [id, row.attr];
+      declarations?.set(by, policy.declarations.get(row.rule));
+      candidates.push({ target, attr: row.tattr, rank, intent, by, fromInherited });
     }
   }
 
   const pairs = [...state].filter(([, st]) => st.paired).map(([s, st]) => [s, st.paired, st.via]);
   return {
     plan: { pairs: byCanon(pairs), creates: byCanon(creates), replaces: byCanon(replaces), absorbed: [...absorbed].sort() },
-    candidates, suppressed, faults, needs: [...needs].sort(),
+    candidates, suppressed, faults, needs: [...needs].sort(), ...(declarations && { declarations }),
   };
 }
 
-export function finish({ plan, candidates, suppressed, faults, needs }) {
-  const writes = resolveSlots(candidates);
+export function finish({ plan, candidates, suppressed, faults, needs }, evaluate) {
+  const writes = resolveSlots(candidates, evaluate);
   return {
     plan: { pairs: plan.pairs, creates: plan.creates, replaces: plan.replaces, puts: writes.puts, clears: writes.clears, absorbed: plan.absorbed },
     suppressed: byCanon(suppressed.concat(writes.suppressed)),

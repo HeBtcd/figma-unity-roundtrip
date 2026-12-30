@@ -28,6 +28,11 @@ const PATH_SECTION = {
   'size.y': 'Layout',
   'layoutMode': 'Layout',
   'itemSpacing': 'Layout',
+  'layoutWrap': 'Layout',
+  'counterAxisSpacing': 'Layout',
+  'layoutGrow': 'Layout',
+  'layoutAlign': 'Layout',
+  'layoutPositioning': 'Layout',
   'paddingLeft': 'Layout',
   'paddingRight': 'Layout',
   'paddingTop': 'Layout',
@@ -200,13 +205,6 @@ const sourceImageOf = (session, rel) => {
   return null;
 };
 
-const spriteMetaReady = file => {
-  try {
-    const meta = fs.readFileSync(`${file}.meta`, 'utf8');
-    return /^\s*textureType:\s*8\s*$/m.test(meta) && !/^\s*spriteMode:\s*2\s*$/m.test(meta);
-  } catch { return false; }
-};
-
 const imageDefaultOf = (ctx, e, hash, opts) => {
   if (opts?.imageDefault !== true || typeof hash !== 'string' || !/^[0-9a-zA-Z_-]{1,128}$/.test(hash)) return undefined;
   const session = sessionOf(ctx, e);
@@ -233,6 +231,13 @@ const componentImageOf = (ctx, e, opts) => {
   const sprite = generatedImageOf(ctx, hash, sourcePath, opts);
   if (!sprite && opts.imageDefaults?.has(hash)) return { pendingImage: true };
   return sprite;
+};
+
+const spriteMetaReady = file => {
+  try {
+    const meta = fs.readFileSync(`${file}.meta`, 'utf8');
+    return /^\s*textureType:\s*8\s*$/m.test(meta) && !/^\s*spriteMode:\s*2\s*$/m.test(meta);
+  } catch { return false; }
 };
 
 const generatedImageOf = (ctx, hash, sourcePath, opts) => {
@@ -340,8 +345,11 @@ export const fieldsOf = (ctx, e, ls, extra = {}) => {
     pairs: leaves.filter(l => l.declared[1] === c.path).map(l => ({
       key: l.declared[0],
       unity: l.pair[2],
-      property: l.declared[3],
+      property: l.pair[3],
       value: l.value,
+      ...(l.at ? { at: l.at } : {}),
+      ...(l.box ? { box: l.box } : {}),
+      ...(l.frame ? { frame: l.frame } : {}),
       declared: l.declared,
       ...(l.contributors ? { contributors: l.contributors } : {}),
       ...(l.clear ? { clear: true } : {}),
