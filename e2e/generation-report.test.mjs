@@ -64,8 +64,9 @@ test('generation report follows actual hierarchy and keeps the global sync uncha
   assert.deepEqual(rest, baseline);
   assert.deepEqual(report.fonts, [{ family: 'Atlas/Book', style: 'Thin', count: 2, nodeId: '8:8' }, { family: 'Atlas', style: 'Book/Thin', count: 1, nodeId: '2:4' }]);
   assert.deepEqual(report.outside.map(f => [f.kind, f.source]).sort(), [
-    ['unencodable', 'A;1:11'], ['unplaced', 'A;1:10'], ['unplaced', 'master:btn'],
+    ['unencodable', 'A;1:11'], ['unplaced', 'A;1:10'],
   ]);
+  assert.ok(rest.dependencies.some(d => d.source === 'master:btn'));
   assert.equal(report.local.filter(f => f.kind === 'unencodable').length, 3);
   assert.ok(report.local.some(f => f.kind === 'bad-row'));
   assert.equal(report.local.length + report.outside.length, rest.faults.length);

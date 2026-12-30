@@ -67,3 +67,15 @@ test('κ place row: a node whose parent has no counterpart is created under the 
   const dead = reconcile(S, { nodes: [], complete: true }, [[['x', '', '^T', '']]], { records: [] });
   assert.ok(dead.faults.some(f => f.kind === 'dead-target' && f.source === 'x'), 'a place that does not exist is a fault');
 });
+
+test('detachment suppresses inferred pairs and duplicate creation while allowing explicit rebinding', async () => {
+  const { reconcile } = await import('./reconcile.mjs');
+  const source = { nodes: [{id:'page'}, {id:'template'}, {id:'x', parent:'page', from:'template', names:[{key:'x', reach:'spec'}]}, {id:'y', parent:'page'}] };
+  const target = { nodes: [{id:'P'}, {id:'M'}, {id:'X', parent:'P', from:'M'}] };
+  const plan = (detached, rules = []) => reconcile(source, target, rules, {records:[['page','P'],['template','M']], detached}).plan;
+  assert.ok(plan([]).pairs.some(([s,t,k]) => s==='x' && t==='X' && k==='derived'));
+  const held = plan(['x']);
+  assert.ok(!held.pairs.some(([s]) => s==='x'));
+  assert.deepEqual(held.creates.map(c=>c.seed), ['y']);
+  assert.ok(plan(['x'], [[['x','','=X','']]]).pairs.some(([s,t]) => s==='x' && t==='X'));
+});

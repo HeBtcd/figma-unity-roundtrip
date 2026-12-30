@@ -9,7 +9,7 @@ import { valueAt, sourceAssetKeys } from '../shell/mu.mjs';
 import fs from 'node:fs'; import os from 'node:os'; import path from 'node:path';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { dispatch } from '../shell/cli.mjs';
+import { createServer, dispatch } from '../shell/cli.mjs';
 import { fold } from '../backend/unity/ids.mjs';
 const SRC = 'a'.repeat(32), HOST = 'b'.repeat(32), TMP = 'f4688fdb7df04437aeb418b961361dc5';
 test('font and sprite exceptions apply only to the selected layer and original source asset', () => {
@@ -231,6 +231,11 @@ test('editor sync projections resolve every target and preserve writes, conflict
       const expected = new Set([...full.needs, ...full.leaves.map(l => l.pair[2]),
         ...full.ops.flatMap(o => [o.target, o.parent, o.unity].filter(v => typeof v === 'string' && v))]);
       assert.deepEqual(targets, { ok: true, needs: [...expected] });
+      const commit = dispatch({ ...request, projection: 'commit' });
+      assert.deepEqual(commit.needs, targets.needs);
+      for (const key of ['leaves','ops','imageAssets','members','designNodes','facts','faults','generationReport','writtenDelta'])
+        assert.deepEqual(commit[key],full[key],key);
+      assert.deepEqual(commit.suppressed.filter(x=>x.kind==='claimed'),full.suppressed.filter(x=>x.kind==='claimed'));
       const deferred = full.suppressed.filter(s => s.kind === 'unpaired' && s.target == null);
       if (!roots.length) assert.ok(deferred.length > 0);
       assert.deepEqual(apply, { ...full, suppressed: full.suppressed.filter(s => !deferred.includes(s)), deferredUnpaired: deferred.length });
@@ -497,7 +502,8 @@ test('κ generic × custom archetype replacement: figma-graph.json alone + custo
 
     const addInst = dispatch({ command: 'add', project: w.proj, work: w.work, docs: [w.doc], pairs: [fg], node: '8:3', into: holder, refresh: true });
     assert.equal(addInst.ok, true, addInst.error);
-    assert.deepEqual(addInst.faults.map(f => f.kind).sort(), ['unplaced']);
+    assert.deepEqual(addInst.faults, []);
+    assert.ok(addInst.dependencies.some(x => x.source.startsWith('master:')));
     assert.deepEqual(addInst.added[0].components, ['type:224', `type:114:${MIRROR}`]);
     // The plain template remains independent of the graph renderer.
     const plain = dispatch({ command: 'add', project: w.proj, work: w.work, docs: [w.doc],
@@ -809,6 +815,11 @@ test('κ add: an instance of a component bound to a prefab is a template; its me
     const inst = k.added.find(x => x.key === 'A2;1:1');
     assert.equal(inst.parent, root.unity);
     assert.equal(inst.template, SRC);
+    const op = k.ops.find(o => o.kind === 'instantiate-prefab');
+    assert.equal(op.unity, inst.unity);
+    assert.equal(op.parent, root.unity);
+    assert.deepEqual(op.places, inst.places);
+    assert.deepEqual(k.records, k.added.map(a => [a.key, '', a.unity, '']));
     assert.deepEqual(k.faults, []);
   } finally { w.done(); }
 });
@@ -1137,6 +1148,26 @@ test('κ sync: a record from an earlier fallback keeps its pairing; a member row
       const tree = dispatch({command:'tree',project:w.proj,work:w.work,docs:[w.consumer],pairs:[rows],records,doc:0,refresh:true});
       assert.equal(tree.ok,true,tree.error);
       assert.equal(JSON.stringify(tree).includes('"mismatchMaster":"'+w.btn+'"'),rows.length===2);
+    }
+  } finally { w.done(); }
+});
+
+test('κ add: a member binding without its template cannot instantiate or address a prefab child', () => {
+  const w = libWorld({ wrapper: false });
+  try {
+    const data = JSON.parse(fs.readFileSync(w.consumer, 'utf8'));
+    data.document.children[0].children[0].children[0].children[0].visible = false;
+    fs.writeFileSync(w.consumer, JSON.stringify(data));
+    const rows = [['popk/5:1', '', w.btn, ''], ['popk/5:1', 'visible', w.btn, 'm_IsActive']];
+    for (const docs of [[w.consumer], [w.consumer, w.library]]) {
+      const a = w.add(docs, rows);
+      assert.ok(a.added.some(x => x.key === 'CONS;1:1;5:1' && !x.template));
+      assert.ok(!a.faults.some(x => x.kind === 'uninstantiable'));
+      assert.ok(!a.ops.some(x => x.target === w.btn || JSON.stringify(x).includes('src:')));
+      const paired = w.add(docs, [['popk', '', w.root, ''], ...rows]);
+      const member = paired.added.find(x => x.template === LIBP)?.places.find(p => p.source === w.btn);
+      assert.ok(member);
+      assert.ok(paired.ops.some(x => x.target === member.unity && x.property === 'm_IsActive' && x.value === false));
     }
   } finally { w.done(); }
 });
@@ -1835,5 +1866,354 @@ test('tree offers the real competing templates until the document picks one', ()
     assert.deepEqual(ctx.rows.map(r => [r.table, [...r]]), [
       [1, builtin], [2, shared[1]], [2, field], [2, other],
     ]);
+  } finally { w.done(); }
+});
+
+const defaultLayoutRows = JSON.parse(fs.readFileSync(new URL('../unity/Templates/default.json', import.meta.url), 'utf8')).pairs;
+const layoutRect = (x, y) => ({ m00: 1, m01: 0, m02: x, m10: 0, m11: 1, m12: y });
+
+function layoutWorld() {
+  const GUID = 'd'.repeat(32);
+  const parentId = '1:0', childId = '1:1';
+  const parentGid = gidX(2, GUID, 100), childGid = gidX(2, GUID, 200);
+  const parentRt = gidX(2, GUID, 101), childRt = gidX(2, GUID, 201);
+  const store = {
+    [parentGid]: { parent: null, comps: [{ cls: 224, object: '101', type: 'type:224', ordinal: 0 }] },
+    [childGid]: { parent: parentGid, comps: [{ cls: 224, object: '201', type: 'type:224', ordinal: 0 }] },
+  };
+  const page = [nodeD(parentId, 'FRAME', 'Parent', { size: { x: 400, y: 300 }, transform: layoutRect(0, 0), children: [
+    nodeD(childId, 'FRAME', 'Child', { size: { x: 100, y: 50 }, transform: layoutRect(30, 20), horizontalConstraint: 'MAX', verticalConstraint: 'STRETCH', children: [] }),
+  ] })];
+  const w = world({ fileKey: 'DL', page, store });
+  const records = [[`DL;${parentId}`, '', parentGid, ''], [`DL;${childId}`, '', childGid, '']];
+  const sync = (pairs = [[], defaultLayoutRows], storeOverride = store) => {
+    const objects = {};
+    const ask = () => dispatch({ command: 'sync', project: w.proj, work: w.work, docs: [w.doc], pairs, records, objects, refresh: true });
+    let a = ask();
+    for (let i = 0; i < 4; i++) {
+      const want = [...(a.needs ?? []), ...(a.leaves ?? []).map(l => l.pair?.[2])]
+        .filter(id => id && !(id in objects));
+      if (!want.length) break;
+      for (const id of want) objects[id] = storeOverride[id] ?? null;
+      a = ask();
+    }
+    assert.equal(a.ok, true, a.error);
+    return a;
+  };
+  const write = doc => fs.writeFileSync(w.doc, JSON.stringify(doc));
+  const readDoc = () => JSON.parse(fs.readFileSync(w.doc, 'utf8'));
+  return { w, GUID, parentId, childId, parentGid, childGid, parentRt, childRt, store, records, sync, write, readDoc };
+}
+
+test('default constraint layout is synthesized for ordinary paired parent-child nodes in Sync and Add', () => {
+  const f = layoutWorld();
+  try {
+    const sync = f.sync();
+    const props = Object.fromEntries(sync.leaves.filter(l => l.at === `DL;${f.childId}` && l.pair[1].startsWith('layout.'))
+      .map(l => [l.pair[3], l.value]));
+    assert.deepEqual(props, {
+      'm_AnchorMin.x': 1, 'm_AnchorMin.y': 0,
+      'm_AnchorMax.x': 1, 'm_AnchorMax.y': 1,
+      'm_Pivot.x': 0, 'm_Pivot.y': 1,
+      'm_SizeDelta.x': 100, 'm_SizeDelta.y': -250,
+      'm_AnchoredPosition.x': -370, 'm_AnchoredPosition.y': -20,
+    });
+    const opProps = sync.ops.filter(o => o.source === `DL;${f.childId}` && o.kind === 'set-prop' && o.field?.startsWith('layout.')).map(o => o.property);
+    assert.equal(opProps.length, 10);
+    assert.equal(sync.leaves.filter(l => l.at === `DL;${f.childId}` && l.pair[3] === 'm_SizeDelta.y').length, 1);
+    assert.equal(sync.leaves.filter(l => l.at === `DL;${f.childId}` && l.pair[3] === 'm_AnchoredPosition.x').length, 1);
+    assert.ok(sync.ledger.leaf === sync.leaves.length);
+    assert.ok(sync.ledger.leaf + sync.ledger.awaits + sync.ledger.fault === sync.ledger.puts + sync.ledger.clears);
+
+    const add = dispatch({ command: 'add', project: f.w.proj, work: f.w.work, docs: [f.w.doc], pairs: [defaultLayoutRows],
+      node: f.parentId, into: 'GlobalObjectId_V1-2-00000000000000000000000000000000-0-0', refresh: true });
+    assert.equal(add.ok, true, add.error);
+    const addLayout = Object.fromEntries(add.ops.filter(o => o.source === `DL;${f.childId}` && o.field?.startsWith('layout.')).map(o => [o.property, o.value]));
+    assert.deepEqual(addLayout, props);
+  } finally { f.w.done(); }
+});
+
+test('projecting layout twice preserves the input slots and the commit view', async () => {
+  const { planOf, leavesOf } = await import('../shell/unity-sync.mjs');
+  const f = layoutWorld();
+  try {
+    const request = { project: f.w.proj, work: f.w.work, docs: [f.w.doc], pairs: [defaultLayoutRows],
+      records: f.records, objects: f.store, refresh: true, projection: 'commit' };
+    const ctx = contextOf(request);
+    const planned = planOf(ctx);
+    const before = structuredClone(planned.out.plan);
+    const first = leavesOf(ctx, false, planned);
+    assert.deepEqual(planned.out.plan, before);
+    assert.equal(first.ops.filter(o => o.field?.startsWith('layout.')).length, 10);
+    assert.deepEqual(leavesOf(ctx, false, planned).ops, first.ops);
+    const commit = dispatch({ command: 'sync', ...request });
+    assert.deepEqual(commit.ops, first.ops);
+    assert.deepEqual(commit.leaves, first.leaves);
+  } finally { f.w.done(); }
+});
+
+test('default constraint layout covers every Figma constraint mode and skips auto layout and missing parent size', () => {
+  const GUID = 'e'.repeat(32);
+  const parentId = '1:0', parentGid = gidX(2, GUID, 100);
+  const modes = [
+    ['MIN', 'MIN', {}, [0, 1, 0, 1], [100, 50], [30, -20]],
+    ['MAX', 'MIN', {}, [1, 1, 1, 1], [100, 50], [-370, -20]],
+    ['CENTER', 'CENTER', {}, [0.5, 0.5, 0.5, 0.5], [100, 50], [-170, 130]],
+    ['STRETCH', 'STRETCH', {}, [0, 0, 1, 1], [-300, -250], [30, -20]],
+    ['MAX', 'STRETCH', {}, [1, 0, 1, 1], [100, -250], [-370, -20]],
+  ];
+  const children = modes.map(([h, v, extra], i) => nodeD(`1:${i + 1}`, 'FRAME', `C${i}`, {
+    size: { x: 100, y: 50 }, transform: layoutRect(30, 20), horizontalConstraint: h, verticalConstraint: v, ...extra, children: [],
+  }));
+  children.push(nodeD('1:6', 'FRAME', 'Scale', {
+    size: { x: 100, y: 50 }, transform: layoutRect(30, 20), constraints: { horizontal: 'SCALE', vertical: 'SCALE' }, children: [],
+  }));
+  children.push(nodeD('1:7', 'FRAME', 'Absolute', {
+    size: { x: 100, y: 50 }, transform: layoutRect(30, 20), horizontalConstraint: 'MAX', verticalConstraint: 'MIN',
+    layoutPositioning: 'ABSOLUTE', children: [],
+  }));
+  const parent = nodeD(parentId, 'FRAME', 'Parent', { size: { x: 400, y: 300 }, transform: layoutRect(0, 0), children });
+  const store = { [parentGid]: { parent: null, comps: [{ cls: 224, object: '101', type: 'type:224', ordinal: 0 }] } };
+  const records = [[`DLM;${parentId}`, '', parentGid, '']];
+  children.forEach((child, i) => {
+    const gid = gidX(2, GUID, 200 + i);
+    store[gid] = { parent: parentGid, comps: [{ cls: 224, object: String(201 + i), type: 'type:224', ordinal: 0 }] };
+    records.push([`DLM;${child.id}`, '', gid, '']);
+  });
+  const w = world({ fileKey: 'DLM', page: [parent], store });
+  try {
+    const objects = {};
+    const ask = () => dispatch({ command: 'sync', project: w.proj, work: w.work, docs: [w.doc], pairs: [[], defaultLayoutRows], records, objects, refresh: true });
+    let a = ask();
+    for (let round = 0; round < 4; round++) {
+      const want = [...(a.needs ?? []), ...(a.leaves ?? []).map(l => l.pair?.[2])].filter(id => id && !(id in objects));
+      if (!want.length) break;
+      for (const id of want) objects[id] = store[id] ?? null;
+      a = ask();
+    }
+    assert.equal(a.ok, true, a.error);
+    const layout = id => Object.fromEntries(a.leaves.filter(l => l.at === `DLM;${id}` && l.pair[1].startsWith('layout.'))
+      .map(l => [l.pair[3], l.value]));
+    modes.forEach(([h, v, , anchors, sizeDelta, pos], i) => {
+      const m = layout(`1:${i + 1}`);
+      assert.deepEqual([m['m_AnchorMin.x'], m['m_AnchorMin.y'], m['m_AnchorMax.x'], m['m_AnchorMax.y']], anchors, `${h}/${v} anchors`);
+      assert.deepEqual([m['m_SizeDelta.x'], m['m_SizeDelta.y']], sizeDelta, `${h}/${v} sizeDelta`);
+      assert.deepEqual([m['m_AnchoredPosition.x'], m['m_AnchoredPosition.y']], pos, `${h}/${v} position`);
+    });
+    const scaleOps = a.ops.filter(o => o.source === 'DLM;1:6' && o.field?.startsWith('layout.'));
+    assert.deepEqual(Object.fromEntries(scaleOps.map(o => [o.property, o.value])), layout('1:6'));
+    assert.deepEqual(layout('1:6'), {
+      'm_AnchorMin.x': 0.075, 'm_AnchorMin.y': 1 - 70 / 300,
+      'm_AnchorMax.x': 0.325, 'm_AnchorMax.y': 1 - 20 / 300,
+      'm_Pivot.x': 0, 'm_Pivot.y': 1,
+      'm_SizeDelta.x': 0, 'm_SizeDelta.y': 0,
+      'm_AnchoredPosition.x': 0, 'm_AnchoredPosition.y': 0,
+    });
+    assert.deepEqual(layout('1:7')['m_AnchorMin.x'], 1, 'without an auto-layout parent this child keeps its constraint anchors');
+
+    const doc = JSON.parse(fs.readFileSync(w.doc, 'utf8'));
+    doc.document.children[0].children[0].layoutMode = 'HORIZONTAL';
+    fs.writeFileSync(w.doc, JSON.stringify(doc));
+    const afterAuto = dispatch({ command: 'sync', project: w.proj, work: w.work, docs: [w.doc], pairs: [[], defaultLayoutRows], records, objects, refresh: true });
+    assert.equal(afterAuto.ok, true, afterAuto.error);
+    assert.equal(afterAuto.leaves.filter(l => l.at === 'DLM;1:1' && l.pair[1].startsWith('layout.')).length, 0);
+    assert.ok(afterAuto.leaves.some(l => l.at === 'DLM;1:7' && l.pair[1].startsWith('layout.')), 'an absolutely positioned child is not managed by auto layout');
+
+    doc.document.children[0].children[0].layoutMode = 'NONE';
+    delete doc.document.children[0].children[0].size;
+    fs.writeFileSync(w.doc, JSON.stringify(doc));
+    const afterMissing = dispatch({ command: 'sync', project: w.proj, work: w.work, docs: [w.doc], pairs: [[], defaultLayoutRows], records, objects, refresh: true });
+    assert.equal(afterMissing.ok, true, afterMissing.error);
+    assert.equal(afterMissing.leaves.filter(l => l.pair[1].startsWith('layout.')).length, 0);
+  } finally { w.done(); }
+});
+
+test('a companion expands a single stored pair before slot arbitration', () => {
+  const guid=Hx(1101), target=gidX(1,guid,3), key='Binding;1:0';
+  const w=world({fileKey:'Binding', page:[textD('1:0','A')],
+    files:{'Title.prefab':[guid,goY({id:1,rt:2,name:'Title',comps:[3]})]}});
+  const fields=['size','base'], primary=[key,'fontSize',target,'size'];
+  const binding=[TMPG,'fontSize',fields];
+  const ask=(companionWrites,rows=[primary])=>dispatch({command:'sync',project:w.proj,work:w.work,
+    docs:[w.doc],objects:{},pairs:[rows],companionWrites});
+  try {
+    const planned=ask([binding]);
+    assert.equal(planned.ok,true,planned.error);
+    assert.deepEqual(planned.leaves.map(l=>l.pair[3]).sort(),['base','size']);
+    assert(planned.leaves.every(l=>l.value===16 && JSON.stringify(l.declared)===JSON.stringify(primary)));
+    const server = createServer();
+    server.handle({command:'workspace/didChange',project:w.proj,work:w.work,docs:[w.doc],pairs:[[primary]],companionWrites:[binding]});
+    const sync = extra => server.handle({command:'sync',projection:'commit',objects:{},...extra}).leaves;
+    assert.deepEqual(sync(), planned.leaves);
+    assert.equal(sync({companionWrites:[]}).length, 1);
+    assert.deepEqual(sync(), planned.leaves);
+    server.handle({command:'workspace/didChange',companionWrites:[]});
+    assert.equal(sync().length, 1);
+    const legacy=ask([binding],[primary,[key,'fontSize',target,'base']]);
+    assert.equal(legacy.leaves.length,2);
+    assert(legacy.leaves.every(l=>l.declared[3]===l.pair[3]));
+    assert.equal(ask([]).leaves.length,1);
+    assert.equal(ask([[Hx(77),'fontSize',fields]]).leaves.length,1);
+    assert.throws(()=>ask([binding,binding]),/ambiguous companion/);
+  } finally { w.done(); }
+});
+
+test('a shared companion write retains each field declaration and its explicit sibling', async () => {
+  const { fieldLeavesOf } = await import('../shell/unity-sync.mjs');
+  const guid = Hx(1102), target = gidX(1, guid, 3);
+  const w = world({ fileKey: 'Binding', page: [textD('1:0', 'A'), textD('1:1', 'B')],
+    files: { 'Title.prefab': [guid, goY({ id: 1, rt: 2, name: 'Title', comps: [3] })] } });
+  try {
+    const keys = ['Binding;1:0', 'Binding;1:1'];
+    const rows = keys.map(k => [k, 'fontSize', target, 'size']);
+    rows.push([keys[1], 'fontSize', target, 'base']);
+    const req = { project: w.proj, work: w.work, docs: [w.doc], pairs: [rows],
+      companionWrites: [[TMPG, 'fontSize', ['size', 'base']]] };
+    const sync = dispatch({ command: 'sync', ...req });
+    assert.equal(sync.ops.length, 2);
+    assert(sync.leaves.every(l => l.contributors.length === 2));
+    const ctx = contextOf(req);
+    for (const [i, key] of keys.entries()) {
+      const source = ctx.ws.sessions[0].index.byId.get('1:' + i);
+      const sibling = fieldLeavesOf(ctx, source).leaves.find(l => l.pair[3] === 'base');
+      assert.equal(sibling.declared[0], key);
+      assert.equal(sibling.declared[3], i === 0 ? 'size' : 'base');
+      assert.equal(sibling.value, 16);
+    }
+  } finally { w.done(); }
+});
+
+test('native units preserve text runs, spacing and unitless fields', () => {
+  const runs = [{start:0,end:1,style:{fontSize:34}}, {start:1,end:2,style:{fontSize:25}}];
+  const fields = new Map(Object.entries({fontSize:34,paddingLeft:16,itemSpacing:9,opacity:0.75,
+    'textData.characters':'AB',styledTextSegments:runs}));
+  const read = field => valueAt({}, {node:{type:'TEXT'}}, field, null, fields).value;
+  assert.deepEqual(read('textData.characters').runs.map(r=>r.style.fontSize),[34,25]);
+  assert.deepEqual(['fontSize','paddingLeft','itemSpacing','opacity'].map(read),[34,16,9,0.75]);
+});
+
+test('explicit layout pairings, locks and claims keep the legacy layout path', () => {
+  const f = layoutWorld();
+  try {
+    const explicit = f.sync([[['DL;1:1', 'size.x', f.childRt, 'm_SizeDelta.x']], defaultLayoutRows]);
+    assert.equal(explicit.leaves.filter(l => l.pair[1].startsWith('layout.')).length, 0);
+    assert.equal(explicit.leaves.find(l => l.at === 'DL;1:1' && l.pair[3] === 'm_SizeDelta.x')?.value, 100);
+    assert.ok(explicit.leaves.some(l => l.at === 'DL;1:1' && l.pair[3] === 'm_AnchoredPosition.x'));
+    const explicitAnchors = [[['DL;1:1', 'size.x', f.childRt, 'm_AnchorMin.x']], defaultLayoutRows];
+    const withAnchorRow = f.sync(explicitAnchors);
+    assert.equal(withAnchorRow.leaves.filter(l => l.pair[1].startsWith('layout.')).length, 0, 'any explicit layout row keeps the legacy path');
+
+    const lockedStore = {
+      ...f.store,
+      [f.childGid]: { ...f.store[f.childGid], claims: [{ target: f.childRt, prop: 'm_AnchorMin.x', reason: 'CustomLayout' }] },
+    };
+    const locked = f.sync([[], defaultLayoutRows], lockedStore);
+    assert.equal(locked.leaves.filter(l => l.pair[1].startsWith('layout.')).length, 0);
+    assert.ok(locked.leaves.some(l => l.at === 'DL;1:1' && l.pair[3] === 'm_AnchoredPosition.x'));
+
+    const claimedStore = {
+      ...f.store,
+      [f.childGid]: { ...f.store[f.childGid], claims: [{ target: f.childRt, prop: 'm_SizeDelta.x', reason: 'HorizontalLayoutGroup' }] },
+    };
+    const claimed = f.sync([[], defaultLayoutRows], claimedStore);
+    assert.equal(claimed.leaves.filter(l => l.pair[1].startsWith('layout.')).length, 0);
+    assert.ok(!claimed.leaves.some(l => l.at === 'DL;1:1' && l.pair[3] === 'm_SizeDelta.x'));
+    const doc = f.readDoc();
+    const child = doc.document.children[0].children[0].children[0];
+    delete child.horizontalConstraint;
+    f.write(doc);
+    assert.equal(f.sync().leaves.filter(l => l.pair[1].startsWith('layout.')).length, 0);
+  } finally { f.w.done(); }
+});
+
+test('ordinary vector and text layers retain separate identities without a template', () => {
+  const art = nodeD('2:2', 'VECTOR', 'plate', { fillGeometry: [{ path: 'M0 0L50 0L50 20Z' }] });
+  const text = textD('2:3', 'new');
+  const badge = nodeD('2:1', 'GROUP', 'badge', {
+    visible: false, children: [art, text],
+    transform: { m00: -1, m01: 0, m02: 192, m10: 0, m11: 1, m12: 7 },
+  });
+  const w = world({ fileKey: 'Case',
+    page: [nodeD('2:0', 'FRAME', 'host', { size: { x: 200, y: 80 }, children: [badge] })] });
+  const defaults = JSON.parse(fs.readFileSync(new URL('../unity/Templates/default.json', import.meta.url), 'utf8')).pairs;
+  const req = { docs: [w.doc], project: w.proj, work: w.work, doc: 0 };
+  const add = (rules, extra = {}) => dispatch({ ...req, command: 'add', node: '2:0', into: HOLDER_GID, pairs: [defaults, rules], ...extra });
+  try {
+    const fields = dispatch({ ...req, command: 'fields', node: '2:1', pairs: [defaults] });
+    assert.equal(fields.fields.flatMap(x => x.refs ?? []).length, 0);
+    const plan = add([]);
+    assert.deepEqual(plan.added.map(x => x.key), ['Case;2:0','Case;2:1','Case;2:2','Case;2:3']);
+    assert.deepEqual(add([]), plan);
+  } finally { w.done(); }
+});
+
+test('a paired inner definition seals only its existing instance and exposes paired members through a wrapper', () => {
+  const w = libWorld({ wrapper: true });
+  try {
+    const docs = [w.consumer, w.library];
+    const branch = gidX(1, LIBP, 110);
+    const sync = (extra = []) => w.ask('sync', docs, [
+      ['popk', '', branch, ''],
+      ['CONS;1:1', '', branch, ''],
+      ...extra,
+    ]);
+    const implicit = sync();
+    assert.ok(implicit.absorbed.includes('CONS;1:1;5:1'));
+    assert.ok(implicit.absorbed.includes('CONS;1:1;5:2'));
+    const paired = sync([['CONS;1:1;5:1', '', w.btn, '']]);
+    assert.deepEqual(paired.members.filter(m => m.parent === 'CONS;1:1'), [
+      { parent: 'CONS;1:1', source: 'CONS;1:1;5:1', target: w.btn },
+    ]);
+    assert.equal(paired.facts['CONS;1:1;5:1'].name, 'btn');
+    assert.ok(paired.needs.includes(w.btn));
+    assert.ok(paired.absorbed.includes('CONS;1:1;5:2'));
+    const bare = w.ask('sync', docs, [['CONS;1:1', '', branch, '']]);
+    assert.equal(bare.absorbed.includes('CONS;1:1;5:1'), false);
+  } finally { w.done(); }
+});
+
+test('Sync asks the project about a paired prefab host before creating children of different states', () => {
+  const guid = Hx(0xe2), host = gidX(1, guid, 500);
+  const w = world({
+    fileKey: 'States',
+    files: { 'Panel.prefab': [guid, goY({ id: 500, name: 'List', rt: 501 })] },
+    page: ['front','back'].map((name,i) => nodeD('1:'+i,'FRAME',name,{children:[textD('2:'+i,'Example')]})),
+    store: { [host]: { claims: [{ target: host, prop: 'children', reason: 'panel bindings' }] } }
+  });
+  try {
+    const rows = [[['States;1:0','',host,''], ['States;1:1','',host,'']]];
+    const first = w.once('reconcile',rows,{});
+    assert.ok(first.needs.includes(host));
+    assert.equal(first.outcomes.planned,2);
+    const plan = w.run('reconcile',rows);
+    assert.deepEqual(plan.faults,[]);
+    assert.deepEqual(plan.ops,[]);
+    assert.equal(plan.outcomes.absorbed,2);
+    const server = createServer();
+    const update = pairs => server.handle({command:'workspace/didChange',project:w.proj,work:w.work,docs:[w.doc],pairs});
+    const commit = objects => server.handle({command:'sync',projection:'commit',objects});
+    const owned = { [host]: { claims: [{ target: host, prop: 'children' }] } };
+    update(rows);
+    const firstCommit = commit(owned);
+    assert.ok(firstCommit.ok);
+    assert.deepEqual(commit(structuredClone(owned)),firstCommit);
+    assert.deepEqual(server.handle({command:'sync',objects:owned}).outcomes,plan.outcomes);
+    update([[...rows[0],['States;1:0','name',host,'m_Name']]]);
+    const unlocked = commit(owned);
+    assert.equal(unlocked.ops.length,1);
+    const locked = commit({[host]:{claims:[{target:host,prop:'m_Name',reason:'component'}]}});
+    assert.equal(locked.ops.length,0);
+    assert.ok(locked.suppressed.some(x=>x.kind==='claimed' && x.reason==='component'));
+    assert.deepEqual(commit(owned),unlocked);
+    const doc = JSON.parse(fs.readFileSync(w.doc));
+    doc.document.children[0].children[0].name='renamed';
+    fs.writeFileSync(w.doc,JSON.stringify(doc));
+    assert.equal(commit(owned).ops[0].value,'renamed');
+    fs.renameSync(path.join(w.proj,'Assets/Panel.prefab'),path.join(w.proj,'Assets/Moved.prefab'));
+    server.handle({command:'workspace/didChange',invalidatedPaths:['Assets/Panel.prefab']});
+    const moved = commit(owned);
+    assert.ok(moved.ok);
+    assert.equal(moved.ops.length,0);
+    assert.deepEqual(plan.pairs.map(([k,t])=>[k,t]).sort(),[['States;1:0',host],['States;1:1',host]]);
   } finally { w.done(); }
 });

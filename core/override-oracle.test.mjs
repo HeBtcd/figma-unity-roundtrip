@@ -662,7 +662,7 @@ test('Phase 3 E2E Oracle: nested twins (Dialog with >=2 BtnMaster) + explicit "p
     const wrapTree = treeRes.nodes.find(n => n.id === '1:99');
     assert.equal(wrapTree.pass, 'TWINS;1:99');
     assert.equal(wrapTree.corrKind, 'unpaired');
-  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); }
 });
 
 test('Phase 3 E2E Oracle: INSTANCE_SWAP / Variant switch emits swap-prefab, keepOverrides + superseded dropOverrides, and blocks unowned swap', async () => {
@@ -804,7 +804,7 @@ test('Phase 3 E2E Oracle: INSTANCE_SWAP / Variant switch emits swap-prefab, keep
     const fieldsOwned = dispatch({ command: 'fields', project: proj, work, docs: [docPath], pairs, records: [['SWAP;1:1', '', dlgInstGid, '']], made: [hostGid, dlgInstGid], doc: 0, node: 'I1:1;20:2', refresh: true }, { adapter });
     assert.equal(fieldsOwned.swap?.owned, true);
     assert.equal(fieldsOwned.swap?.toAssetGuid, BTN_B);
-  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); }
 });
 
 test('Phase 3 E2E Oracle: Override -> Reset -> Unpack AND Override -> Reset -> Rebind preserve manual Unity edits via [S, T, B] writtenOverrides', async () => {
@@ -941,7 +941,7 @@ test('Phase 3 E2E Oracle: Override -> Reset -> Unpack AND Override -> Reset -> R
     assert.equal(sRebind.ok, true, sRebind.error);
     assert.ok(!sRebind.ops.some(op => op.target === lbl2TmpGid && op.kind === 'revert-mod'), 'old target ledger must not revert rebound target');
     assert.ok(sRebind.suppressed.some(x => x.kind === 'inherited' && x.target === lbl2TmpGid && x.tattr === 'm_text'));
-  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); }
 });
 
 test('Phase 3 E2E Oracle: derivedSymbolData AutoLayout stretch + Unity LayoutGroup claims + multi-component ordinal & non-UI built-in components', async () => {
@@ -1070,7 +1070,7 @@ test('Phase 3 E2E Oracle: derivedSymbolData AutoLayout stretch + Unity LayoutGro
     const prevRes = dispatch({ command: 'preview', project: proj, work, docs: [docPath], pairs: previewPairs, records: [], made: [], doc: 0, node: '1:0', refresh: true }, { adapter });
     assert.equal(prevRes.ok, true, prevRes.error);
     assert.ok(prevRes.leaves.some(l => l.source === 'CLAIMS;1:1;10:2' && l.property === 'm_SizeDelta.x'), 'preview must retain nested/prefab derived overrides');
-  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); }
 });
 
 test('Phase 3 E2E Oracle: persistent --serve NDJSON sidecar handles workspace/didChange, $/cancelRequest, fields/sync/render-ir, and clean EOF exit', async () => {
@@ -1145,7 +1145,7 @@ test('Phase 3 E2E Oracle: persistent --serve NDJSON sidecar handles workspace/di
     assert.equal(stderr, '');
   } finally {
     try { child?.kill(); } catch {}
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
   }
 });
 
@@ -1280,6 +1280,6 @@ test('Phase 3 Sidecar Cache: reuses memoized projectView/unityFile/rowCache acro
     assert.equal(stderr, '');
   } finally {
     try { child?.kill(); } catch {}
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
   }
 });

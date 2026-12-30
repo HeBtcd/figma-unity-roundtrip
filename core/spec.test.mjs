@@ -23,7 +23,7 @@ const specWorld = ({ page, deps = [], components = {}, files = {}, objects = {},
     { id: '0:1', type: 'CANVAS', name: 'Page', children: page },
     { id: '0:dependencies', type: 'CANVAS', name: 'Dependencies', internalOnly: true, children: deps }] } }));
   const ask = (command, pairs, extra = {}) => dispatch({ command, project, work, docs: [doc], pairs, objects, made, doc: 0, refresh: true, ...extra });
-  return { ask, done: () => fs.rmSync(dir, { recursive: true, force: true }) };
+  return { ask, done: () => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 }) };
 };
 const OBJ = `GlobalObjectId_V1-2-${HEX}-100-0`;
 const sceneObjects = { [OBJ]: { parent: null, comps: [{ cls: 4, object: '101' }] } };
@@ -176,7 +176,7 @@ test('SPEC 5.4: fields answer carries key/names/fields/components and no flat no
       'component decision present');
     assert.ok(!('nodeFacts' in ans), 'fields answer must not serialize a flat nodeFacts map');
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
   }
 });
 
@@ -201,7 +201,7 @@ test('SPEC I-E12: records rank below every rule table, so an explicit row outran
     assert.deepEqual(landed([[['REC;7:2', '', A, ''], nameRow]], [['REC;7:2', '', B, '']]).at, [A], 'a record outranked an explicit row');
     assert.deepEqual(landed([[nameRow]], [['REC;7:2', '', B, '']]).at, [B], 'a record alone no longer pairs');
     assert.deepEqual(landed([[nameRow]], [['REC;7:2', 'name', B, 'm_Name']]).faults.map(f => f.kind), ['bad-record']);
-  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); }
 });
 
 test('SPEC I-E12: a rule at any of a node’s names outranks a record at a more specific name', () => {
@@ -222,5 +222,5 @@ test('SPEC I-E12: a rule at any of a node’s names outranks a record at a more 
     const ans = dispatch({ command: 'sync', project, work, docs: [doc], pairs, records: [['REC;9:1', '', B, '']], made: [A, B], objects, refresh: true });
     assert.equal(ans.ok, true, ans.error);
     assert.deepEqual(ans.leaves.filter(l => l.pair[3] === 'm_Name').map(l => l.pair[2]), [A], 'a record outranked a rule');
-  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); }
 });
